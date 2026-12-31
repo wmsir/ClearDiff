@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Formats or normalizes structured/plain text for cleaner semantic diffing.
 ///
@@ -40,6 +40,8 @@ pub fn format_structured_text(text: &str, kind: &str, sort_keys: bool) -> Result
         "lines-sort-ci" => Ok(sort_lines(text, true, sort_keys)),
         "lines-sort-unique" => Ok(sort_lines(text, false, true)),
         "lines-sort-ci-unique" => Ok(sort_lines(text, true, true)),
+        "lines-dedupe" => Ok(dedupe_lines(text, false, !sort_keys)),
+        "lines-dedupe-ci" => Ok(dedupe_lines(text, true, !sort_keys)),
         "lines-reverse" => Ok(reverse_lines(text)),
         "remove-blank-lines" => Ok(remove_blank_lines(text)),
         "trim-trailing" => Ok(trim_trailing_whitespace(text)),
@@ -576,6 +578,90 @@ pub fn sort_lines(text: &str, case_insensitive: bool, deduplicate: bool) -> Stri
     let mut out = lines.join("\n");
     if has_trailing_newline {
         out.push('\n');
+    }
+    out
+}
+
+/// Removes duplicate lines while preserving the dominant line-ending style (`\r\n` vs `\n`)
+/// and trailing newline presence.
+///
+/// - When `preserve_order` is `true`, keeps the first occurrence of each line in original order.
+/// - When `preserve_order` is `false`, outputs unique lines sorted alphabetically.
+/// - When `case_insensitive` is `true`, compares lines case-insensitively (Unicode-aware).
+pub fn dedupe_lines(text: &str, case_insensitive: bool, preserve_order: bool) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+
+    // Detect dominant line-ending style (CRLF vs LF).
+    let mut crlf_count = 0usize;
+    let mut lf_only_count = 0usize;
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if idx > 0 && bytes[idx - 1] == b'\r' {
+                crlf_count += 1;
+            } else {
+                lf_only_count += 1;
+            }
+        }
+    }
+    let eol = if crlf_count > 0 && crlf_count >= lf_only_count {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let has_trailing_newline = text.ends_with('\n');
+    let body = if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped
+    } else {
+        text
+    };
+
+    let raw_lines: Vec<&str> = body
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+
+    let result_lines: Vec<&str> = if preserve_order {
+        let mut kept = Vec::with_capacity(raw_lines.len());
+        if case_insensitive {
+            let mut seen: HashSet<String> = HashSet::with_capacity(raw_lines.len());
+            for line in raw_lines {
+                if seen.insert(line.to_lowercase()) {
+                    kept.push(line);
+                }
+            }
+        } else {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(raw_lines.len());
+            for line in raw_lines {
+                if seen.insert(line) {
+                    kept.push(line);
+                }
+            }
+        }
+        kept
+    } else if case_insensitive {
+        let mut keyed: Vec<(String, &str)> = raw_lines
+            .into_iter()
+            .map(|line| (line.to_lowercase(), line))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        keyed.into_iter().map(|(_, line)| line).collect()
+    } else {
+        let mut sorted = raw_lines;
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted
+    };
+
+    let mut out = result_lines.join(eol);
+    if has_trailing_newline {
+        out.push_str(eol);
     }
     out
 }
@@ -1324,6 +1410,59 @@ mod tests {
         assert_eq!(
             format_structured_text("1\n2\n3\n", "lines-reverse", false).unwrap(),
             "3\n2\n1\n"
+        );
+    }
+
+    #[test]
+    fn dedupe_lines_handles_order_case_crlf_lf_and_trailing_newlines() {
+        assert_eq!(dedupe_lines("", false, true), "");
+        assert_eq!(dedupe_lines("", true, false), "");
+
+        // Preserve order, case-sensitive (LF, no trailing newline)
+        assert_eq!(
+            dedupe_lines("banana\napple\nbanana\nApple\ncherry\napple", false, true),
+            "banana\napple\nApple\ncherry"
+        );
+
+        // Preserve order, case-insensitive (keeps first occurrence's original casing + Unicode)
+        assert_eq!(
+            dedupe_lines("Banana\napple\nbanana\nAPPLE\nÄpfel\näpfel\ncherry", true, true),
+            "Banana\napple\nÄpfel\ncherry"
+        );
+
+        // Sorted mode, case-sensitive & case-insensitive
+        assert_eq!(
+            dedupe_lines("cherry\napple\nbanana\napple\n", false, false),
+            "apple\nbanana\ncherry\n"
+        );
+        assert_eq!(dedupe_lines("b\nA\na\nB", true, false), "A\nB");
+
+        // CRLF preservation with and without trailing CRLF
+        assert_eq!(
+            dedupe_lines("beta\r\nalpha\r\nbeta\r\ngamma\r\n", false, true),
+            "beta\r\nalpha\r\ngamma\r\n"
+        );
+        assert_eq!(
+            dedupe_lines("beta\r\nalpha\r\nbeta\r\ngamma", false, true),
+            "beta\r\nalpha\r\ngamma"
+        );
+        assert_eq!(
+            dedupe_lines("beta\r\nalpha\r\nbeta\r\n", false, false),
+            "alpha\r\nbeta\r\n"
+        );
+
+        // Duplicate blank lines preserve trailing EOL style cleanly
+        assert_eq!(dedupe_lines("\n\n\n", false, true), "\n");
+        assert_eq!(dedupe_lines("\r\n\r\n", false, true), "\r\n");
+
+        // Dispatch via format_structured_text
+        assert_eq!(
+            format_structured_text("b\na\nb\n", "lines-dedupe", false).unwrap(),
+            "b\na\n"
+        );
+        assert_eq!(
+            format_structured_text("b\nA\na\nB\n", "lines-dedupe-ci", true).unwrap(),
+            "A\nB\n"
         );
     }
 }

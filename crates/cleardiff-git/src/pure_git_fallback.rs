@@ -4,7 +4,7 @@
 //! an OS application sandbox) or `NotFound` (when Git is not installed on the host).
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -176,29 +176,55 @@ fn resolve_common_dir(git_dir: &Path) -> PathBuf {
     git_dir.to_path_buf()
 }
 
-fn collect_packed_refs(common_dir: &Path) -> HashMap<String, String> {
+fn collect_packed_refs_and_peeled(
+    common_dir: &Path,
+) -> (HashMap<String, String>, HashMap<String, (String, String)>) {
     let mut map = HashMap::new();
+    let mut peeled = HashMap::new();
     let packed = common_dir.join("packed-refs");
     let Ok(text) = read_text_bounded(&packed, MAX_PACKED_REFS_BYTES) else {
-        return map;
+        return (map, peeled);
     };
+    let mut last_entry: Option<(String, String)> = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(peel_sha) = trimmed.strip_prefix('^') {
+            let peel_sha = peel_sha.trim();
+            if is_valid_sha1_hex(peel_sha) {
+                if let Some((refname, raw_sha)) = last_entry.as_ref() {
+                    peeled.insert(
+                        refname.clone(),
+                        (raw_sha.clone(), peel_sha.to_ascii_lowercase()),
+                    );
+                }
+            }
             continue;
         }
         let mut parts = trimmed.split_whitespace();
         let Some(sha) = parts.next() else {
+            last_entry = None;
             continue;
         };
         let Some(refname) = parts.next() else {
+            last_entry = None;
             continue;
         };
         if is_valid_sha1_hex(sha) {
-            map.insert(refname.to_string(), sha.to_ascii_lowercase());
+            let sha_lower = sha.to_ascii_lowercase();
+            map.insert(refname.to_string(), sha_lower.clone());
+            last_entry = Some((refname.to_string(), sha_lower));
+        } else {
+            last_entry = None;
         }
     }
-    map
+    (map, peeled)
+}
+
+fn collect_packed_refs(common_dir: &Path) -> HashMap<String, String> {
+    collect_packed_refs_and_peeled(common_dir).0
 }
 
 fn scan_loose_refs_dir(
@@ -267,13 +293,13 @@ fn resolve_ref_value(refs: &HashMap<String, String>, name: &str) -> Option<Strin
     None
 }
 
-fn read_head_ref_and_sha(
+fn read_head_details(
     git_dir: &Path,
     refs: &HashMap<String, String>,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Option<String>) {
     let head_path = git_dir.join("HEAD");
     let Ok(text) = read_text_bounded(&head_path, MAX_REF_FILE_BYTES) else {
-        return ("HEAD".to_string(), None);
+        return ("HEAD".to_string(), None, None);
     };
     let first = text.lines().next().unwrap_or("").trim();
     if let Some(sym) = first.strip_prefix("ref:") {
@@ -283,14 +309,22 @@ fn read_head_ref_and_sha(
             .unwrap_or(target)
             .to_string();
         let sha = resolve_ref_value(refs, target);
-        (branch, sha)
+        (branch, sha, Some(target.to_string()))
     } else if is_valid_sha1_hex(first) {
         let lower = first.to_ascii_lowercase();
         let label = format!("HEAD ({})", &lower[..7]);
-        (label, Some(lower))
+        (label, Some(lower), None)
     } else {
-        ("HEAD".to_string(), None)
+        ("HEAD".to_string(), None, None)
     }
+}
+
+fn read_head_ref_and_sha(
+    git_dir: &Path,
+    refs: &HashMap<String, String>,
+) -> (String, Option<String>) {
+    let (branch, sha, _) = read_head_details(git_dir, refs);
+    (branch, sha)
 }
 
 /// Decompresses a loose Git object from `<common_dir>/objects/xx/yyyy...` via zlib and returns
@@ -935,6 +969,7 @@ pub fn read_git_object(common_dir: &Path, sha: &str) -> CoreResult<(String, Vec<
 struct ParsedCommit {
     tree_sha: String,
     first_parent: Option<String>,
+    sort_timestamp: i64,
     info: GitCommitInfo,
 }
 
@@ -967,14 +1002,14 @@ fn format_git_identity_date(unix_secs: i64, tz_str: &str) -> String {
     utc.format("%Y-%m-%d %H:%M").to_string()
 }
 
-fn parse_author_line(line: &str) -> (String, String) {
+fn parse_identity_line(line: &str) -> (String, String, Option<i64>) {
     let trimmed = line.trim();
     let Some(lt) = trimmed.find('<') else {
-        return (trimmed.to_string(), String::new());
+        return (trimmed.to_string(), String::new(), None);
     };
     let author = trimmed[..lt].trim().to_string();
     let Some(gt_rel) = trimmed[lt..].find('>') else {
-        return (author, String::new());
+        return (author, String::new(), None);
     };
     let after_email = trimmed[lt + gt_rel + 1..].trim();
     let mut parts = after_email.split_whitespace();
@@ -983,16 +1018,18 @@ fn parse_author_line(line: &str) -> (String, String) {
     let date = ts
         .map(|secs| format_git_identity_date(secs, tz))
         .unwrap_or_default();
-    (author, date)
+    (author, date, ts)
 }
 
 fn parse_commit_object(sha: &str, body: &[u8]) -> Option<ParsedCommit> {
     let text = String::from_utf8_lossy(body);
     let (headers_part, msg_part) = text.split_once("\n\n").unwrap_or((text.as_ref(), ""));
     let mut tree_sha = String::new();
-    let mut first_parent: Option<String> = None;
+    let mut parents: Vec<String> = Vec::new();
     let mut author = String::new();
     let mut date = String::new();
+    let mut author_ts: Option<i64> = None;
+    let mut committer_ts: Option<i64> = None;
 
     for line in headers_part.lines() {
         if let Some(t) = line.strip_prefix("tree ") {
@@ -1001,16 +1038,18 @@ fn parse_commit_object(sha: &str, body: &[u8]) -> Option<ParsedCommit> {
                 tree_sha = trimmed.to_ascii_lowercase();
             }
         } else if let Some(p) = line.strip_prefix("parent ") {
-            if first_parent.is_none() {
-                let trimmed = p.trim();
-                if is_valid_sha1_hex(trimmed) {
-                    first_parent = Some(trimmed.to_ascii_lowercase());
-                }
+            let trimmed = p.trim();
+            if is_valid_sha1_hex(trimmed) {
+                parents.push(trimmed.to_ascii_lowercase());
             }
         } else if let Some(a) = line.strip_prefix("author ") {
-            let (parsed_author, parsed_date) = parse_author_line(a);
+            let (parsed_author, parsed_date, parsed_ts) = parse_identity_line(a);
             author = parsed_author;
             date = parsed_date;
+            author_ts = parsed_ts;
+        } else if let Some(c) = line.strip_prefix("committer ") {
+            let (_, _, parsed_ts) = parse_identity_line(c);
+            committer_ts = parsed_ts;
         }
     }
     if tree_sha.is_empty() {
@@ -1023,15 +1062,19 @@ fn parse_commit_object(sha: &str, body: &[u8]) -> Option<ParsedCommit> {
         .trim_matches(['\r', '\n'])
         .to_string();
     let short_hash = sha.chars().take(7).collect();
+    let first_parent = parents.first().cloned();
     Some(ParsedCommit {
         tree_sha,
         first_parent,
+        sort_timestamp: committer_ts.or(author_ts).unwrap_or(0),
         info: GitCommitInfo {
             hash: sha.to_string(),
             short_hash,
             author,
             date,
             subject,
+            parents,
+            refs: Vec::new(),
         },
     })
 }
@@ -1244,12 +1287,156 @@ fn detect_dirty_and_conflicts(worktree_root: &Path, entries: &[GitIndexEntry]) -
     (dirty, conflicts)
 }
 
+struct CommitQueueItem {
+    timestamp: i64,
+    priority: usize,
+    commit: ParsedCommit,
+}
+
+impl PartialEq for CommitQueueItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp == other.timestamp && self.priority == other.priority
+    }
+}
+
+impl Eq for CommitQueueItem {}
+
+impl PartialOrd for CommitQueueItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CommitQueueItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.timestamp
+            .cmp(&other.timestamp)
+            .then_with(|| self.priority.cmp(&other.priority))
+    }
+}
+
+fn attach_fallback_ref_decorations(
+    common_dir: &Path,
+    refs: &HashMap<String, String>,
+    peeled_packed: &HashMap<String, (String, String)>,
+    head_sha: Option<&str>,
+    head_sym_target: Option<&str>,
+    commits: &mut [GitCommitInfo],
+) {
+    if commits.is_empty() {
+        return;
+    }
+    let walked_shas: HashSet<&str> = commits.iter().map(|c| c.hash.as_str()).collect();
+    let mut head_by_sha: HashMap<String, String> = HashMap::new();
+    let mut tags_by_sha: HashMap<String, Vec<String>> = HashMap::new();
+    let mut remotes_by_sha: HashMap<String, Vec<String>> = HashMap::new();
+    let mut locals_by_sha: HashMap<String, Vec<String>> = HashMap::new();
+
+    let head_branch_ref = head_sym_target.filter(|t| t.starts_with("refs/heads/"));
+    if let Some(h_sha) = head_sha {
+        if walked_shas.contains(h_sha) {
+            let label = match head_branch_ref.and_then(|t| t.strip_prefix("refs/heads/")) {
+                Some(branch) => format!("HEAD -> {branch}"),
+                None => "HEAD".to_string(),
+            };
+            head_by_sha.insert(h_sha.to_string(), label);
+        }
+    }
+
+    const MAX_LOOSE_TAG_PEELS: usize = 256;
+    let mut loose_tag_peels = 0usize;
+
+    for refname in refs.keys() {
+        let Some(target_sha) = resolve_ref_value(refs, refname) else {
+            continue;
+        };
+        if let Some(short) = refname.strip_prefix("refs/heads/") {
+            if head_branch_ref == Some(refname.as_str()) {
+                continue;
+            }
+            if walked_shas.contains(target_sha.as_str()) {
+                locals_by_sha
+                    .entry(target_sha)
+                    .or_default()
+                    .push(short.to_string());
+            }
+        } else if let Some(short) = refname.strip_prefix("refs/remotes/") {
+            if short.ends_with("/HEAD") || short == "origin" {
+                continue;
+            }
+            if walked_shas.contains(target_sha.as_str()) {
+                remotes_by_sha
+                    .entry(target_sha)
+                    .or_default()
+                    .push(short.to_string());
+            }
+        } else if let Some(short) = refname.strip_prefix("refs/tags/") {
+            let resolved_commit_sha = if walked_shas.contains(target_sha.as_str()) {
+                Some(target_sha)
+            } else if let Some((packed_tag_sha, peeled)) = peeled_packed.get(refname) {
+                if packed_tag_sha == &target_sha && walked_shas.contains(peeled.as_str()) {
+                    Some(peeled.clone())
+                } else if loose_tag_peels < MAX_LOOSE_TAG_PEELS {
+                    loose_tag_peels += 1;
+                    peel_to_commit(common_dir, &target_sha)
+                        .ok()
+                        .map(|c| c.info.hash)
+                        .filter(|h| walked_shas.contains(h.as_str()))
+                } else {
+                    None
+                }
+            } else if loose_tag_peels < MAX_LOOSE_TAG_PEELS {
+                loose_tag_peels += 1;
+                peel_to_commit(common_dir, &target_sha)
+                    .ok()
+                    .map(|c| c.info.hash)
+                    .filter(|h| walked_shas.contains(h.as_str()))
+            } else {
+                None
+            };
+            if let Some(c_sha) = resolved_commit_sha {
+                tags_by_sha
+                    .entry(c_sha)
+                    .or_default()
+                    .push(format!("tag: {short}"));
+            }
+        }
+    }
+
+    for commit in commits.iter_mut() {
+        let mut decs = Vec::new();
+        if let Some(h) = head_by_sha.remove(&commit.hash) {
+            decs.push(h);
+        }
+        if let Some(mut tags) = tags_by_sha.remove(&commit.hash) {
+            tags.sort();
+            decs.extend(tags);
+        }
+        if let Some(mut remotes) = remotes_by_sha.remove(&commit.hash) {
+            remotes.sort();
+            decs.extend(remotes);
+        }
+        if let Some(mut locals) = locals_by_sha.remove(&commit.hash) {
+            locals.sort();
+            decs.extend(locals);
+        }
+        commit.refs = decs;
+    }
+}
+
 /// Pure-Rust fallback for [`crate::inspect_git_repo`] that reads `.git/` metadata directly from
 /// disk without spawning an external `git` process.
 pub fn inspect_repo_fallback(path: &Path) -> CoreResult<GitRepoInfo> {
     let (worktree_root, git_dir, common_dir) = resolve_git_dir(path)?;
-    let refs = collect_all_refs(&common_dir);
-    let (current_branch, head_sha) = read_head_ref_and_sha(&git_dir, &refs);
+    let (mut refs, peeled_packed) = collect_packed_refs_and_peeled(&common_dir);
+    let refs_root = common_dir.join("refs");
+    for sub in ["heads", "remotes", "tags"] {
+        let dir = refs_root.join(sub);
+        if dir.is_dir() {
+            scan_loose_refs_dir(&dir, &format!("refs/{sub}"), 0, &mut refs);
+        }
+    }
+    let (current_branch, head_sha, head_sym_target) = read_head_details(&git_dir, &refs);
     let head_short_sha = head_sha
         .as_deref()
         .map(|s| s.chars().take(7).collect())
@@ -1274,20 +1461,51 @@ pub fn inspect_repo_fallback(path: &Path) -> CoreResult<GitRepoInfo> {
         .collect();
     tags.sort();
 
-    // Walk up to 40 first-parent commits (loose or packed) from HEAD.
+    // Walk up to 40 commits (including merge parents) in newest-first order from HEAD.
     let mut commits = Vec::new();
-    let mut visited = HashSet::new();
-    let mut cur_sha = head_sha;
-    while let Some(sha) = cur_sha {
-        if commits.len() >= MAX_FALLBACK_COMMITS || !visited.insert(sha.clone()) {
+    let mut seen = HashSet::new();
+    let mut heap = BinaryHeap::new();
+    let mut next_priority = usize::MAX;
+    if let Some(ref start_sha) = head_sha {
+        if seen.insert(start_sha.clone()) {
+            if let Ok(parsed) = peel_to_commit(&common_dir, start_sha) {
+                heap.push(CommitQueueItem {
+                    timestamp: parsed.sort_timestamp,
+                    priority: next_priority,
+                    commit: parsed,
+                });
+                next_priority = next_priority.saturating_sub(1);
+            }
+        }
+    }
+    while let Some(item) = heap.pop() {
+        if commits.len() >= MAX_FALLBACK_COMMITS {
             break;
         }
-        let Ok(parsed) = peel_to_commit(&common_dir, &sha) else {
-            break;
-        };
-        commits.push(parsed.info);
-        cur_sha = parsed.first_parent;
+        let parent_shas = item.commit.info.parents.clone();
+        commits.push(item.commit.info);
+        for parent_sha in parent_shas {
+            if seen.insert(parent_sha.clone()) {
+                if let Ok(parsed_parent) = peel_to_commit(&common_dir, &parent_sha) {
+                    heap.push(CommitQueueItem {
+                        timestamp: parsed_parent.sort_timestamp,
+                        priority: next_priority,
+                        commit: parsed_parent,
+                    });
+                    next_priority = next_priority.saturating_sub(1);
+                }
+            }
+        }
     }
+
+    attach_fallback_ref_decorations(
+        &common_dir,
+        &refs,
+        &peeled_packed,
+        head_sha.as_deref(),
+        head_sym_target.as_deref(),
+        &mut commits,
+    );
 
     let index_entries = read_index_entries(&git_dir);
     let (is_dirty, conflict_files) = detect_dirty_and_conflicts(&worktree_root, &index_entries);
@@ -2130,9 +2348,15 @@ mod tests {
         assert!(info.tags.contains(&"v1.0".to_string()));
         assert_eq!(info.commits.len(), 3);
         assert_eq!(info.commits[0].subject, "Commit 3 feature");
+        assert_eq!(info.commits[0].parents, vec![info.commits[1].hash.clone()]);
+        assert_eq!(info.commits[0].refs, vec!["HEAD -> feature/packed".to_string()]);
         assert_eq!(info.commits[1].subject, "Commit 2 delta");
+        assert_eq!(info.commits[1].parents, vec![c1_sha.clone()]);
+        assert_eq!(info.commits[1].refs, vec!["main".to_string()]);
         assert_eq!(info.commits[2].subject, "Commit 1 base");
         assert_eq!(info.commits[2].hash, c1_sha);
+        assert!(info.commits[2].parents.is_empty());
+        assert_eq!(info.commits[2].refs, vec!["tag: v1.0".to_string()]);
 
         // `read_blob_fallback` reads blobs across HEAD, HEAD^, main, annotated tag v1.0, and INDEX!
         assert_eq!(

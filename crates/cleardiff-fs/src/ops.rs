@@ -887,6 +887,139 @@ pub fn create_dir_path(parent: &Path, dir_name: &str) -> CoreResult<String> {
     Ok(clean_display_path(&dst))
 }
 
+/// Report returned by [`copy_folder_structure_only`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyStructureReport {
+    pub created_dirs: usize,
+    pub existing_dirs: usize,
+    pub skipped_symlinks: usize,
+}
+
+/// Recreates the directory skeleton of `src_root` inside `dst_root` without copying any files.
+///
+/// Safety guarantees:
+/// - Rejects path traversal (`..`, NUL bytes) and archive virtual paths on both roots.
+/// - Refuses copying a folder's structure into itself or any of its descendants.
+/// - Never follows symbolic links or NTFS junctions in `src_root` (counts them in `skipped_symlinks`).
+/// - Strictly confines every created directory inside canonical `dst_root` and rejects destination symlinks.
+pub fn copy_folder_structure_only(
+    src_root: &str,
+    dst_root: &str,
+    max_depth: Option<usize>,
+) -> CoreResult<CopyStructureReport> {
+    let src = cleardiff_core::resolve_user_path(src_root)?;
+    let dst = cleardiff_core::resolve_user_path(dst_root)?;
+    reject_archive_virtual(&src, "复制目录结构")?;
+    reject_archive_virtual(&dst, "复制目录结构")?;
+
+    let src_meta = std::fs::symlink_metadata(&src).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound(clean_display_path(&src))
+        } else {
+            CoreError::Io(e)
+        }
+    })?;
+    if is_symlink_or_reparse(&src_meta) {
+        return Err(CoreError::PermissionDenied(format!(
+            "拒绝跟随源根目录符号链接 / Refusing to follow symlink source root: {}",
+            clean_display_path(&src)
+        )));
+    }
+    if !src_meta.is_dir() {
+        return Err(CoreError::InvalidInput(format!(
+            "源路径不是文件夹 / Source path is not a directory: {}",
+            clean_display_path(&src)
+        )));
+    }
+    if is_same_or_descendant(&src, &dst) {
+        return Err(CoreError::InvalidInput(format!(
+            "无法将目录结构复制到其自身或子目录中 / Cannot copy folder structure into itself or a descendant: {} -> {}",
+            clean_display_path(&src),
+            clean_display_path(&dst)
+        )));
+    }
+
+    match std::fs::symlink_metadata(&dst) {
+        Ok(dst_meta) => {
+            if is_symlink_or_reparse(&dst_meta) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "拒绝通过目标符号链接创建目录结构 / Refusing to write through destination symlink: {}",
+                    clean_display_path(&dst)
+                )));
+            }
+            if !dst_meta.is_dir() {
+                return Err(CoreError::InvalidInput(format!(
+                    "目标路径已存在且不是文件夹 / Destination exists and is not a directory: {}",
+                    clean_display_path(&dst)
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&dst)?;
+        }
+        Err(e) => return Err(CoreError::Io(e)),
+    }
+
+    let canon_dst = std::fs::canonicalize(&dst).unwrap_or_else(|_| dst.clone());
+    let effective_max_depth = max_depth.unwrap_or(512).min(512);
+    let mut report = CopyStructureReport::default();
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src, PathBuf::new(), 0)];
+
+    while let Some((cur_src, cur_rel, depth)) = stack.pop() {
+        if depth >= effective_max_depth {
+            continue;
+        }
+        for entry_res in std::fs::read_dir(&cur_src)? {
+            let entry = entry_res?;
+            let child_src = entry.path();
+            let sym_meta = std::fs::symlink_metadata(&child_src)?;
+            if is_symlink_or_reparse(&sym_meta) {
+                report.skipped_symlinks += 1;
+                continue;
+            }
+            if !sym_meta.is_dir() {
+                continue;
+            }
+            let child_rel = if cur_rel.as_os_str().is_empty() {
+                PathBuf::from(entry.file_name())
+            } else {
+                cur_rel.join(entry.file_name())
+            };
+            let rel_str = child_rel.to_string_lossy().replace('\\', "/");
+            let safe_rel = validate_rel_path(&rel_str)?;
+            let target_dir = resolve_confined_child_with_canon(&dst, &canon_dst, &safe_rel)?;
+
+            match std::fs::symlink_metadata(&target_dir) {
+                Ok(dst_meta) => {
+                    if is_symlink_or_reparse(&dst_meta) {
+                        return Err(CoreError::PermissionDenied(format!(
+                            "拒绝通过目标符号链接写入目录 / Destination symlink rejected: {}",
+                            clean_display_path(&target_dir)
+                        )));
+                    }
+                    if !dst_meta.is_dir() {
+                        return Err(CoreError::InvalidInput(format!(
+                            "目标路径已存在同名文件 / Destination already exists as a file: {}",
+                            clean_display_path(&target_dir)
+                        )));
+                    }
+                    report.existing_dirs += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&target_dir)?;
+                    report.created_dirs += 1;
+                }
+                Err(e) => return Err(CoreError::Io(e)),
+            }
+
+            stack.push((child_src, child_rel, depth + 1));
+        }
+    }
+
+    Ok(report)
+}
+
 /// Report returned by [`copy_entries_to_folder`].
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1552,6 +1685,114 @@ mod tests {
         assert!(move_path(&non_empty_a, &non_empty_b).is_err());
         assert!(non_empty_a.is_dir());
         assert!(non_empty_b.join("keep.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn copy_folder_structure_only_mirrors_dirs_respects_depth_and_guards_safety() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_ops_struct_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        std::fs::create_dir_all(src.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(src.join("empty_top")).unwrap();
+        std::fs::write(src.join("root.txt"), b"must not be copied").unwrap();
+        std::fs::write(src.join("a/b/secret.bin"), b"must not be copied").unwrap();
+
+        // 1. Depth-limited copy (max_depth = Some(1)): creates only top-level `a` and `empty_top`
+        let dst_d1 = tmp.join("dst_d1");
+        let rep_d1 = copy_folder_structure_only(
+            &src.to_string_lossy(),
+            &dst_d1.to_string_lossy(),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(rep_d1.created_dirs, 2);
+        assert_eq!(rep_d1.existing_dirs, 0);
+        assert_eq!(rep_d1.skipped_symlinks, 0);
+        assert!(dst_d1.join("a").is_dir());
+        assert!(dst_d1.join("empty_top").is_dir());
+        assert!(!dst_d1.join("a/b").exists());
+        assert!(!dst_d1.join("root.txt").exists());
+
+        // 2. Depth 0 creates destination root if missing but 0 subdirs
+        let dst_d0 = tmp.join("dst_d0");
+        let rep_d0 = copy_folder_structure_only(
+            &src.to_string_lossy(),
+            &dst_d0.to_string_lossy(),
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(rep_d0.created_dirs, 0);
+        assert!(dst_d0.is_dir());
+
+        // 3. Full recursive copy (max_depth = None) creates all 4 subdirs and zero files
+        let rep_full = copy_folder_structure_only(
+            &src.to_string_lossy(),
+            &dst.to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_full.created_dirs, 4);
+        assert_eq!(rep_full.existing_dirs, 0);
+        assert!(dst.join("a/b/c").is_dir());
+        assert!(dst.join("empty_top").is_dir());
+        assert!(!dst.join("root.txt").exists());
+        assert!(!dst.join("a/b/secret.bin").exists());
+
+        // 4. Re-running on existing target counts existing_dirs and creates 0 new dirs
+        let rep_again = copy_folder_structure_only(
+            &src.to_string_lossy(),
+            &dst.to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_again.created_dirs, 0);
+        assert_eq!(rep_again.existing_dirs, 4);
+
+        // 5. Safety guards: reject traversal, self/descendant, archive virtual, missing src
+        assert!(copy_folder_structure_only(&src.to_string_lossy(), "../escape_dst", None).is_err());
+        assert!(copy_folder_structure_only("../escape_src", &dst.to_string_lossy(), None).is_err());
+        assert!(
+            copy_folder_structure_only(&src.to_string_lossy(), &src.to_string_lossy(), None)
+                .is_err()
+        );
+        assert!(copy_folder_structure_only(
+            &src.to_string_lossy(),
+            &src.join("a/nested_dst").to_string_lossy(),
+            None
+        )
+        .is_err());
+        assert!(copy_folder_structure_only(
+            &tmp.join("no_such_src").to_string_lossy(),
+            &dst.to_string_lossy(),
+            None
+        )
+        .is_err());
+        assert!(
+            copy_folder_structure_only("C:/pkg.zip!/sub", &dst.to_string_lossy(), None).is_err()
+        );
+
+        // 6. Symlink skipping (Unix always allows unprivileged symlinks; Windows best-effort)
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside_dir");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, src.join("link_out")).unwrap();
+            let dst_sym = tmp.join("dst_sym");
+            let rep_sym = copy_folder_structure_only(
+                &src.to_string_lossy(),
+                &dst_sym.to_string_lossy(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(rep_sym.skipped_symlinks, 1);
+            assert!(!dst_sym.join("link_out").exists());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

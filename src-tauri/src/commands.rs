@@ -44,7 +44,8 @@ use cleardiff_remote::{
 };
 use cleardiff_diff::{
     apply_patch_text, apply_patch_to_directory, build_patch_side_by_side_preview, compare_semantic,
-    compute_line_detail_alignment, diff_texts, export_text_diff_html_localized,
+    compute_line_detail_alignment, dedupe_lines, diff_texts,
+    export_document_redline_html_localized, export_text_diff_html_localized,
     export_three_way_merge_html_localized, export_unified_patch, format_structured_text,
     merge_three_way_structured, merge_three_way_with_anchors, merge_three_way_with_options,
     merge_two_way_lines, parse_unified_patch, DirectoryPatchResult, LineDetailAlignment,
@@ -53,19 +54,21 @@ use cleardiff_diff::{
     TwoWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
-    apply_archive_batch_ops_any, batch_rename_entries, compare_folders, compare_folders_three_way,
-    compare_folders_with_control, compute_file_checksum, copy_entries_to_folder,
-    copy_file_into_zip, copy_path, create_dir_path, delete_path_with_mode, delete_zip_entry,
-    execute_folder_merge_with_options, execute_folder_sync_with_config, export_folder_diff_csv,
-    export_folder_diff_html_localized, export_folder_diff_patch, export_linked_folder_html_report,
+    analyze_folder_insights, apply_archive_batch_ops_any, batch_rename_entries, compare_folders,
+    compare_folders_three_way, compare_folders_with_control, compute_file_checksum,
+    copy_entries_to_folder, copy_file_into_zip, copy_folder_structure_only, copy_path,
+    create_dir_path, delete_path_with_mode, delete_zip_entry, execute_folder_merge_with_options,
+    execute_folder_sync_with_config, export_folder_diff_csv, export_folder_diff_html_localized,
+    export_folder_diff_patch, export_linked_folder_html_report, export_sync_plan_html_localized,
     find_duplicate_files_cancellable, list_nested_archive_entries, list_portable_devices,
     move_path, plan_folder_sync, read_nested_archive_entry_bytes, rename_path, rename_zip_entry,
     save_folder_snapshot, touch_path, validate_zip_inner_path, write_zip_entry,
-    ArchiveWriteSummary, BatchRenameOptions, BatchRenameReport, CopyToFolderReport, DuplicateGroup,
-    FileChecksumDto, FolderCompareOptions, FolderCompareProgress, FolderCompareResult,
-    FolderMergePlan, FolderMergeReport, LinkedHtmlReportResult, NestedArchiveEntry,
-    PortableDeviceInfo, SyncActionItem, SyncActionKind, SyncExecutionReport, SyncOptions, SyncPlan,
-    SyncPreset, ZipBatchOp, ZipMutationReport, MAX_ARCHIVE_ENTRY_BYTES,
+    ArchiveWriteSummary, BatchRenameOptions, BatchRenameReport, CopyStructureReport,
+    CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
+    FolderCompareProgress, FolderCompareResult, FolderInsightsReport, FolderMergePlan,
+    FolderMergeReport, LinkedHtmlReportResult, NestedArchiveEntry, PortableDeviceInfo,
+    SyncActionItem, SyncActionKind, SyncExecutionReport, SyncOptions, SyncPlan, SyncPreset,
+    ZipBatchOp, ZipMutationReport, MAX_ARCHIVE_ENTRY_BYTES,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
@@ -81,27 +84,33 @@ use cleardiff_git::{
     GIT_EMPTY_TREE_SHA, REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
-    apply_hex_edits, export_hex_diff_html_localized, find_and_replace_hex, find_hex_pattern,
-    find_next_hex_diff, inspect_binary_structure, patch_hex_file, read_hex_diff_only_page,
-    read_hex_dual_slice, read_hex_page, scan_hex_aligned, scan_hex_diff, BinaryStructureReport,
-    HexAlignedScan, HexBytePatch, HexDiffOnlyPage, HexDiffRange, HexDualSlice, HexEditOp,
-    HexEditResult, HexPageResult, HexReplaceReport, HexResyncOptions, HexScanSummary,
-    HexSearchMode, MAX_HEX_PAGE_BYTES,
+    apply_hex_edits, compute_hex_checksums, compute_hex_entropy_profile,
+    export_hex_diff_html_localized, extract_and_compare_strings, find_and_replace_hex,
+    find_hex_pattern, find_next_hex_diff, inspect_binary_structure, patch_hex_file,
+    read_hex_diff_only_page, read_hex_dual_slice, read_hex_page, scan_hex_aligned, scan_hex_diff,
+    BinaryStructureReport, HexAlignedScan, HexBytePatch, HexChecksumReport, HexDiffOnlyPage,
+    HexDiffRange, HexDualSlice, HexEditOp, HexEditResult, HexEntropyProfile, HexPageResult,
+    HexReplaceReport, HexResyncOptions, HexScanSummary, HexSearchMode, HexStringsCompareResult,
+    MAX_HEX_PAGE_BYTES,
 };
 use cleardiff_media::{
     auto_align_images, compare_file_info, compare_image_metadata, compare_images,
-    compare_images_with_options, FileInfoCompare, ImageAlignResult, ImageCompareOptions,
-    ImageCompareResult, ImageMetadataCompare,
+    compare_images_with_options, export_image_diff_html_localized, FileInfoCompare,
+    ImageAlignResult, ImageCompareOptions, ImageCompareResult, ImageMetadataCompare,
+    ImageMetadataCompareResult,
 };
 use cleardiff_table::{
     apply_table_structural_edits, compare_table_files, compare_tables, compare_workbook_sheets,
-    export_table_as_xlsx, export_table_diff_html_localized, is_table_editable, load_table_from_text,
+    export_merged_table_file, export_table_as_xlsx, export_table_diff_html_localized,
+    is_table_editable, load_table_from_text_with_options, merge_tables_three_way,
     save_table_cell_edits_for_sheet, SheetDiffSummary, TableCellEdit, TableCompareOptions,
-    TableCompareResult, TableEditResult, TableStructuralEdit,
+    TableCompareResult, TableEditResult, TableMergeResult, TableStructuralEdit,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
+
+use crate::cli::{execute_batch_script_text, BatchScriptRunResult};
 
 use crate::demo::{ensure_demo_workspace, DemoPathsDto};
 use crate::ide_vcs_integration::{IdeVcsIntegrationReport, IdeVcsToolStatus};
@@ -2902,6 +2911,7 @@ pub async fn plan_folder_sync_cmd(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_folder_sync_cmd(
     state: State<'_, AppState>,
     left_root: String,
@@ -2910,6 +2920,7 @@ pub async fn execute_folder_sync_cmd(
     permanent_delete: Option<bool>,
     backup_dir: Option<String>,
     sync_permissions: Option<bool>,
+    verify_after_copy: Option<bool>,
 ) -> Result<SyncExecutionReport, String> {
     let pref_perm = state
         .store
@@ -2925,6 +2936,7 @@ pub async fn execute_folder_sync_cmd(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let sync_perms = sync_permissions.unwrap_or(false);
+    let verify_copy = verify_after_copy.unwrap_or(false);
 
     if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
         let left_is_remote = is_remote_uri(&left_root);
@@ -3010,6 +3022,7 @@ pub async fn execute_folder_sync_cmd(
         permanent_delete: perm,
         backup_dir: clean_backup_dir,
         sync_permissions: sync_perms,
+        verify_after_copy: verify_copy,
     };
     let res = tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
@@ -3027,21 +3040,23 @@ pub async fn execute_folder_sync_cmd(
     }
     state.record_audit(
         "folder_sync",
-        if res.errors.is_empty() {
+        if res.errors.is_empty() && res.verification_failures == 0 {
             "ok"
         } else {
             "partial"
         },
         vec![l_after, r_after],
         format!(
-            "copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}, sync_perms={}",
+            "copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}, sync_perms={}, verified={}, verify_failures={}",
             res.copied_files,
             res.deleted_items,
             res.backed_up_count,
             res.skipped_items,
             res.bytes_transferred,
             perm,
-            sync_perms
+            sync_perms,
+            res.verified_files,
+            res.verification_failures
         ),
     );
     Ok(res)
@@ -3441,18 +3456,8 @@ pub async fn compare_table_texts_cmd(
 ) -> Result<TableCompareResult, String> {
     tokio::task::spawn_blocking(move || {
         let opts = options.unwrap_or_default();
-        let l = load_table_from_text(
-            &left_text,
-            is_json,
-            opts.delimiter.as_deref(),
-            opts.has_header,
-        )?;
-        let r = load_table_from_text(
-            &right_text,
-            is_json,
-            opts.delimiter.as_deref(),
-            opts.has_header,
-        )?;
+        let l = load_table_from_text_with_options(&left_text, is_json, &opts)?;
+        let r = load_table_from_text_with_options(&right_text, is_json, &opts)?;
         Ok::<TableCompareResult, cleardiff_core::CoreError>(compare_tables(&l, &r, &opts))
     })
     .await
@@ -7603,6 +7608,391 @@ pub async fn refresh_cloud_oauth_token_cmd(
             &refresh_token,
             token_endpoint_override.as_deref(),
         )
+    })
+    .await
+    .map_err(map_err)?
+}
+
+// ============================================================================
+// ClearDiff v1.11.0 Commands: Redline Report, Line Dedupe, Folder Insights &
+// Structure Copy, Sync Plan HTML, Batch Script Runner, 3-Way Table Merge &
+// Export, Image Diff HTML, Hex Checksums / Entropy / Strings Extraction
+// ============================================================================
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_document_redline_html_cmd(
+    state: State<'_, AppState>,
+    left_title: String,
+    right_title: String,
+    left_text: String,
+    right_text: String,
+    options: Option<TextDiffOptions>,
+    locale: Option<String>,
+) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    tokio::task::spawn_blocking(move || {
+        let opts = options.unwrap_or_default();
+        let diff = diff_texts(&left_text, &right_text, &opts);
+        export_document_redline_html_localized(&left_title, &right_title, &diff, &active_locale)
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn dedupe_text_lines_cmd(
+    text: String,
+    case_insensitive: bool,
+    preserve_order: bool,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || dedupe_lines(&text, case_insensitive, preserve_order))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn analyze_folder_insights_cmd(
+    left_root: String,
+    right_root: String,
+    max_files: Option<usize>,
+) -> Result<FolderInsightsReport, String> {
+    if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
+        return Err(
+            "文件夹存储洞察与重复分析仅支持本地目录 / Folder insights analysis supports local directories only"
+                .into(),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        analyze_folder_insights(&left_root, &right_root, max_files.unwrap_or(0))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn copy_folder_structure_cmd(
+    state: State<'_, AppState>,
+    src_root: String,
+    dst_root: String,
+    max_depth: Option<usize>,
+) -> Result<CopyStructureReport, String> {
+    if is_remote_uri(&src_root) || is_remote_uri(&dst_root) {
+        return Err(
+            "仅复制目录结构不支持远程路径 / Copy folder structure only supports local directories"
+                .into(),
+        );
+    }
+    if let Ok(d) = resolve_user_path(&dst_root) {
+        state.watcher.mark_self_write_dir(&d);
+    }
+    let src_audit = src_root.clone();
+    let dst_audit = dst_root.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        copy_folder_structure_only(&src_root, &dst_root, max_depth)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(d) = resolve_user_path(&dst_audit) {
+        state.watcher.mark_self_write_dir(&d);
+    }
+    state.record_audit(
+        "copy_folder_structure",
+        "ok",
+        vec![src_audit, dst_audit],
+        format!(
+            "created={}, existing={}, skipped_symlinks={}",
+            report.created_dirs, report.existing_dirs, report.skipped_symlinks
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn export_sync_plan_html_cmd(
+    state: State<'_, AppState>,
+    plan: SyncPlan,
+    report: Option<SyncExecutionReport>,
+    locale: Option<String>,
+) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    tokio::task::spawn_blocking(move || {
+        export_sync_plan_html_localized(&plan, report.as_ref(), &active_locale)
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn run_batch_script_cmd(
+    state: State<'_, AppState>,
+    script_text: String,
+    args: Vec<String>,
+    dry_run: bool,
+) -> Result<BatchScriptRunResult, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        execute_batch_script_text(&script_text, &args, dry_run)
+    })
+    .await
+    .map_err(map_err)?;
+    state.record_audit(
+        "run_batch_script",
+        if res.ok { "ok" } else { "error" },
+        Vec::new(),
+        format!(
+            "steps={}, exit_code={}, dry_run={}, errors={}",
+            res.executed_steps,
+            res.exit_code,
+            dry_run,
+            res.errors.len()
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn merge_tables_three_way_cmd(
+    state: State<'_, AppState>,
+    base_path: String,
+    left_path: String,
+    right_path: String,
+    options: Option<TableCompareOptions>,
+    archive_password: Option<String>,
+) -> Result<TableMergeResult, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<TableMergeResult, String> {
+        let b = materialize_side_path_to_temp(
+            &base_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let opts = options.unwrap_or_default();
+        merge_tables_three_way(
+            &clean_display_path(b.as_path()),
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            &opts,
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn export_merged_table_cmd(
+    state: State<'_, AppState>,
+    output_path: String,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+    sheet_name: Option<String>,
+) -> Result<usize, String> {
+    if is_remote_uri(&output_path) || is_readonly_virtual_path(&output_path) {
+        return Err(
+            "无法将合并表格写入只读虚拟路径或远程路径 / Cannot write merged table to read-only virtual or remote path"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&output_path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let out_audit = output_path.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_user_path(&output_path)?;
+        export_merged_table_file(
+            &clean_display_path(&resolved),
+            &headers,
+            &rows,
+            sheet_name.as_deref(),
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(p) = resolve_user_path(&out_audit) {
+        state.watcher.mark_self_write(&p);
+    }
+    state.record_audit(
+        "export_merged_table",
+        "ok",
+        vec![out_audit],
+        format!("rows={written}"),
+    );
+    Ok(written)
+}
+
+#[tauri::command]
+pub async fn export_image_diff_html_cmd(
+    state: State<'_, AppState>,
+    result: ImageCompareResult,
+    metadata: Option<ImageMetadataCompareResult>,
+    locale: Option<String>,
+) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    tokio::task::spawn_blocking(move || {
+        export_image_diff_html_localized(&result, metadata.as_ref(), &active_locale)
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compute_hex_checksums_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    start_offset: u64,
+    length: Option<u64>,
+    archive_password: Option<String>,
+) -> Result<HexChecksumReport, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexChecksumReport, String> {
+        let m = materialize_side_path_to_temp(
+            &path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let mut rep =
+            compute_hex_checksums(&clean_display_path(m.as_path()), start_offset, length)
+                .map_err(map_err)?;
+        if is_virtual_or_remote_path(&path) {
+            rep.path = path;
+        }
+        Ok(rep)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn compute_hex_entropy_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    num_bins: Option<usize>,
+    archive_password: Option<String>,
+) -> Result<HexEntropyProfile, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexEntropyProfile, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        compute_hex_entropy_profile(
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            num_bins.unwrap_or(0),
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_hex_strings_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    min_len: Option<usize>,
+    include_utf16le: Option<bool>,
+    max_items: Option<usize>,
+    archive_password: Option<String>,
+) -> Result<HexStringsCompareResult, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexStringsCompareResult, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        extract_and_compare_strings(
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            min_len.unwrap_or(4),
+            include_utf16le.unwrap_or(true),
+            max_items.unwrap_or(0),
+        )
+        .map_err(map_err)
     })
     .await
     .map_err(map_err)?

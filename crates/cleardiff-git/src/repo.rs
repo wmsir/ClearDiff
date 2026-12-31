@@ -657,8 +657,9 @@ pub(crate) fn collect_git_log_env(
     let mut args = vec![
         "log",
         "-z",
+        "--decorate=short",
         "--date=format:%Y-%m-%d %H:%M",
-        "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%s",
+        "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%P%x1f%D%x1f%s",
     ];
     args.extend_from_slice(extra_args);
     let Ok(output) = run_git_env(Some(repo_root), envs, &args) else {
@@ -681,7 +682,7 @@ pub(crate) fn parse_git_log_z(raw: &[u8]) -> Vec<GitCommitInfo> {
             continue;
         }
         let text = String::from_utf8_lossy(chunk);
-        let mut fields = text.splitn(5, '\x1f');
+        let mut fields = text.splitn(7, '\x1f');
         let hash = fields
             .next()
             .unwrap_or("")
@@ -690,11 +691,24 @@ pub(crate) fn parse_git_log_z(raw: &[u8]) -> Vec<GitCommitInfo> {
         let short_hash = fields.next().unwrap_or("").trim().to_string();
         let author = fields.next().unwrap_or("").trim().to_string();
         let date = fields.next().unwrap_or("").trim().to_string();
+        let parents_raw = fields.next().unwrap_or("").trim();
+        let refs_raw = fields.next().unwrap_or("").trim();
         let subject = fields
             .next()
             .unwrap_or("")
             .trim_matches(['\r', '\n'])
             .to_string();
+        let parents = parents_raw
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let refs = refs_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
         if !hash.is_empty() {
             commits.push(GitCommitInfo {
                 hash,
@@ -702,6 +716,8 @@ pub(crate) fn parse_git_log_z(raw: &[u8]) -> Vec<GitCommitInfo> {
                 author,
                 date,
                 subject,
+                parents,
+                refs,
             });
         }
     }

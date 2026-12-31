@@ -7,10 +7,13 @@ import {
   applyTableStructuralEdits,
   compareTableFiles,
   compareWorkbookSheets,
+  exportMergedTable,
   exportTableAsXlsx,
   exportTableDiffHtml as exportTableDiffHtmlIpc,
+  mergeTablesThreeWay,
   pickFile,
   saveExportReport,
+  saveFileDialog,
   saveTableCellEdits,
 } from '../api/ipc';
 import type {
@@ -19,9 +22,13 @@ import type {
   TableAlignedRow,
   TableCellEdit,
   TableColumnRule,
+  TableColumnSummary,
   TableColumnType,
   TableCompareOptions,
   TableCompareResult,
+  TableMergeResult,
+  TableMergeRow,
+  TableMergeRowKind,
   TableStructuralEdit,
 } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
@@ -92,6 +99,34 @@ const emit = defineEmits<{
 const d = props.defaultOptions ?? {};
 const pick = <T,>(k: string, fallback: T): T => (d[k] !== undefined && typeof d[k] === typeof fallback ? (d[k] as T) : fallback);
 
+const TABLE_FILE_EXTENSIONS = [
+  'csv',
+  'tsv',
+  'txt',
+  'xlsx',
+  'xls',
+  'xlsm',
+  'xlsb',
+  'ods',
+  'json',
+  'jsonl',
+  'ndjson',
+  'md',
+  'markdown',
+  'html',
+  'htm',
+  'db',
+  'sqlite',
+  'sqlite3',
+];
+
+type TableViewMode = 'compare' | 'merge3';
+type MergeCellChoice = 'left' | 'right' | 'base' | 'custom';
+type MergeExportFormat = 'csv' | 'tsv' | 'xlsx' | 'json';
+
+const tableMode = ref<TableViewMode>('compare');
+const basePathIn = ref('');
+const baseSheet = ref('');
 const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
 const loadedLeftPath = ref('');
@@ -110,15 +145,46 @@ const ignoredCols = ref<number[]>([]);
 const columnRules = ref<Record<number, TableColumnRule>>({});
 const columnOrder = ref<number[]>([]);
 const showColManager = ref(false);
+const showColSummary = ref(pick('showColSummary', true));
 const ignoreCase = ref(pick('ignoreCase', false));
 const ignoreWhitespace = ref(pick('ignoreWhitespace', true));
 const numericTol = ref<string>(pick('numericTol', ''));
+const fixedWidthsInput = ref<string>(pick('fixedWidthsInput', ''));
 const onlyDiffCols = ref(pick('onlyDiffCols', false));
 const compareFormulas = ref(pick('compareFormulas', false));
 const sortBeforeCompare = ref(pick('sortBeforeCompare', false));
 const leftSheet = ref<string>('');
 const rightSheet = ref<string>('');
 const addKeySelect = ref<string>('');
+
+const parsedFixedWidths = computed<number[]>(() => {
+  const raw = fixedWidthsInput.value.trim();
+  if (!raw) return [];
+  const out: number[] = [];
+  for (const part of raw.split(/[,;\s]+/)) {
+    if (!part) continue;
+    const n = Number(part);
+    if (Number.isInteger(n) && n > 0 && n <= 10000) {
+      out.push(n);
+    }
+  }
+  return out;
+});
+
+// 3-Way Table Merge state
+let mergeSeq = 0;
+const mergeLoading = ref(false);
+const mergeExporting = ref(false);
+const mergeExportFormat = ref<MergeExportFormat>('csv');
+const mergeResult = shallowRef<TableMergeResult | null>(null);
+const mergeFilter = ref<'all' | 'conflicts' | 'changed' | 'equal'>('all');
+const mergeCellOverrides = shallowRef<Map<string, { value: string; choice: MergeCellChoice }>>(new Map());
+const mergeRowIncluded = shallowRef<Map<number, boolean>>(new Map());
+const activeConflictIdx = ref<number>(-1);
+const mergeInlineEdit = ref<{ rowIndex: number; colIdx: number; value: string } | null>(null);
+const mergeInlineInputEl = ref<HTMLInputElement | null>(null);
+const mergeTableScrollEl = ref<HTMLDivElement | null>(null);
+const mergeRowLimit = ref<number>(500);
 
 const sheetSummaries = shallowRef<SheetDiffSummary[]>([]);
 const sheetOverviewLoading = ref(false);
@@ -131,19 +197,36 @@ const structSide = ref<'left' | 'right'>('left');
 const structBusy = ref(false);
 const exportingXlsx = ref(false);
 
-watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numericTol, onlyDiffCols, compareFormulas, sortBeforeCompare], () => {
-  emit('update-default-options', {
-    delimiter: delimiter.value,
-    hasHeader: hasHeader.value,
-    alignByHeader: alignByHeader.value,
-    ignoreCase: ignoreCase.value,
-    ignoreWhitespace: ignoreWhitespace.value,
-    numericTol: numericTol.value,
-    onlyDiffCols: onlyDiffCols.value,
-    compareFormulas: compareFormulas.value,
-    sortBeforeCompare: sortBeforeCompare.value,
-  });
-});
+watch(
+  [
+    delimiter,
+    hasHeader,
+    alignByHeader,
+    ignoreCase,
+    ignoreWhitespace,
+    numericTol,
+    fixedWidthsInput,
+    showColSummary,
+    onlyDiffCols,
+    compareFormulas,
+    sortBeforeCompare,
+  ],
+  () => {
+    emit('update-default-options', {
+      delimiter: delimiter.value,
+      hasHeader: hasHeader.value,
+      alignByHeader: alignByHeader.value,
+      ignoreCase: ignoreCase.value,
+      ignoreWhitespace: ignoreWhitespace.value,
+      numericTol: numericTol.value,
+      fixedWidthsInput: fixedWidthsInput.value,
+      showColSummary: showColSummary.value,
+      onlyDiffCols: onlyDiffCols.value,
+      compareFormulas: compareFormulas.value,
+      sortBeforeCompare: sortBeforeCompare.value,
+    });
+  },
+);
 
 watch(
   () => [props.leftPath, props.rightPath],
@@ -249,6 +332,7 @@ async function runCompare(skipConfirm = false) {
       columnOrder: columnOrder.value,
       compareFormulas: compareFormulas.value,
       sortBeforeCompare: sortBeforeCompare.value,
+      ...(parsedFixedWidths.value.length > 0 ? { fixedWidths: parsedFixedWidths.value } : {}),
     };
     const res = (await compareTableFiles(l, r, opts)) as TableCompareResultV3;
     if (seq !== compareSeq) return;
@@ -371,26 +455,445 @@ function toggleCompareFormulas() {
   void runCompare();
 }
 
-async function browseSide(side: 'left' | 'right') {
+async function browseSide(side: 'base' | 'left' | 'right') {
   try {
-    if (!(await confirmDiscardPendingEdits())) return;
-    const picked = await pickFile(
-      side === 'left' ? tr('选择左侧表格文件', 'Choose left table file') : tr('选择右侧表格文件', 'Choose right table file'),
-      'Table Files',
-      ['csv', 'tsv', 'txt', 'xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'json', 'html', 'htm'],
-    );
+    if (side !== 'base' && tableMode.value === 'compare' && !(await confirmDiscardPendingEdits())) return;
+    const title =
+      side === 'base'
+        ? tr('选择基准表格文件', 'Choose base table file')
+        : side === 'left'
+          ? tr('选择左侧表格文件', 'Choose left table file')
+          : tr('选择右侧表格文件', 'Choose right table file');
+    const picked = await pickFile(title, 'Table Files', TABLE_FILE_EXTENSIONS);
     if (!picked) return;
-    if (side === 'left') {
+    if (side === 'base') {
+      basePathIn.value = picked;
+      baseSheet.value = '';
+    } else if (side === 'left') {
       leftPathIn.value = picked;
       leftSheet.value = '';
     } else {
       rightPathIn.value = picked;
       rightSheet.value = '';
     }
-    emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-    if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare(true);
+    if (side !== 'base') {
+      emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+    }
+    if (tableMode.value === 'merge3') {
+      if (basePathIn.value.trim() && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+        void runThreeWayMerge();
+      }
+    } else if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void runCompare(true);
+    }
   } catch (err) {
     emit('notify', String(err), 'error');
+  }
+}
+
+function onOptionChanged() {
+  if (tableMode.value === 'merge3') {
+    if (basePathIn.value.trim() && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void runThreeWayMerge();
+    }
+  } else {
+    void runCompare();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric column summaries (2-Way footer bar)
+// ---------------------------------------------------------------------------
+const numericColumnSummaries = computed<TableColumnSummary[]>(() =>
+  (result.value?.columnSummaries ?? []).filter(
+    (s) => s.leftNumericCount > 0 || s.rightNumericCount > 0,
+  ),
+);
+
+function formatSummaryNumber(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return '—';
+  if (Math.abs(val) >= 1000) {
+    return val.toLocaleString(undefined, { maximumFractionDigits: 4 });
+  }
+  return String(Number(val.toFixed(4)));
+}
+
+function formatSummaryDelta(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return '—';
+  if (Math.abs(val) < 1e-12) return '0';
+  const sign = val > 0 ? '+' : '-';
+  return `${sign}${formatSummaryNumber(Math.abs(val))}`;
+}
+
+function summaryDeltaClass(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val) || Math.abs(val) < 1e-12) return 'delta-zero';
+  return val > 0 ? 'delta-pos' : 'delta-neg';
+}
+
+// ---------------------------------------------------------------------------
+// 3-Way Table Merge (Base / Left / Right)
+// ---------------------------------------------------------------------------
+function mergeCellKey(rowIndex: number, colIdx: number): string {
+  return `${rowIndex}:${colIdx}`;
+}
+
+function isMergeRowIncluded(row: TableMergeRow): boolean {
+  return mergeRowIncluded.value.get(row.rowIndex) ?? row.includeInOutput;
+}
+
+function toggleMergeRowIncluded(row: TableMergeRow) {
+  const next = new Map(mergeRowIncluded.value);
+  next.set(row.rowIndex, !isMergeRowIncluded(row));
+  mergeRowIncluded.value = next;
+}
+
+function effectiveMergeCellValue(row: TableMergeRow, colIdx: number): string {
+  const ov = mergeCellOverrides.value.get(mergeCellKey(row.rowIndex, colIdx));
+  if (ov !== undefined) return ov.value;
+  return row.cells[colIdx]?.merged ?? '';
+}
+
+function mergeCellChoice(row: TableMergeRow, colIdx: number): MergeCellChoice | null {
+  return mergeCellOverrides.value.get(mergeCellKey(row.rowIndex, colIdx))?.choice ?? null;
+}
+
+function isMergeCellUnresolved(row: TableMergeRow, colIdx: number): boolean {
+  const c = row.cells[colIdx];
+  return Boolean(c?.conflict && !mergeCellOverrides.value.has(mergeCellKey(row.rowIndex, colIdx)));
+}
+
+function resolveMergeCell(row: TableMergeRow, colIdx: number, choice: 'left' | 'right' | 'base') {
+  const c = row.cells[colIdx];
+  if (!c) return;
+  const val = choice === 'left' ? (c.left ?? '') : choice === 'right' ? (c.right ?? '') : (c.base ?? '');
+  const next = new Map(mergeCellOverrides.value);
+  next.set(mergeCellKey(row.rowIndex, colIdx), { value: val, choice });
+  mergeCellOverrides.value = next;
+  if (
+    mergeInlineEdit.value &&
+    mergeInlineEdit.value.rowIndex === row.rowIndex &&
+    mergeInlineEdit.value.colIdx === colIdx
+  ) {
+    mergeInlineEdit.value = null;
+  }
+}
+
+function resolveAllMergeConflicts(choice: 'left' | 'right' | 'base') {
+  const res = mergeResult.value;
+  if (!res) return;
+  const next = new Map(mergeCellOverrides.value);
+  let resolved = 0;
+  for (const row of res.rows) {
+    for (let ci = 0; ci < row.cells.length; ci++) {
+      const c = row.cells[ci];
+      if (!c.conflict) continue;
+      const val = choice === 'left' ? (c.left ?? '') : choice === 'right' ? (c.right ?? '') : (c.base ?? '');
+      next.set(mergeCellKey(row.rowIndex, ci), { value: val, choice });
+      resolved++;
+    }
+  }
+  mergeCellOverrides.value = next;
+  mergeInlineEdit.value = null;
+  if (resolved > 0) {
+    emit(
+      'notify',
+      tr('已批量处理冲突单元格：', 'Resolved conflicting cells: ') + String(resolved),
+      'success',
+    );
+  }
+}
+
+function startMergeInlineEdit(row: TableMergeRow, colIdx: number) {
+  mergeInlineEdit.value = {
+    rowIndex: row.rowIndex,
+    colIdx,
+    value: effectiveMergeCellValue(row, colIdx),
+  };
+  void nextTick(() => {
+    mergeInlineInputEl.value?.focus();
+    mergeInlineInputEl.value?.select();
+  });
+}
+
+function commitMergeInlineEdit() {
+  const ed = mergeInlineEdit.value;
+  if (!ed) return;
+  const next = new Map(mergeCellOverrides.value);
+  next.set(mergeCellKey(ed.rowIndex, ed.colIdx), { value: ed.value, choice: 'custom' });
+  mergeCellOverrides.value = next;
+  mergeInlineEdit.value = null;
+}
+
+function cancelMergeInlineEdit() {
+  mergeInlineEdit.value = null;
+}
+
+const mergeConflictCells = computed<Array<{ rowIndex: number; colIdx: number }>>(() => {
+  const res = mergeResult.value;
+  if (!res) return [];
+  const out: Array<{ rowIndex: number; colIdx: number }> = [];
+  for (const row of res.rows) {
+    for (let ci = 0; ci < row.cells.length; ci++) {
+      if (row.cells[ci]?.conflict) {
+        out.push({ rowIndex: row.rowIndex, colIdx: ci });
+      }
+    }
+  }
+  return out;
+});
+
+const unresolvedConflictCount = computed<number>(() => {
+  let count = 0;
+  for (const item of mergeConflictCells.value) {
+    if (!mergeCellOverrides.value.has(mergeCellKey(item.rowIndex, item.colIdx))) {
+      count++;
+    }
+  }
+  return count;
+});
+
+const activeMergeConflictKey = computed<string>(() => {
+  const item = mergeConflictCells.value[activeConflictIdx.value];
+  return item ? mergeCellKey(item.rowIndex, item.colIdx) : '';
+});
+
+const mergeSummaryCounts = computed(() => {
+  const res = mergeResult.value;
+  if (!res) {
+    return {
+      equal: 0,
+      autoMerged: 0,
+      conflictRows: 0,
+      conflictCells: 0,
+      unresolvedCells: 0,
+      added: 0,
+      deleted: 0,
+      outputRows: 0,
+    };
+  }
+  const s = res.summary;
+  let outputRows = 0;
+  for (const row of res.rows) {
+    if (isMergeRowIncluded(row)) outputRows++;
+  }
+  return {
+    equal: s.equalRows,
+    autoMerged: s.autoLeftRows + s.autoRightRows + s.autoBothSameRows,
+    conflictRows: s.conflictRows,
+    conflictCells: s.conflictCells,
+    unresolvedCells: unresolvedConflictCount.value,
+    added: s.addedLeftRows + s.addedRightRows,
+    deleted: s.deletedLeftRows + s.deletedRightRows,
+    outputRows,
+  };
+});
+
+const filteredMergeRows = computed<TableMergeRow[]>(() => {
+  const res = mergeResult.value;
+  if (!res) return [];
+  if (mergeFilter.value === 'all') return res.rows;
+  if (mergeFilter.value === 'conflicts') return res.rows.filter((r) => r.conflictCount > 0);
+  if (mergeFilter.value === 'changed') return res.rows.filter((r) => r.kind !== 'equal');
+  return res.rows.filter((r) => r.kind === 'equal');
+});
+
+const displayedMergeRows = computed<TableMergeRow[]>(() =>
+  filteredMergeRows.value.slice(0, mergeRowLimit.value),
+);
+
+function mergeKindBadge(kind: TableMergeRowKind): string {
+  switch (kind) {
+    case 'equal':
+      return '=';
+    case 'autoLeft':
+      return '←L';
+    case 'autoRight':
+      return 'R→';
+    case 'autoBothSame':
+      return '≈';
+    case 'conflict':
+      return '!';
+    case 'addedLeft':
+      return '+L';
+    case 'addedRight':
+      return '+R';
+    case 'deletedLeft':
+      return '−L';
+    case 'deletedRight':
+      return '−R';
+    default:
+      return '·';
+  }
+}
+
+function mergeKindTitle(kind: TableMergeRowKind): string {
+  switch (kind) {
+    case 'equal':
+      return tr('三方相同', 'Equal across all three');
+    case 'autoLeft':
+      return tr('自动采用左侧修改', 'Auto-merged from Left');
+    case 'autoRight':
+      return tr('自动采用右侧修改', 'Auto-merged from Right');
+    case 'autoBothSame':
+      return tr('左右修改一致，已自动合并', 'Both sides changed identically (auto-merged)');
+    case 'conflict':
+      return tr('存在冲突，需确认采用值', 'Conflict — choose Left, Right, Base, or edit inline');
+    case 'addedLeft':
+      return tr('左侧新增行', 'Row added on Left');
+    case 'addedRight':
+      return tr('右侧新增行', 'Row added on Right');
+    case 'deletedLeft':
+      return tr('左侧删除行', 'Row deleted on Left');
+    case 'deletedRight':
+      return tr('右侧删除行', 'Row deleted on Right');
+    default:
+      return kind;
+  }
+}
+
+function jumpMergeConflict(step: 1 | -1) {
+  const list = mergeConflictCells.value;
+  if (list.length === 0) {
+    emit('notify', tr('当前三路合并没有冲突单元格', 'No conflicting cells in this 3-way merge'), 'info');
+    return;
+  }
+  if (mergeFilter.value === 'equal') {
+    mergeFilter.value = 'all';
+  }
+  const n = list.length;
+  const cur = activeConflictIdx.value;
+  let nextIdx = cur < 0 ? (step === 1 ? 0 : n - 1) : (cur + step + n) % n;
+  // Prefer next/prev unresolved conflict when some remain
+  if (unresolvedConflictCount.value > 0) {
+    for (let k = 1; k <= n; k++) {
+      const idx = cur < 0 ? (step === 1 ? k - 1 : n - k) : (cur + step * k + n * k) % n;
+      const cand = list[idx];
+      if (!mergeCellOverrides.value.has(mergeCellKey(cand.rowIndex, cand.colIdx))) {
+        nextIdx = idx;
+        break;
+      }
+    }
+  }
+  activeConflictIdx.value = nextIdx;
+  const target = list[nextIdx];
+  const visibleIdx = filteredMergeRows.value.findIndex((r) => r.rowIndex === target.rowIndex);
+  if (visibleIdx >= mergeRowLimit.value) {
+    mergeRowLimit.value = visibleIdx + 100;
+  }
+  void nextTick(() => {
+    const key = mergeCellKey(target.rowIndex, target.colIdx);
+    const cellEl = mergeTableScrollEl.value?.querySelector<HTMLElement>(
+      `[data-merge-cell="${key}"]`,
+    );
+    cellEl?.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+  });
+}
+
+async function runThreeWayMerge() {
+  const b = basePathIn.value.trim();
+  const l = leftPathIn.value.trim();
+  const r = rightPathIn.value.trim();
+  if (!b || !l || !r) {
+    emit(
+      'notify',
+      tr('请先选择基准、左侧与右侧三个表格文件', 'Please select Base, Left, and Right table files first'),
+      'info',
+    );
+    return;
+  }
+  emit('update-paths', l, r);
+  const seq = ++mergeSeq;
+  mergeLoading.value = true;
+  try {
+    const tolVal = numericTol.value.trim() === '' ? null : Number(numericTol.value);
+    const opts: TableCompareOptions = {
+      delimiter: delimiter.value || null,
+      hasHeader: hasHeader.value,
+      keyColumns: keyCols.value,
+      ignoreCase: ignoreCase.value,
+      ignoreWhitespace: ignoreWhitespace.value,
+      numericTolerance: tolVal != null && !Number.isNaN(tolVal) ? tolVal : null,
+      leftSheet: leftSheet.value || baseSheet.value || null,
+      rightSheet: rightSheet.value || baseSheet.value || null,
+      alignByHeader: alignByHeader.value && hasHeader.value,
+      ignoredColumns: ignoredCols.value,
+      compareFormulas: compareFormulas.value,
+      sortBeforeCompare: sortBeforeCompare.value,
+      ...(parsedFixedWidths.value.length > 0 ? { fixedWidths: parsedFixedWidths.value } : {}),
+    };
+    const res = await mergeTablesThreeWay(b, l, r, opts);
+    if (seq !== mergeSeq) return;
+    mergeResult.value = res;
+    mergeCellOverrides.value = new Map();
+    mergeRowIncluded.value = new Map();
+    mergeInlineEdit.value = null;
+    activeConflictIdx.value = -1;
+    mergeRowLimit.value = 500;
+    if (res.activeBaseSheet) baseSheet.value = res.activeBaseSheet;
+    if (res.activeLeftSheet) leftSheet.value = res.activeLeftSheet;
+    if (res.activeRightSheet) rightSheet.value = res.activeRightSheet;
+    const s = res.summary;
+    emit(
+      'status',
+      tr('三路合并完成', '3-Way Merge ready') +
+        ` · ${tr('总行', 'Rows')}: ${s.totalRows} · ${tr('自动合并', 'Auto')}: ${s.autoLeftRows + s.autoRightRows + s.autoBothSameRows} · ${tr('冲突格', 'Conflicts')}: ${s.conflictCells}`,
+    );
+  } catch (err) {
+    if (seq !== mergeSeq) return;
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === mergeSeq) mergeLoading.value = false;
+  }
+}
+
+async function exportMergedTableFile() {
+  const res = mergeResult.value;
+  if (!res || mergeExporting.value) return;
+  if (unresolvedConflictCount.value > 0) {
+    const proceed = await appConfirm(
+      tr(
+        '仍有未手动解决的冲突单元格，是否按当前显示的合并值导出？',
+        'There are unresolved conflict cells. Export using the currently displayed merged values anyway?',
+      ),
+      { title: tr('导出合并表格', 'Export Merged Table') },
+    );
+    if (!proceed) return;
+  }
+  const fmt = mergeExportFormat.value;
+  const exts = [fmt, 'csv', 'tsv', 'xlsx', 'json'].filter((v, i, a) => a.indexOf(v) === i);
+  mergeExporting.value = true;
+  try {
+    const outPath = await saveFileDialog(
+      tr('导出合并表格', 'Export Merged Table'),
+      `merged-table-${Date.now()}.${fmt}`,
+      'Table Files',
+      exts,
+    );
+    if (!outPath) return;
+    const rowsToExport: string[][] = [];
+    for (const row of res.rows) {
+      if (!isMergeRowIncluded(row)) continue;
+      rowsToExport.push(row.cells.map((_, ci) => effectiveMergeCellValue(row, ci)));
+    }
+    const sheetName = res.activeLeftSheet ?? res.activeBaseSheet ?? null;
+    const written = await exportMergedTable(outPath, res.headers, rowsToExport, sheetName);
+    emit(
+      'notify',
+      tr('已导出合并表格：', 'Exported merged table: ') + `${outPath} (${written})`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    mergeExporting.value = false;
+  }
+}
+
+function setTableMode(nextMode: TableViewMode) {
+  if (tableMode.value === nextMode) return;
+  tableMode.value = nextMode;
+  if (nextMode === 'merge3' && !basePathIn.value.trim() && leftPathIn.value.trim()) {
+    // Keep base empty so user explicitly picks or enters Base table
   }
 }
 
@@ -1617,8 +2120,17 @@ function isBlockedByOverlay(): boolean {
 }
 
 function onWindowKeydown(e: KeyboardEvent) {
-  if (!rootEl.value || rootEl.value.offsetParent === null || !result.value) return;
+  if (!rootEl.value || rootEl.value.offsetParent === null) return;
   if (isBlockedByOverlay()) return;
+  if (tableMode.value === 'merge3') {
+    if (!mergeResult.value) return;
+    if (e.key === 'F7') {
+      e.preventDefault();
+      jumpMergeConflict(e.shiftKey ? -1 : 1);
+    }
+    return;
+  }
+  if (!result.value) return;
   const key = e.key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 's') {
     if (editor.value) applyEditor();
@@ -1806,202 +2318,331 @@ onUnmounted(() => {
 <template>
   <div ref="rootEl" class="session-view" @contextmenu="onViewContextMenu">
     <div class="session-toolbar">
-      <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
-        <Icon name="refresh" :size="13" /> {{ t('compare') }}
-      </button>
-      <div class="toolbar-sep" />
-      <button
-        class="btn sm"
-        :disabled="!result || diffRowIndices.length === 0"
-        :title="`${t('tblPrevDiffRow')} (Shift+F7)`"
-        @click="jumpDiffRow(-1)"
-      >
-        <Icon name="arrowUp" :size="13" />
-      </button>
-      <button
-        class="btn sm"
-        :disabled="!result || diffRowIndices.length === 0"
-        :title="`${t('tblNextDiffRow')} (F7)`"
-        @click="jumpDiffRow(1)"
-      >
-        <Icon name="arrowDown" :size="13" />
-      </button>
-      <template v-if="result && (leftEditable || rightEditable)">
+      <div class="tbl-mode-seg" role="tablist" :aria-label="tr('表格模式', 'Table Mode')">
         <button
-          v-if="rightEditable"
+          type="button"
+          role="tab"
           class="btn sm"
-          data-testid="btn-table-copy-rows-lr"
-          :disabled="selectedDiffRows.length === 0 && (activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff')"
-          :title="tr('将选中差异行（支持 Ctrl/Cmd 多选）左侧差异单元格复制到右侧', 'Copy differing cells of selected diff rows (Ctrl/Cmd multi-select supported) from Left to Right')"
-          @click="copyActiveDiffRow('lr')"
+          :class="{ active: tableMode === 'compare' }"
+          :aria-selected="tableMode === 'compare'"
+          data-testid="btn-table-mode-compare"
+          @click="setTableMode('compare')"
         >
-          {{ selectedDiffRows.length > 1 ? tr('批量行 L→R', 'Copy Selected L→R') + ` (${selectedDiffRows.length})` : tr('行 L→R', 'Row L→R') }}
+          {{ tr('双栏对比', '2-Way Diff') }}
         </button>
         <button
-          v-if="leftEditable"
+          type="button"
+          role="tab"
           class="btn sm"
-          data-testid="btn-table-copy-rows-rl"
-          :disabled="selectedDiffRows.length === 0 && (activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff')"
-          :title="tr('将选中差异行（支持 Ctrl/Cmd 多选）右侧差异单元格复制到左侧', 'Copy differing cells of selected diff rows (Ctrl/Cmd multi-select supported) from Right to Left')"
-          @click="copyActiveDiffRow('rl')"
+          :class="{ active: tableMode === 'merge3' }"
+          :aria-selected="tableMode === 'merge3'"
+          data-testid="btn-table-mode-merge3"
+          @click="setTableMode('merge3')"
         >
-          {{ selectedDiffRows.length > 1 ? tr('批量行 R→L', 'Copy Selected R→L') + ` (${selectedDiffRows.length})` : tr('行 R→L', 'Row R→L') }}
+          {{ tr('三路表格合并', '3-Way Merge') }}
+        </button>
+      </div>
+      <div class="toolbar-sep" />
+
+      <template v-if="tableMode === 'compare'">
+        <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
+          <Icon name="refresh" :size="13" /> {{ t('compare') }}
+        </button>
+        <div class="toolbar-sep" />
+        <button
+          class="btn sm"
+          :disabled="!result || diffRowIndices.length === 0"
+          :title="`${t('tblPrevDiffRow')} (Shift+F7)`"
+          @click="jumpDiffRow(-1)"
+        >
+          <Icon name="arrowUp" :size="13" />
+        </button>
+        <button
+          class="btn sm"
+          :disabled="!result || diffRowIndices.length === 0"
+          :title="`${t('tblNextDiffRow')} (F7)`"
+          @click="jumpDiffRow(1)"
+        >
+          <Icon name="arrowDown" :size="13" />
+        </button>
+        <template v-if="result && (leftEditable || rightEditable)">
+          <button
+            v-if="rightEditable"
+            class="btn sm"
+            data-testid="btn-table-copy-rows-lr"
+            :disabled="selectedDiffRows.length === 0 && (activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff')"
+            :title="tr('将选中差异行（支持 Ctrl/Cmd 多选）左侧差异单元格复制到右侧', 'Copy differing cells of selected diff rows (Ctrl/Cmd multi-select supported) from Left to Right')"
+            @click="copyActiveDiffRow('lr')"
+          >
+            {{ selectedDiffRows.length > 1 ? tr('批量行 L→R', 'Copy Selected L→R') + ` (${selectedDiffRows.length})` : tr('行 L→R', 'Row L→R') }}
+          </button>
+          <button
+            v-if="leftEditable"
+            class="btn sm"
+            data-testid="btn-table-copy-rows-rl"
+            :disabled="selectedDiffRows.length === 0 && (activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff')"
+            :title="tr('将选中差异行（支持 Ctrl/Cmd 多选）右侧差异单元格复制到左侧', 'Copy differing cells of selected diff rows (Ctrl/Cmd multi-select supported) from Right to Left')"
+            @click="copyActiveDiffRow('rl')"
+          >
+            {{ selectedDiffRows.length > 1 ? tr('批量行 R→L', 'Copy Selected R→L') + ` (${selectedDiffRows.length})` : tr('行 R→L', 'Row R→L') }}
+          </button>
+        </template>
+        <div class="toolbar-sep" />
+        <button class="btn sm" :class="{ active: filterMode === 'all' }" @click="filterMode = 'all'">{{ t('filterAll') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="filterMode = 'diffs'">{{ t('filterDiffs') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="filterMode = 'same'">{{ t('filterSame') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'leftOnly' }" @click="filterMode = 'leftOnly'">{{ t('tblLeftOnly') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'rightOnly' }" @click="filterMode = 'rightOnly'">{{ t('tblRightOnly') }}</button>
+        <button
+          class="btn sm"
+          :class="{ active: showColManager }"
+          :disabled="!result"
+          :title="t('tblColRulesTitle')"
+          @click="showColManager = !showColManager"
+        >
+          <Icon name="sliders" :size="12" /> {{ t('tblColRulesBtn') }}
+        </button>
+        <button
+          v-if="numericColumnSummaries.length > 0"
+          type="button"
+          class="btn sm"
+          :class="{ active: showColSummary }"
+          data-testid="btn-table-col-summary"
+          :title="tr('展开或折叠数值列统计汇总条', 'Toggle numeric column summary footer bar')"
+          @click="showColSummary = !showColSummary"
+        >
+          Σ {{ tr('数值列汇总', 'Column Summary') }} ({{ numericColumnSummaries.length }})
         </button>
       </template>
-      <div class="toolbar-sep" />
-      <button class="btn sm" :class="{ active: filterMode === 'all' }" @click="filterMode = 'all'">{{ t('filterAll') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="filterMode = 'diffs'">{{ t('filterDiffs') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="filterMode = 'same'">{{ t('filterSame') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'leftOnly' }" @click="filterMode = 'leftOnly'">{{ t('tblLeftOnly') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'rightOnly' }" @click="filterMode = 'rightOnly'">{{ t('tblRightOnly') }}</button>
-      <button
-        class="btn sm"
-        :class="{ active: showColManager }"
-        :disabled="!result"
-        :title="t('tblColRulesTitle')"
-        @click="showColManager = !showColManager"
-      >
-        <Icon name="sliders" :size="12" /> {{ t('tblColRulesBtn') }}
-      </button>
+
+      <template v-else>
+        <button
+          type="button"
+          class="btn primary sm"
+          data-testid="btn-table-run-merge3"
+          :disabled="mergeLoading || !basePathIn.trim() || !leftPathIn.trim() || !rightPathIn.trim()"
+          @click="runThreeWayMerge"
+        >
+          <Icon name="refresh" :size="13" />
+          {{ mergeLoading ? tr('合并中…', 'Merging…') : tr('运行三路合并', 'Run 3-Way Merge') }}
+        </button>
+        <div class="toolbar-sep" />
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-prev-conflict"
+          :disabled="!mergeResult || mergeConflictCells.length === 0"
+          :title="tr('上一个冲突单元格 (Shift+F7)', 'Previous conflict cell (Shift+F7)')"
+          @click="jumpMergeConflict(-1)"
+        >
+          <Icon name="arrowUp" :size="13" /> {{ tr('上个冲突', 'Prev Conflict') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-next-conflict"
+          :disabled="!mergeResult || mergeConflictCells.length === 0"
+          :title="tr('下一个冲突单元格 (F7)', 'Next conflict cell (F7)')"
+          @click="jumpMergeConflict(1)"
+        >
+          <Icon name="arrowDown" :size="13" /> {{ tr('下个冲突', 'Next Conflict') }}
+        </button>
+        <div class="toolbar-sep" />
+        <button type="button" class="btn sm" :class="{ active: mergeFilter === 'all' }" @click="mergeFilter = 'all'">
+          {{ t('filterAll') }}
+        </button>
+        <button type="button" class="btn sm" :class="{ active: mergeFilter === 'conflicts' }" @click="mergeFilter = 'conflicts'">
+          {{ tr('仅冲突', 'Conflicts') }}
+        </button>
+        <button type="button" class="btn sm" :class="{ active: mergeFilter === 'changed' }" @click="mergeFilter = 'changed'">
+          {{ tr('仅变更', 'Changed') }}
+        </button>
+        <button type="button" class="btn sm" :class="{ active: mergeFilter === 'equal' }" @click="mergeFilter = 'equal'">
+          {{ t('filterSame') }}
+        </button>
+      </template>
 
       <div class="toolbar-sep" />
-      <select v-model="delimiter" class="select" :title="tr('分隔符', 'Delimiter')" @change="runCompare()">
+      <select v-model="delimiter" class="select" :title="tr('分隔符', 'Delimiter')" @change="onOptionChanged">
         <option value="">{{ tr('自动分隔符', 'Auto delimiter') }}</option>
         <option value=",">{{ tr('逗号 (,)', 'Comma (,)') }}</option>
         <option value="\t">{{ tr('制表符 (TSV)', 'Tab (TSV)') }}</option>
         <option value=";">{{ tr('分号 (;)', 'Semicolon (;)') }}</option>
         <option value="|">{{ tr('竖线 (|)', 'Pipe (|)') }}</option>
       </select>
-      <label class="tbl-opt"><input v-model="hasHeader" type="checkbox" @change="runCompare()" /> {{ tr('首行表头', 'Header row') }}</label>
+      <label class="tbl-opt"><input v-model="hasHeader" type="checkbox" @change="onOptionChanged" /> {{ tr('首行表头', 'Header row') }}</label>
       <label class="tbl-opt" :title="tr('列顺序不同时按表头名称匹配列', 'Match columns by header name when column order differs')">
-        <input v-model="alignByHeader" type="checkbox" :disabled="!hasHeader" @change="onAlignToggle" /> {{ tr('按表头对齐列', 'Align columns by header') }}
+        <input v-model="alignByHeader" type="checkbox" :disabled="!hasHeader" @change="tableMode === 'compare' ? onAlignToggle() : onOptionChanged()" /> {{ tr('按表头对齐列', 'Align columns by header') }}
       </label>
-      <label class="tbl-opt"><input v-model="ignoreCase" type="checkbox" @change="runCompare()" /> {{ t('ignoreCase') }}</label>
-      <label class="tbl-opt"><input v-model="ignoreWhitespace" type="checkbox" @change="runCompare()" /> {{ tr('忽略首尾空格', 'Trim whitespace') }}</label>
+      <label class="tbl-opt"><input v-model="ignoreCase" type="checkbox" @change="onOptionChanged" /> {{ t('ignoreCase') }}</label>
+      <label class="tbl-opt"><input v-model="ignoreWhitespace" type="checkbox" @change="onOptionChanged" /> {{ tr('忽略首尾空格', 'Trim whitespace') }}</label>
       <label class="tbl-opt">
         {{ t('numericTol') }}:
-        <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="runCompare()" />
+        <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="onOptionChanged" />
       </label>
-      <label class="tbl-opt"><input v-model="onlyDiffCols" type="checkbox" /> {{ tr('仅差异列', 'Diff columns only') }}</label>
-      <label class="tbl-opt" data-testid="chk-table-sort-before-compare" :title="tr('在执行对比前自动按键列/行内容排序', 'Automatically sort rows before comparing')">
-        <input v-model="sortBeforeCompare" type="checkbox" @change="runCompare()" />
-        {{ tr('比对前排序', 'Sort Before Compare') }}
-      </label>
-      <button
-        type="button"
-        class="btn sm"
-        :class="{ active: compareFormulas }"
-        :aria-pressed="compareFormulas"
-        data-testid="btn-table-compare-formulas"
-        @click="toggleCompareFormulas"
+      <label
+        class="tbl-opt"
+        :title="tr('按固定字符宽度分列（逗号分隔正整数，如 10,12,20）', 'Parse fixed-width text columns (comma-separated positive integers, e.g. 10,12,20)')"
       >
-        ƒx {{ t('table.adv.compareFormulas') }}
-      </button>
-      <template v-if="result && (leftIsLegacyExcel || rightIsLegacyExcel)">
+        {{ tr('定宽列', 'Fixed widths') }}:
+        <input
+          v-model="fixedWidthsInput"
+          class="input mono tbl-fw-in"
+          data-testid="input-table-fixed-widths"
+          placeholder="10,12,20"
+          @change="onOptionChanged"
+          @keydown.enter="onOptionChanged"
+        />
+      </label>
+
+      <template v-if="tableMode === 'compare'">
+        <label class="tbl-opt"><input v-model="onlyDiffCols" type="checkbox" /> {{ tr('仅差异列', 'Diff columns only') }}</label>
+        <label class="tbl-opt" data-testid="chk-table-sort-before-compare" :title="tr('在执行对比前自动按键列/行内容排序', 'Automatically sort rows before comparing')">
+          <input v-model="sortBeforeCompare" type="checkbox" @change="runCompare()" />
+          {{ tr('比对前排序', 'Sort Before Compare') }}
+        </label>
         <button
-          v-if="leftIsLegacyExcel"
           type="button"
           class="btn sm"
-          data-testid="btn-table-save-as-xlsx-left"
-          :disabled="exportingXlsx"
-          :title="tr('将左侧旧版工作簿另存为 .xlsx', 'Save left legacy workbook as .xlsx')"
-          @click="saveLegacySideAsXlsx('left')"
+          :class="{ active: compareFormulas }"
+          :aria-pressed="compareFormulas"
+          data-testid="btn-table-compare-formulas"
+          @click="toggleCompareFormulas"
         >
-          <Icon name="save" :size="12" /> {{ tr('另存为 .xlsx', 'Save As .xlsx') }}<template v-if="rightIsLegacyExcel"> (L)</template>
+          ƒx {{ t('table.adv.compareFormulas') }}
         </button>
+        <template v-if="result && (leftIsLegacyExcel || rightIsLegacyExcel)">
+          <button
+            v-if="leftIsLegacyExcel"
+            type="button"
+            class="btn sm"
+            data-testid="btn-table-save-as-xlsx-left"
+            :disabled="exportingXlsx"
+            :title="tr('将左侧旧版工作簿另存为 .xlsx', 'Save left legacy workbook as .xlsx')"
+            @click="saveLegacySideAsXlsx('left')"
+          >
+            <Icon name="save" :size="12" /> {{ tr('另存为 .xlsx', 'Save As .xlsx') }}<template v-if="rightIsLegacyExcel"> (L)</template>
+          </button>
+          <button
+            v-if="rightIsLegacyExcel"
+            type="button"
+            class="btn sm"
+            data-testid="btn-table-save-as-xlsx-right"
+            :disabled="exportingXlsx"
+            :title="tr('将右侧旧版工作簿另存为 .xlsx', 'Save right legacy workbook as .xlsx')"
+            @click="saveLegacySideAsXlsx('right')"
+          >
+            <Icon name="save" :size="12" /> {{ tr('另存为 .xlsx', 'Save As .xlsx') }}<template v-if="leftIsLegacyExcel"> (R)</template>
+          </button>
+        </template>
+
+        <template v-if="result && (leftEditable || rightEditable)">
+          <div class="toolbar-sep" />
+          <select
+            v-if="leftEditable && rightEditable"
+            v-model="structSide"
+            class="select sm-select"
+            data-testid="select-table-struct-side"
+            :aria-label="t('replaceSideLabel')"
+          >
+            <option value="left">{{ t('leftSide') }}</option>
+            <option value="right">{{ t('rightSide') }}</option>
+          </select>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-table-insert-row"
+            :disabled="structBusy"
+            @click="insertTableRow"
+          >
+            + {{ t('table.adv.insertRow') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-table-delete-row"
+            :disabled="structBusy"
+            @click="deleteTableRow"
+          >
+            − {{ t('table.adv.deleteRow') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-table-insert-col"
+            :disabled="structBusy"
+            @click="insertTableCol"
+          >
+            + {{ t('table.adv.insertCol') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-table-delete-col"
+            :disabled="structBusy"
+            @click="deleteTableCol"
+          >
+            − {{ t('table.adv.deleteCol') }}
+          </button>
+        </template>
+
+        <div style="flex: 1" />
+        <template v-if="pendingCount > 0">
+          <button class="btn sm primary" :title="tr('保存表格编辑 (Ctrl+S)', 'Save table edits (Ctrl+S)')" @click="saveEdits">
+            <Icon name="save" :size="13" /> {{ tr('保存编辑', 'Save edits') }} ({{ pendingCount }})
+          </button>
+          <button class="btn sm" @click="discardEdits">{{ tr('放弃', 'Discard') }}</button>
+          <div class="toolbar-sep" />
+        </template>
         <button
-          v-if="rightIsLegacyExcel"
-          type="button"
           class="btn sm"
-          data-testid="btn-table-save-as-xlsx-right"
-          :disabled="exportingXlsx"
-          :title="tr('将右侧旧版工作簿另存为 .xlsx', 'Save right legacy workbook as .xlsx')"
-          @click="saveLegacySideAsXlsx('right')"
+          :class="{ active: searchOpen }"
+          :disabled="!result"
+          :title="tr('查找单元格 (Ctrl+F)', 'Find in cells (Ctrl+F)')"
+          @click="searchOpen ? closeSearch() : openSearch()"
         >
-          <Icon name="save" :size="12" /> {{ tr('另存为 .xlsx', 'Save As .xlsx') }}<template v-if="leftIsLegacyExcel"> (R)</template>
+          <Icon name="search" :size="13" /> {{ tr('查找', 'Find') }}
+        </button>
+        <button class="btn sm" :disabled="!result" @click="exportDiffCsv">
+          <Icon name="download" :size="13" /> {{ t('exportCsv') }}
+        </button>
+        <button class="btn sm" :disabled="!result" @click="exportDiffHtml">
+          <Icon name="download" :size="13" /> {{ t('exportHtml') }}
+        </button>
+        <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
+          <Icon name="save" :size="13" /> {{ t('saveSession') }}
         </button>
       </template>
 
-      <template v-if="result && (leftEditable || rightEditable)">
-        <div class="toolbar-sep" />
+      <template v-else>
+        <div style="flex: 1" />
         <select
-          v-if="leftEditable && rightEditable"
-          v-model="structSide"
+          v-model="mergeExportFormat"
           class="select sm-select"
-          data-testid="select-table-struct-side"
-          :aria-label="t('replaceSideLabel')"
+          data-testid="select-table-merge-export-fmt"
+          :title="tr('选择合并表格导出格式', 'Choose merged table export format')"
+          :aria-label="tr('合并导出格式', 'Merged export format')"
         >
-          <option value="left">{{ t('leftSide') }}</option>
-          <option value="right">{{ t('rightSide') }}</option>
+          <option value="csv">.csv</option>
+          <option value="tsv">.tsv</option>
+          <option value="xlsx">.xlsx</option>
+          <option value="json">.json</option>
         </select>
         <button
           type="button"
-          class="btn sm"
-          data-testid="btn-table-insert-row"
-          :disabled="structBusy"
-          @click="insertTableRow"
+          class="btn sm primary"
+          data-testid="btn-table-export-merged"
+          :disabled="!mergeResult || mergeExporting"
+          @click="exportMergedTableFile"
         >
-          + {{ t('table.adv.insertRow') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm"
-          data-testid="btn-table-delete-row"
-          :disabled="structBusy"
-          @click="deleteTableRow"
-        >
-          − {{ t('table.adv.deleteRow') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm"
-          data-testid="btn-table-insert-col"
-          :disabled="structBusy"
-          @click="insertTableCol"
-        >
-          + {{ t('table.adv.insertCol') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm"
-          data-testid="btn-table-delete-col"
-          :disabled="structBusy"
-          @click="deleteTableCol"
-        >
-          − {{ t('table.adv.deleteCol') }}
+          <Icon name="download" :size="13" />
+          {{ mergeExporting ? tr('导出中…', 'Exporting…') : tr('导出合并表格', 'Export Merged Table') }}
         </button>
       </template>
-
-      <div style="flex: 1" />
-      <template v-if="pendingCount > 0">
-        <button class="btn sm primary" :title="tr('保存表格编辑 (Ctrl+S)', 'Save table edits (Ctrl+S)')" @click="saveEdits">
-          <Icon name="save" :size="13" /> {{ tr('保存编辑', 'Save edits') }} ({{ pendingCount }})
-        </button>
-        <button class="btn sm" @click="discardEdits">{{ tr('放弃', 'Discard') }}</button>
-        <div class="toolbar-sep" />
-      </template>
-      <button
-        class="btn sm"
-        :class="{ active: searchOpen }"
-        :disabled="!result"
-        :title="tr('查找单元格 (Ctrl+F)', 'Find in cells (Ctrl+F)')"
-        @click="searchOpen ? closeSearch() : openSearch()"
-      >
-        <Icon name="search" :size="13" /> {{ tr('查找', 'Find') }}
-      </button>
-      <button class="btn sm" :disabled="!result" @click="exportDiffCsv">
-        <Icon name="download" :size="13" /> {{ t('exportCsv') }}
-      </button>
-      <button class="btn sm" :disabled="!result" @click="exportDiffHtml">
-        <Icon name="download" :size="13" /> {{ t('exportHtml') }}
-      </button>
-      <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
-        <Icon name="save" :size="13" /> {{ t('saveSession') }}
-      </button>
     </div>
 
     <!-- Unsaved Table Edit Draft Recovery Banner -->
-    <div v-if="pendingTableDraft" class="draft-recovery-banner" role="status">
+    <div v-if="tableMode === 'compare' && pendingTableDraft" class="draft-recovery-banner" role="status">
       <span class="draft-banner-text">
         {{
           t('msg.table.draftFoundBanner', {
@@ -2020,10 +2661,11 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div class="path-bar-grid">
+    <!-- 2-Way Path Bar -->
+    <div v-if="tableMode === 'compare'" class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / ODS / JSON / HTML...', 'Left CSV / TSV / XLSX / ODS / JSON / HTML...')" @keydown.enter="runCompare()" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...', 'Left CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.leftSheets.length > 0" v-model="leftSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.leftSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -2040,7 +2682,7 @@ onUnmounted(() => {
       </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / ODS / JSON / HTML...', 'Right CSV / TSV / XLSX / ODS / JSON / HTML...')" @keydown.enter="runCompare()" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...', 'Right CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.rightSheets.length > 0" v-model="rightSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.rightSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -2048,6 +2690,69 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 3-Way Merge Path Bar (Base / Left / Right) -->
+    <div v-else class="path-bar-grid three-col tbl-merge-paths">
+      <div class="path-box">
+        <span class="side-pill base">{{ tr('基准表格', 'Base') }}</span>
+        <input
+          v-model="basePathIn"
+          class="input mono"
+          data-testid="input-table-base-path"
+          :placeholder="tr('基准 CSV / TSV / XLSX / JSONL / SQLite / Markdown...', 'Base CSV / TSV / XLSX / JSONL / SQLite / Markdown...')"
+          @keydown.enter="runThreeWayMerge"
+        />
+        <select
+          v-if="mergeResult && mergeResult.baseSheets.length > 1"
+          v-model="baseSheet"
+          class="select tbl-sheet-sel"
+          @change="runThreeWayMerge"
+        >
+          <option v-for="sh in mergeResult.baseSheets" :key="`b-${sh}`" :value="sh">{{ sh }}</option>
+        </select>
+        <button type="button" class="btn sm" data-testid="btn-table-browse-base" @click="browseSide('base')">{{ t('browse') }}</button>
+      </div>
+      <div class="path-box">
+        <span class="side-pill left">{{ t('leftSide') }}</span>
+        <input
+          v-model="leftPathIn"
+          class="input mono"
+          data-testid="input-table-merge-left-path"
+          :placeholder="tr('左侧表格文件路径...', 'Left table file path...')"
+          @keydown.enter="runThreeWayMerge"
+        />
+        <select
+          v-if="mergeResult && mergeResult.leftSheets.length > 1"
+          v-model="leftSheet"
+          class="select tbl-sheet-sel"
+          @change="runThreeWayMerge"
+        >
+          <option v-for="sh in mergeResult.leftSheets" :key="`ml-${sh}`" :value="sh">{{ sh }}</option>
+        </select>
+        <button type="button" class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
+      </div>
+      <div class="path-box">
+        <span class="side-pill right">{{ t('rightSide') }}</span>
+        <input
+          v-model="rightPathIn"
+          class="input mono"
+          data-testid="input-table-merge-right-path"
+          :placeholder="tr('右侧表格文件路径...', 'Right table file path...')"
+          @keydown.enter="runThreeWayMerge"
+        />
+        <select
+          v-if="mergeResult && mergeResult.rightSheets.length > 1"
+          v-model="rightSheet"
+          class="select tbl-sheet-sel"
+          @change="runThreeWayMerge"
+        >
+          <option v-for="sh in mergeResult.rightSheets" :key="`mr-${sh}`" :value="sh">{{ sh }}</option>
+        </select>
+        <button type="button" class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
+      </div>
+    </div>
+
+    <!-- ==================== 2-WAY COMPARE WORKSPACE ==================== -->
+    <template v-if="tableMode === 'compare'">
     <!-- Multi-Sheet Workbook Diff Overview Strip -->
     <div
       v-if="result && (sheetSummaries.length > 0 || sheetOverviewLoading)"
@@ -2375,11 +3080,312 @@ onUnmounted(() => {
       <div v-if="visibleRows.length === 0" class="tbl-empty">{{ tr('没有符合筛选条件的行', 'No rows match the current filter') }}</div>
     </div>
 
-    <div v-else class="empty-state">
+    <!-- Collapsible Numeric Column Summary Footer Bar -->
+    <div
+      v-if="result && numericColumnSummaries.length > 0"
+      class="tbl-summary-footer"
+      data-testid="table-column-summary-bar"
+    >
+      <div class="tbl-summary-head">
+        <button
+          type="button"
+          class="tbl-summary-toggle"
+          data-testid="btn-table-col-summary-collapse"
+          :aria-expanded="showColSummary"
+          @click="showColSummary = !showColSummary"
+        >
+          <span class="tbl-summary-caret">{{ showColSummary ? '▾' : '▸' }}</span>
+          <strong>{{ tr('数值列汇总', 'Column Summary') }}</strong>
+          <span class="stat-pill blue">{{ numericColumnSummaries.length }}</span>
+        </button>
+        <span class="tbl-summary-legend">
+          {{ tr('左合计 · 右合计 · 差值 Δ · 均值 · 最小/最大', 'Left Sum · Right Sum · Delta Δ · Avg · Min / Max') }}
+        </span>
+      </div>
+      <div
+        v-if="showColSummary"
+        class="tbl-summary-strip"
+        tabindex="0"
+        role="region"
+        :aria-label="tr('数值列统计汇总条', 'Numeric Column Summary Strip')"
+      >
+        <div
+          v-for="cs in numericColumnSummaries"
+          :key="`sum-${cs.colIndex}-${cs.name}`"
+          class="tbl-sum-card"
+          :data-testid="`col-summary-card-${cs.colIndex}`"
+        >
+          <div class="tbl-sum-card-head">
+            <span class="tbl-sum-col-name" :title="cs.name">{{ cs.name }}</span>
+            <span class="tbl-sum-counts mono">L:{{ cs.leftNumericCount }} / R:{{ cs.rightNumericCount }}</span>
+          </div>
+          <div class="tbl-sum-grid mono">
+            <div class="tbl-sum-kv">
+              <span class="tbl-sum-k">{{ tr('左合计', 'Left Sum') }}</span>
+              <span class="tbl-sum-v">{{ formatSummaryNumber(cs.leftSum) }}</span>
+            </div>
+            <div class="tbl-sum-kv">
+              <span class="tbl-sum-k">{{ tr('右合计', 'Right Sum') }}</span>
+              <span class="tbl-sum-v">{{ formatSummaryNumber(cs.rightSum) }}</span>
+            </div>
+            <div class="tbl-sum-kv">
+              <span class="tbl-sum-k">{{ tr('差值 Δ', 'Delta Δ') }}</span>
+              <span class="tbl-sum-v" :class="summaryDeltaClass(cs.sumDelta)">
+                {{ formatSummaryDelta(cs.sumDelta) }}
+              </span>
+            </div>
+            <div class="tbl-sum-kv">
+              <span class="tbl-sum-k">{{ tr('均值', 'Avg') }}</span>
+              <span class="tbl-sum-v">
+                {{ formatSummaryNumber(cs.leftAvg) }} / {{ formatSummaryNumber(cs.rightAvg) }}
+              </span>
+            </div>
+            <div class="tbl-sum-kv tbl-sum-kv-wide">
+              <span class="tbl-sum-k">{{ tr('最小 / 最大', 'Min / Max') }}</span>
+              <span class="tbl-sum-v">
+                L {{ formatSummaryNumber(cs.leftMin) }}~{{ formatSummaryNumber(cs.leftMax) }} · R {{ formatSummaryNumber(cs.rightMin) }}~{{ formatSummaryNumber(cs.rightMax) }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="!result" class="empty-state">
       <Icon name="tableCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('tableCompare') }}</div>
-      <div>{{ tr('支持 CSV / TSV / JSON / HTML 表格 / Excel (.xlsx / .xls) / ODS，可按表头对齐列、组合主键对齐无序行、忽略列并直接编辑保存', 'Supports CSV / TSV / JSON / HTML tables / Excel (.xlsx / .xls) / ODS: align columns by header, match unordered rows by composite keys, ignore columns, and edit & save') }}</div>
+      <div>{{ tr('支持 CSV / TSV / 定宽文本 / JSON / JSONL / SQLite (.db/.sqlite/.sqlite3) / Markdown 表格 / HTML 表格 / Excel (.xlsx/.xls) / ODS，可按表头对齐列、组合主键对齐无序行、数值列汇总并直接编辑保存', 'Supports CSV / TSV / Fixed-Width / JSON / JSONL / SQLite (.db/.sqlite/.sqlite3) / Markdown tables / HTML tables / Excel (.xlsx/.xls) / ODS: align by header, match rows by composite keys, view numeric column summaries, and edit & save') }}</div>
     </div>
+    </template>
+
+    <!-- ==================== 3-WAY TABLE MERGE WORKSPACE ==================== -->
+    <template v-else>
+      <div v-if="mergeResult" class="tbl-stats tbl-merge-summary" data-testid="table-merge-summary">
+        <span class="stat-pill green">{{ tr('相同', 'Equal') }}: {{ mergeSummaryCounts.equal }}</span>
+        <span class="stat-pill blue">{{ tr('自动合并', 'Auto-Merged') }}: {{ mergeSummaryCounts.autoMerged }}</span>
+        <span
+          class="stat-pill"
+          :class="mergeSummaryCounts.unresolvedCells > 0 ? 'red' : 'green'"
+          data-testid="table-merge-conflicts-pill"
+        >
+          {{ tr('冲突', 'Conflicts') }}: {{ mergeSummaryCounts.unresolvedCells }} / {{ mergeSummaryCounts.conflictCells }}
+        </span>
+        <span class="stat-pill purple">{{ tr('新增', 'Added') }}: {{ mergeSummaryCounts.added }}</span>
+        <span class="stat-pill amber">{{ tr('删除', 'Deleted') }}: {{ mergeSummaryCounts.deleted }}</span>
+        <span class="stat-pill">{{ tr('输出行', 'Output') }}: {{ mergeSummaryCounts.outputRows }}</span>
+        <template v-if="mergeConflictCells.length > 0">
+          <div class="tbl-merge-batch-actions">
+            <button
+              type="button"
+              class="btn xs"
+              data-testid="btn-merge-all-left"
+              @click="resolveAllMergeConflicts('left')"
+            >
+              {{ tr('冲突全选左侧', 'All Left') }}
+            </button>
+            <button
+              type="button"
+              class="btn xs"
+              data-testid="btn-merge-all-right"
+              @click="resolveAllMergeConflicts('right')"
+            >
+              {{ tr('冲突全选右侧', 'All Right') }}
+            </button>
+            <button
+              type="button"
+              class="btn xs"
+              data-testid="btn-merge-all-base"
+              @click="resolveAllMergeConflicts('base')"
+            >
+              {{ tr('冲突全选基准', 'All Base') }}
+            </button>
+          </div>
+        </template>
+      </div>
+
+      <div
+        v-if="mergeResult"
+        ref="mergeTableScrollEl"
+        class="tbl-merge-wrap"
+        tabindex="0"
+        role="region"
+        :aria-label="tr('三路合并表格结果', '3-Way Merged Table Grid')"
+        data-testid="table-merge-grid"
+      >
+        <table class="tbl-merge-table">
+          <thead>
+            <tr>
+              <th class="tm-sticky-inc" :title="tr('是否包含在导出结果中', 'Include row in exported output')">✓</th>
+              <th class="tm-sticky-st">{{ tr('状态', 'Status') }}</th>
+              <th class="tm-sticky-rn">B / L / R</th>
+              <th v-for="(hdr, ci) in mergeResult.headers" :key="`mh-${ci}`" class="tm-col-th">
+                {{ hdr }}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="row in displayedMergeRows"
+              :key="`mr-${row.rowIndex}`"
+              class="tm-row"
+              :class="[
+                `tm-kind-${row.kind}`,
+                { 'tm-row-excluded': !isMergeRowIncluded(row) },
+              ]"
+            >
+              <td class="tm-sticky-inc">
+                <input
+                  type="checkbox"
+                  :checked="isMergeRowIncluded(row)"
+                  :aria-label="tr('包含此行', 'Include row')"
+                  @change="toggleMergeRowIncluded(row)"
+                />
+              </td>
+              <td class="tm-sticky-st">
+                <span class="tm-kind-pill" :class="`tm-kind-${row.kind}`" :title="mergeKindTitle(row.kind)">
+                  {{ mergeKindBadge(row.kind) }}
+                </span>
+              </td>
+              <td class="tm-sticky-rn mono">
+                {{ row.baseRowNo ?? '·' }}/{{ row.leftRowNo ?? '·' }}/{{ row.rightRowNo ?? '·' }}
+              </td>
+              <td
+                v-for="(cell, ci) in row.cells"
+                :key="`mc-${row.rowIndex}-${ci}`"
+                class="tm-cell selectable"
+                :data-merge-cell="`${row.rowIndex}:${ci}`"
+                :class="{
+                  'tm-cell-conflict': isMergeCellUnresolved(row, ci),
+                  'tm-cell-resolved': cell.conflict && !isMergeCellUnresolved(row, ci),
+                  'tm-cell-active-conflict': activeMergeConflictKey === `${row.rowIndex}:${ci}`,
+                  'tm-cell-auto-left': !cell.conflict && cell.status === 'autoLeft',
+                  'tm-cell-auto-right': !cell.conflict && cell.status === 'autoRight',
+                  'tm-cell-edited': !cell.conflict && mergeCellChoice(row, ci) === 'custom',
+                }"
+                @dblclick="startMergeInlineEdit(row, ci)"
+              >
+                <template
+                  v-if="
+                    mergeInlineEdit &&
+                    mergeInlineEdit.rowIndex === row.rowIndex &&
+                    mergeInlineEdit.colIdx === ci
+                  "
+                >
+                  <div class="tm-inline-editor">
+                    <input
+                      ref="mergeInlineInputEl"
+                      v-model="mergeInlineEdit.value"
+                      class="input mono tm-inline-in"
+                      data-testid="input-merge-inline-edit"
+                      @keydown.enter.prevent="commitMergeInlineEdit"
+                      @keydown.esc.stop.prevent="cancelMergeInlineEdit"
+                    />
+                    <button type="button" class="btn xs primary" @click="commitMergeInlineEdit">✓</button>
+                    <button type="button" class="btn xs" @click="cancelMergeInlineEdit">×</button>
+                  </div>
+                </template>
+                <template v-else-if="cell.conflict">
+                  <div class="tm-conflict-box">
+                    <div class="tm-conflict-current">
+                      <span class="tm-conflict-val mono">{{ effectiveMergeCellValue(row, ci) || '∅' }}</span>
+                      <span
+                        v-if="mergeCellChoice(row, ci)"
+                        class="tm-choice-tag"
+                        :class="`choice-${mergeCellChoice(row, ci)}`"
+                      >
+                        {{
+                          mergeCellChoice(row, ci) === 'left'
+                            ? tr('已用左', 'Left')
+                            : mergeCellChoice(row, ci) === 'right'
+                              ? tr('已用右', 'Right')
+                              : mergeCellChoice(row, ci) === 'base'
+                                ? tr('已用基准', 'Base')
+                                : tr('已编辑', 'Edited')
+                        }}
+                      </span>
+                    </div>
+                    <div class="tm-conflict-sources mono">
+                      <span class="tm-src base" :title="cell.base ?? ''">B: {{ cell.base ?? '∅' }}</span>
+                      <span class="tm-src left" :title="cell.left ?? ''">L: {{ cell.left ?? '∅' }}</span>
+                      <span class="tm-src right" :title="cell.right ?? ''">R: {{ cell.right ?? '∅' }}</span>
+                    </div>
+                    <div class="tm-conflict-actions">
+                      <button
+                        type="button"
+                        class="tm-pick-btn left"
+                        :class="{ active: mergeCellChoice(row, ci) === 'left' }"
+                        data-testid="btn-merge-use-left"
+                        @click.stop="resolveMergeCell(row, ci, 'left')"
+                      >
+                        {{ tr('用左侧', 'Use Left') }}
+                      </button>
+                      <button
+                        type="button"
+                        class="tm-pick-btn right"
+                        :class="{ active: mergeCellChoice(row, ci) === 'right' }"
+                        data-testid="btn-merge-use-right"
+                        @click.stop="resolveMergeCell(row, ci, 'right')"
+                      >
+                        {{ tr('用右侧', 'Use Right') }}
+                      </button>
+                      <button
+                        type="button"
+                        class="tm-pick-btn base"
+                        :class="{ active: mergeCellChoice(row, ci) === 'base' }"
+                        data-testid="btn-merge-use-base"
+                        @click.stop="resolveMergeCell(row, ci, 'base')"
+                      >
+                        {{ tr('用基准', 'Use Base') }}
+                      </button>
+                      <button
+                        type="button"
+                        class="tm-pick-btn"
+                        data-testid="btn-merge-edit-cell"
+                        @click.stop="startMergeInlineEdit(row, ci)"
+                      >
+                        {{ tr('编辑', 'Edit') }}
+                      </button>
+                    </div>
+                  </div>
+                </template>
+                <template v-else>
+                  <div class="tm-plain-cell" :title="effectiveMergeCellValue(row, ci)">
+                    {{ effectiveMergeCellValue(row, ci) }}
+                  </div>
+                </template>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="displayedMergeRows.length === 0" class="tbl-merge-empty">
+          {{ tr('没有符合筛选条件的合并行', 'No merged rows match the current filter') }}
+        </div>
+        <div v-else-if="filteredMergeRows.length > displayedMergeRows.length" class="tbl-merge-more">
+          <span>
+            {{ tr('当前显示前', 'Showing first') }} {{ displayedMergeRows.length }} / {{ filteredMergeRows.length }}
+          </span>
+          <button type="button" class="btn xs" @click="mergeRowLimit += 500">
+            {{ tr('加载更多 (+500)', 'Load More (+500)') }}
+          </button>
+          <button type="button" class="btn xs" @click="mergeRowLimit = filteredMergeRows.length">
+            {{ tr('全部显示', 'Show All') }}
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="empty-state">
+        <Icon name="tableCompare" :size="44" />
+        <div style="font-size: 14px; font-weight: 600">{{ tr('三路表格合并 (基准 / 左侧 / 右侧)', '3-Way Table Merge (Base / Left / Right)') }}</div>
+        <div>
+          {{
+            tr(
+              '选择基准、左侧和右侧表格（支持 CSV / TSV / 定宽文本 / XLSX / ODS / JSON / JSONL / SQLite / Markdown），一键自动合并非冲突改动，逐项解决单元格冲突并导出最终表格。',
+              'Choose Base, Left, and Right tables (CSV / TSV / Fixed-Width / XLSX / ODS / JSON / JSONL / SQLite / Markdown) to auto-merge non-conflicting edits, resolve cell conflicts cleanly, and export the merged table.',
+            )
+          }}
+        </div>
+      </div>
+    </template>
     <SessionContextMenu
       :menu="sessionCtxMenu"
       :left-path="leftPathIn"
@@ -2959,5 +3965,433 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+/* Mode Toggle & Fixed-Width Control */
+.tbl-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.tbl-fw-in {
+  width: 82px;
+}
+.tbl-sheet-sel {
+  width: 96px;
+  flex-shrink: 0;
+}
+.tbl-merge-paths {
+  gap: 6px;
+}
+@media (max-width: 980px) {
+  .tbl-merge-paths.three-col {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* Collapsible Numeric Column Summary Footer Bar */
+.tbl-summary-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+}
+.tbl-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+.tbl-summary-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.tbl-summary-toggle:hover {
+  background: var(--bg-hover);
+}
+.tbl-summary-caret {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.tbl-summary-legend {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tbl-summary-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 6px 12px 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.tbl-sum-card {
+  flex: 0 0 auto;
+  min-width: 248px;
+  max-width: 310px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tbl-sum-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.tbl-sum-col-name {
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tbl-sum-counts {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.tbl-sum-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 10px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.tbl-sum-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.tbl-sum-kv-wide {
+  grid-column: span 2;
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 2px;
+  margin-top: 1px;
+}
+.tbl-sum-k {
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.tbl-sum-v {
+  color: var(--text-primary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tbl-sum-v.delta-pos {
+  color: var(--diff-green);
+}
+.tbl-sum-v.delta-neg {
+  color: var(--diff-red);
+}
+.tbl-sum-v.delta-zero {
+  color: var(--text-secondary);
+}
+
+/* 3-Way Table Merge Grid */
+.tbl-merge-summary {
+  gap: 6px;
+}
+.tbl-merge-batch-actions {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.tbl-merge-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-panel);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.tbl-merge-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+}
+.tbl-merge-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 6px 8px;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+.tbl-merge-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  vertical-align: top;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+.tm-sticky-inc,
+.tm-sticky-st,
+.tm-sticky-rn {
+  position: sticky;
+  z-index: 2;
+  white-space: nowrap;
+  text-align: center;
+}
+.tbl-merge-table thead .tm-sticky-inc,
+.tbl-merge-table thead .tm-sticky-st,
+.tbl-merge-table thead .tm-sticky-rn {
+  z-index: 4;
+}
+.tm-sticky-inc {
+  left: 0;
+  width: 30px;
+  min-width: 30px;
+}
+.tm-sticky-st {
+  left: 30px;
+  width: 48px;
+  min-width: 48px;
+}
+.tm-sticky-rn {
+  left: 78px;
+  width: 78px;
+  min-width: 78px;
+  font-size: 11px;
+  color: var(--text-muted);
+  box-shadow: 1px 0 0 var(--border);
+}
+.tm-row-excluded td {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+.tm-kind-pill {
+  display: inline-block;
+  min-width: 26px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-align: center;
+}
+.tm-kind-pill.tm-kind-equal {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+.tm-kind-pill.tm-kind-autoLeft,
+.tm-kind-pill.tm-kind-addedLeft {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+}
+.tm-kind-pill.tm-kind-autoRight,
+.tm-kind-pill.tm-kind-autoBothSame,
+.tm-kind-pill.tm-kind-addedRight {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.tm-kind-pill.tm-kind-conflict {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+.tm-kind-pill.tm-kind-deletedLeft,
+.tm-kind-pill.tm-kind-deletedRight {
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+.tm-col-th {
+  min-width: 120px;
+}
+.tm-plain-cell {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 18px;
+}
+.tm-cell.tm-cell-auto-left {
+  background: var(--diff-blue-bg);
+}
+.tm-cell.tm-cell-auto-right {
+  background: var(--diff-green-bg);
+}
+.tm-cell.tm-cell-edited {
+  background: var(--diff-amber-bg);
+  box-shadow: inset 0 0 0 1px var(--diff-amber);
+}
+.tm-cell.tm-cell-conflict {
+  background: var(--diff-red-bg);
+  box-shadow: inset 0 0 0 1.5px var(--diff-red);
+  min-width: 220px;
+}
+.tm-cell.tm-cell-resolved {
+  background: var(--diff-green-bg);
+  box-shadow: inset 0 0 0 1px var(--diff-green);
+  min-width: 220px;
+}
+.tm-cell.tm-cell-active-conflict {
+  box-shadow: inset 0 0 0 2.5px var(--accent);
+}
+.tm-conflict-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tm-conflict-current {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tm-conflict-val {
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+.tm-choice-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+.tm-choice-tag.choice-left {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+}
+.tm-choice-tag.choice-right {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.tm-choice-tag.choice-base {
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+.tm-choice-tag.choice-custom {
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+}
+.tm-conflict-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.tm-src {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.tm-src.base {
+  color: var(--diff-amber);
+}
+.tm-src.left {
+  color: var(--diff-blue);
+}
+.tm-src.right {
+  color: var(--diff-green);
+}
+.tm-conflict-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+.tm-pick-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 10.5px;
+  line-height: 1.2;
+  padding: 2px 5px;
+  cursor: pointer;
+}
+.tm-pick-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.tm-pick-btn.left.active {
+  background: var(--diff-blue-bg);
+  border-color: var(--diff-blue);
+  color: var(--diff-blue);
+  font-weight: 700;
+}
+.tm-pick-btn.right.active {
+  background: var(--diff-green-bg);
+  border-color: var(--diff-green);
+  color: var(--diff-green);
+  font-weight: 700;
+}
+.tm-pick-btn.base.active {
+  background: var(--diff-amber-bg);
+  border-color: var(--diff-amber);
+  color: var(--diff-amber);
+  font-weight: 700;
+}
+.tm-inline-editor {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 180px;
+}
+.tm-inline-in {
+  flex: 1;
+  min-width: 100px;
+  height: 22px;
+  font-size: 11.5px;
+  padding: 0 5px;
+}
+.tbl-merge-empty,
+.tbl-merge-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  color: var(--text-muted);
+  font-size: 12px;
 }
 </style>

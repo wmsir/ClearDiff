@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod archive_write;
 pub mod compare;
+pub mod insights;
 pub mod merge;
 pub mod mtp;
 pub mod ops;
@@ -21,12 +22,17 @@ pub use archive_write::{
     ArchiveWriteSummary, ZipBatchOp, ZipMutationReport,
 };
 pub use compare::{
-    compare_folders, compare_folders_with_control, export_folder_diff_csv, export_folder_diff_html,
-    export_folder_diff_html_localized, export_folder_diff_patch, find_duplicate_files,
-    find_duplicate_files_cancellable, AlignmentOverrideRule, ArchiveCompareMode, CompareCriteria,
-    DuplicateGroup, FolderCompareOptions, FolderCompareProgress, FolderCompareResult,
-    FolderCompareStats, FolderDiffStatus, FolderEntry, FolderEntryNode, ManualAlignmentPair,
-    SideFileMeta,
+    compare_folders, compare_folders_with_control, effective_timestamp_diff_secs,
+    export_folder_diff_csv, export_folder_diff_html, export_folder_diff_html_localized,
+    export_folder_diff_patch, find_duplicate_files, find_duplicate_files_cancellable,
+    AlignmentOverrideRule, ArchiveCompareMode, CompareCriteria, DuplicateGroup,
+    FolderCompareOptions, FolderCompareProgress, FolderCompareResult, FolderCompareStats,
+    FolderDiffStatus, FolderEntry, FolderEntryNode, ManualAlignmentPair, SideFileMeta,
+};
+pub use insights::{
+    analyze_folder_insights, DuplicateFileEntry, DuplicateFileGroup, ExtensionSizeStat,
+    FolderInsightsReport, LargestDirEntry, LargestFileEntry, DEFAULT_INSIGHTS_MAX_FILES,
+    HARD_MAX_INSIGHTS_FILES,
 };
 pub use merge::{
     compare_folders_three_way, execute_folder_merge, execute_folder_merge_with_options,
@@ -35,9 +41,10 @@ pub use merge::{
 };
 pub use mtp::{list_portable_devices, PortableDeviceInfo};
 pub use ops::{
-    batch_rename_entries, copy_entries_to_folder, copy_path, create_dir_path, delete_path,
-    delete_path_with_mode, move_path, read_archive_entry_bytes, rename_path, touch_path,
-    BatchRenameCase, BatchRenameItem, BatchRenameOptions, BatchRenameReport, CopyToFolderReport,
+    batch_rename_entries, copy_entries_to_folder, copy_folder_structure_only, copy_path,
+    create_dir_path, delete_path, delete_path_with_mode, move_path, read_archive_entry_bytes,
+    rename_path, touch_path, BatchRenameCase, BatchRenameItem, BatchRenameOptions,
+    BatchRenameReport, CopyStructureReport, CopyToFolderReport,
 };
 pub use report::{export_linked_folder_html_report, LinkedHtmlReportResult};
 pub use snapshot::{
@@ -46,8 +53,8 @@ pub use snapshot::{
 };
 pub use sync::{
     execute_folder_sync, execute_folder_sync_with_config, execute_folder_sync_with_options,
-    plan_folder_sync, SyncActionItem, SyncActionKind, SyncExecutionReport, SyncExecutionResult,
-    SyncOptions, SyncPlan, SyncPreset,
+    export_sync_plan_html, export_sync_plan_html_localized, plan_folder_sync, SyncActionItem,
+    SyncActionKind, SyncExecutionReport, SyncExecutionResult, SyncOptions, SyncPlan, SyncPreset,
 };
 pub use xattr::{
     read_extended_attr_digest, ExtendedAttrDigest, MAX_EXTENDED_ATTRS, MAX_EXTENDED_ATTR_BYTES,

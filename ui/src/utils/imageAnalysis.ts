@@ -3,10 +3,16 @@
  * - Color channel isolation (RGB / R / G / B / Alpha / Luma)
  * - Dual RGB + Luminance 256-bin histograms
  * - Non-destructive rotation (0/90/180/270) & horizontal/vertical flip coordinate transforms
+ * - Client-side SSIM (Rec.709 8x8 luma block) & PSNR (RGB MSE) quality metrics + formatters
  */
 
 export type ColorChannelMode = 'rgb' | 'r' | 'g' | 'b' | 'a' | 'luma';
 export type RotationDeg = 0 | 90 | 180 | 270;
+
+export interface ImageQualityMetrics {
+  ssim: number;
+  psnrDb: number | null;
+}
 
 export interface ChannelHistogram {
   r: Uint32Array;
@@ -181,4 +187,137 @@ export function imageToDisplayCoords(
   }
 
   return { sx: cx + rx, sy: cy + ry };
+}
+
+/**
+ * Computes client-side fallback Structural Similarity Index (SSIM, 8x8 Rec.709 luminance blocks)
+ * and Peak Signal-to-Noise Ratio (PSNR, RGB MSE in dB) across the overlapping region of two RGBA buffers.
+ * Returns `{ ssim: 1.0, psnrDb: null }` (infinity dB) when the overlapping RGB pixels are identical.
+ */
+export function computeSsimPsnr(
+  leftRgba: Uint8ClampedArray | Uint8Array,
+  leftW: number,
+  leftH: number,
+  rightRgba: Uint8ClampedArray | Uint8Array,
+  rightW: number,
+  rightH: number,
+): ImageQualityMetrics {
+  const lw = Math.floor(Number(leftW) || 0);
+  const lh = Math.floor(Number(leftH) || 0);
+  const rw = Math.floor(Number(rightW) || 0);
+  const rh = Math.floor(Number(rightH) || 0);
+  const w = Math.min(lw, rw);
+  const h = Math.min(lh, rh);
+  if (w <= 0 || h <= 0) {
+    return { ssim: 0, psnrDb: 0 };
+  }
+  if (leftRgba.length < lw * lh * 4 || rightRgba.length < rw * rh * 4) {
+    return { ssim: 0, psnrDb: 0 };
+  }
+
+  const pixelCount = w * h;
+  let sumSq = 0;
+  for (let y = 0; y < h; y++) {
+    let li = y * lw * 4;
+    let ri = y * rw * 4;
+    for (let x = 0; x < w; x++) {
+      const dr = leftRgba[li] - rightRgba[ri];
+      const dg = leftRgba[li + 1] - rightRgba[ri + 1];
+      const db = leftRgba[li + 2] - rightRgba[ri + 2];
+      sumSq += dr * dr + dg * dg + db * db;
+      li += 4;
+      ri += 4;
+    }
+  }
+
+  if (sumSq === 0) {
+    return { ssim: 1.0, psnrDb: null };
+  }
+
+  const mse = sumSq / (pixelCount * 3);
+  const psnrRaw = 10 * Math.log10((255 * 255) / mse);
+  const psnrDb = Math.round(psnrRaw * 100) / 100;
+
+  const C1 = 6.5025; // (0.01 * 255)^2
+  const C2 = 58.5225; // (0.03 * 255)^2
+  const blockSize = 8;
+  let ssimSum = 0;
+  let blockCount = 0;
+
+  for (let by = 0; by < h; by += blockSize) {
+    const yEnd = Math.min(h, by + blockSize);
+    for (let bx = 0; bx < w; bx += blockSize) {
+      const xEnd = Math.min(w, bx + blockSize);
+      const n = (xEnd - bx) * (yEnd - by);
+      let sumX = 0;
+      let sumY = 0;
+      let sumXX = 0;
+      let sumYY = 0;
+      let sumXY = 0;
+
+      for (let y = by; y < yEnd; y++) {
+        let li = (y * lw + bx) * 4;
+        let ri = (y * rw + bx) * 4;
+        for (let x = bx; x < xEnd; x++) {
+          const lx = 0.2126 * leftRgba[li] + 0.7152 * leftRgba[li + 1] + 0.0722 * leftRgba[li + 2];
+          const ry = 0.2126 * rightRgba[ri] + 0.7152 * rightRgba[ri + 1] + 0.0722 * rightRgba[ri + 2];
+          sumX += lx;
+          sumY += ry;
+          sumXX += lx * lx;
+          sumYY += ry * ry;
+          sumXY += lx * ry;
+          li += 4;
+          ri += 4;
+        }
+      }
+
+      const muX = sumX / n;
+      const muY = sumY / n;
+      const varX = Math.max(0, sumXX / n - muX * muX);
+      const varY = Math.max(0, sumYY / n - muY * muY);
+      const covXY = sumXY / n - muX * muY;
+
+      const num = (2 * muX * muY + C1) * (2 * covXY + C2);
+      const den = (muX * muX + muY * muY + C1) * (varX + varY + C2);
+      ssimSum += den > 0 ? num / den : 1.0;
+      blockCount++;
+    }
+  }
+
+  const meanSsim = blockCount > 0 ? ssimSum / blockCount : 1.0;
+  const clamped = Math.max(0, Math.min(1, meanSsim));
+  const ssim = Math.round(clamped * 10_000) / 10_000;
+  return { ssim, psnrDb };
+}
+
+export function formatSsimDisplay(ssim: number | null | undefined): string {
+  if (typeof ssim !== 'number' || !Number.isFinite(ssim)) return '—';
+  const clamped = Math.max(0, Math.min(1, ssim));
+  return `${clamped.toFixed(4)} (${(clamped * 100).toFixed(2)}%)`;
+}
+
+export function formatPsnrDisplay(psnrDb: number | null | undefined, identical = false): string {
+  if (typeof psnrDb === 'number') {
+    if (!Number.isFinite(psnrDb)) return '∞ dB';
+    return `${psnrDb.toFixed(2)} dB`;
+  }
+  return identical ? '∞ dB' : '—';
+}
+
+export function ssimQualityTone(ssim: number | null | undefined): 'green' | 'amber' | 'red' | '' {
+  if (typeof ssim !== 'number' || !Number.isFinite(ssim)) return '';
+  if (ssim >= 0.98) return 'green';
+  if (ssim >= 0.9) return 'amber';
+  return 'red';
+}
+
+export function psnrQualityTone(
+  psnrDb: number | null | undefined,
+  identical = false,
+): 'green' | 'amber' | 'red' | '' {
+  if (identical) return 'green';
+  if (typeof psnrDb !== 'number') return '';
+  if (!Number.isFinite(psnrDb) || psnrDb >= 40) return 'green';
+  if (psnrDb >= 28) return 'amber';
+  return 'red';
 }

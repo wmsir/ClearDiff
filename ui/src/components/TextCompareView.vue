@@ -6,13 +6,16 @@ import PdfVisualComparePane from './PdfVisualComparePane.vue';
 import LineDetailsRuler from './text/LineDetailsRuler.vue';
 import TwoWayMergeDrawer from './text/TwoWayMergeDrawer.vue';
 import TextRulesPopover from './text/TextRulesPopover.vue';
-import { localizeDisplayText, t, tr } from '../i18n';
+import MarkdownDiffPreview from './text/MarkdownDiffPreview.vue';
+import { localeTag, localizeDisplayText, t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
 import {
   applyLargeTextWindowEdits,
   compareSemanticCode,
+  dedupeTextLines,
   detectOcrEngine,
   diffTexts,
+  exportDocumentRedlineHtml,
   exportLargeTextPatch,
   exportTextDiffHtml,
   exportUnifiedPatch,
@@ -539,7 +542,37 @@ const rightPdfPassword = ref('');
 const leftArchivePassword = ref('');
 const rightArchivePassword = ref('');
 const showPdfVisual = ref(false);
+const showMarkdownPreview = ref(false);
+const dedupeCaseInsensitive = ref(false);
 const ocrRunning = ref(false);
+
+const MARKDOWN_EXT_RE = /\.(?:md|markdown|mdx)$/i;
+
+const isMarkdownDoc = computed<boolean>(
+  () =>
+    leftLang.value === 'markdown' ||
+    rightLang.value === 'markdown' ||
+    MARKDOWN_EXT_RE.test(leftPathInput.value.trim()) ||
+    MARKDOWN_EXT_RE.test(rightPathInput.value.trim()) ||
+    MARKDOWN_EXT_RE.test(leftLabel.value.trim()) ||
+    MARKDOWN_EXT_RE.test(rightLabel.value.trim()),
+);
+
+function toggleMarkdownPreview() {
+  showMarkdownPreview.value = !showMarkdownPreview.value;
+  if (showMarkdownPreview.value) {
+    editRawMode.value = false;
+    showPdfVisual.value = false;
+    activePopover.value = null;
+  }
+}
+
+function handleMarkdownJumpLine(side: 'left' | 'right', lineNo: number) {
+  showMarkdownPreview.value = false;
+  void nextTick(() => {
+    jumpToLineForSide(side, lineNo);
+  });
+}
 
 function isOfficeDocSide(path: string, sourceFmt: string): boolean {
   const kind = documentKindFromPath(path.trim()) || sourceFmt;
@@ -599,6 +632,7 @@ function togglePdfVisual() {
   showPdfVisual.value = !showPdfVisual.value;
   if (showPdfVisual.value) {
     editRawMode.value = false;
+    showMarkdownPreview.value = false;
     activePopover.value = null;
   }
 }
@@ -720,6 +754,7 @@ function toggleSemanticOutline() {
   showSemanticOutline.value = !showSemanticOutline.value;
   if (showSemanticOutline.value) {
     showPdfVisual.value = false;
+    showMarkdownPreview.value = false;
     void refreshSemanticOutline();
   }
 }
@@ -927,6 +962,9 @@ const diffOptions = ref<ExtendedDiffOptions>({
   computeInline: true,
   wordLevelInline: false,
   ignoreNumbers: false,
+  ignoreStrings: false,
+  ignoreKeywords: false,
+  ignoreIdentifiers: false,
   detectMoved: true,
   movedMinLines: 3,
 });
@@ -939,6 +977,9 @@ function applyInitialDefaultOptions(raw: Record<string, unknown> | undefined) {
   if (typeof raw.ignoreLineEndings === 'boolean') diffOptions.value.ignoreLineEndings = raw.ignoreLineEndings;
   if (typeof raw.wordLevelInline === 'boolean') diffOptions.value.wordLevelInline = raw.wordLevelInline;
   if (typeof raw.ignoreNumbers === 'boolean') diffOptions.value.ignoreNumbers = raw.ignoreNumbers;
+  if (typeof raw.ignoreStrings === 'boolean') diffOptions.value.ignoreStrings = raw.ignoreStrings;
+  if (typeof raw.ignoreKeywords === 'boolean') diffOptions.value.ignoreKeywords = raw.ignoreKeywords;
+  if (typeof raw.ignoreIdentifiers === 'boolean') diffOptions.value.ignoreIdentifiers = raw.ignoreIdentifiers;
   if (typeof raw.detectMoved === 'boolean') diffOptions.value.detectMoved = raw.detectMoved;
   if (typeof raw.movedMinLines === 'number' && raw.movedMinLines >= 1) {
     diffOptions.value.movedMinLines = Math.min(20, Math.round(raw.movedMinLines));
@@ -1013,6 +1054,9 @@ function emitDefaultOptions() {
     ignoreComments: diffOptions.value.ignoreComments,
     wordLevelInline: diffOptions.value.wordLevelInline,
     ignoreNumbers: diffOptions.value.ignoreNumbers,
+    ignoreStrings: diffOptions.value.ignoreStrings,
+    ignoreKeywords: diffOptions.value.ignoreKeywords,
+    ignoreIdentifiers: diffOptions.value.ignoreIdentifiers,
     algorithm: diffOptions.value.algorithm,
     detectMoved: diffOptions.value.detectMoved,
     movedMinLines: diffOptions.value.movedMinLines,
@@ -1232,6 +1276,7 @@ watch(
       multiCursorSide.value = 'left';
       gotoSide.value = 'left';
       showPdfVisual.value = false;
+      showMarkdownPreview.value = false;
       emitSingleFileStatus();
     } else {
       void computeDiff();
@@ -1800,6 +1845,80 @@ async function applyTransform(kind: TransformKind) {
     void computeDiff();
   }
   emit('notify', t('msg.text.transformApplied', { label }), 'success');
+}
+
+async function applyDedupeLines(side: 'left' | 'right' | 'both') {
+  showFormatMenu.value = false;
+  if (computing.value) return;
+
+  const targetLeft = side === 'left' || side === 'both';
+  const targetRight = !isSingleFileMode.value && (side === 'right' || side === 'both');
+
+  if (side === 'left' && !guardWritable('left')) return;
+  if (side === 'right' && !guardWritable('right')) return;
+  if (side === 'both' && leftLocked.value && rightLocked.value) {
+    guardWritable('left');
+    return;
+  }
+
+  const canProcessLeft = targetLeft && !leftLocked.value && leftText.value.length > 0;
+  const canProcessRight = targetRight && !rightLocked.value && rightText.value.length > 0;
+  if (!canProcessLeft && !canProcessRight) {
+    emit('notify', tr('请先加载或粘贴需要处理的文本', 'Load or paste text first'), 'info');
+    return;
+  }
+
+  let nextLeft = leftText.value;
+  let nextRight = rightText.value;
+  let removedCount = 0;
+
+  try {
+    if (canProcessLeft) {
+      const before = countLines(leftText.value);
+      nextLeft = await dedupeTextLines(leftText.value, dedupeCaseInsensitive.value, true);
+      if (nextLeft !== leftText.value) {
+        removedCount += Math.max(0, before - countLines(nextLeft));
+      }
+    }
+    if (canProcessRight) {
+      const before = countLines(rightText.value);
+      nextRight = await dedupeTextLines(rightText.value, dedupeCaseInsensitive.value, true);
+      if (nextRight !== rightText.value) {
+        removedCount += Math.max(0, before - countLines(nextRight));
+      }
+    }
+  } catch (err) {
+    emit('notify', localizeDisplayText(err instanceof Error ? err.message : String(err)), 'error');
+    return;
+  }
+
+  if (nextLeft === leftText.value && nextRight === rightText.value) {
+    emit('notify', tr('未发现重复行，无需去重', 'No duplicate lines found'), 'info');
+    return;
+  }
+
+  pushUndo();
+  cancelInlineEdit();
+  if (nextLeft !== leftText.value) {
+    leftText.value = nextLeft;
+    leftDirty.value = true;
+  }
+  if (nextRight !== rightText.value) {
+    rightText.value = nextRight;
+    rightDirty.value = true;
+  }
+  if (isSingleFileMode.value) {
+    emitSingleFileStatus();
+  } else {
+    void computeDiff();
+  }
+  emit(
+    'notify',
+    removedCount > 0
+      ? `${tr('已完成按行去重', 'Deduplicated lines')} (-${removedCount})`
+      : tr('已完成按行去重', 'Deduplicated lines'),
+    'success',
+  );
 }
 
 function buildEffectiveDiffOptions(): ExtendedDiffOptions {
@@ -2699,11 +2818,13 @@ function clearBoth() {
   ignoredLeftLines.value = [];
   ignoredRightLines.value = [];
   selectedRowRange.value = null;
+  domSelectedRowRange.value = null;
   leftPdfPassword.value = '';
   rightPdfPassword.value = '';
   leftArchivePassword.value = '';
   rightArchivePassword.value = '';
   showPdfVisual.value = false;
+  showMarkdownPreview.value = false;
   leftDirty.value = false;
   rightDirty.value = false;
   textBookmarks.clearBookmarks();
@@ -2945,6 +3066,98 @@ function copySingleLine(row: ExtendedDiffRow, direction: 'lr' | 'rl') {
   }
   recordMacroStepIfActive({ type: direction === 'lr' ? 'copyLeftToRight' : 'copyRightToLeft' });
   void computeDiff();
+}
+
+function copySelectedRows(direction: 'lr' | 'rl') {
+  if (computing.value) return;
+  const range = effectiveSelectedRowRange.value;
+  const rows = diffResult.value?.rows ?? [];
+  if (!range || rows.length === 0) {
+    if (activeRow.value) copySingleLine(activeRow.value, direction);
+    return;
+  }
+  const startRow = Math.max(0, range[0]);
+  const endRow = Math.min(rows.length - 1, range[1]);
+  if (endRow < startRow) return;
+  if (startRow === endRow) {
+    copySingleLine(rows[startRow], direction);
+    return;
+  }
+
+  const sliceRows = rows.slice(startRow, endRow + 1);
+  if (!sliceRows.some((r) => r.kind !== 'equal')) {
+    emit('notify', tr('选中行两侧完全一致，无需复制', 'Selected lines are identical on both sides'), 'info');
+    return;
+  }
+  if (!guardWritable(direction === 'lr' ? 'right' : 'left')) return;
+
+  pushUndo();
+  cancelInlineEdit();
+
+  const lLines = leftText.value === '' ? [] : leftText.value.split('\n');
+  const rLines = rightText.value === '' ? [] : rightText.value.split('\n');
+  const lOff = chunkModeActive.value ? chunkLeftStartLine.value - 1 : 0;
+  const rOff = chunkModeActive.value ? chunkRightStartLine.value - 1 : 0;
+
+  if (direction === 'lr') {
+    const srcLines: string[] = [];
+    let firstR = -1;
+    let rCount = 0;
+    for (const row of sliceRows) {
+      if (row.leftLineNo != null) {
+        const lIdx = row.leftLineNo - 1 - lOff;
+        srcLines.push(lIdx >= 0 && lIdx < lLines.length ? lLines[lIdx] : (row.leftText ?? ''));
+      }
+      if (row.rightLineNo != null) {
+        const rIdx = row.rightLineNo - 1 - rOff;
+        if (firstR < 0) firstR = rIdx;
+        rCount++;
+      }
+    }
+    const insertAt =
+      rCount > 0
+        ? Math.max(0, Math.min(rLines.length, firstR))
+        : Math.max(0, Math.min(rLines.length, findInsertIndex(startRow, 'right')));
+    rLines.splice(insertAt, rCount, ...srcLines);
+    adjustBookmarksForSplice('right', insertAt + 1, rCount, srcLines.length);
+    rightText.value = rLines.join('\n');
+    rightDirty.value = true;
+  } else {
+    const srcLines: string[] = [];
+    let firstL = -1;
+    let lCount = 0;
+    for (const row of sliceRows) {
+      if (row.rightLineNo != null) {
+        const rIdx = row.rightLineNo - 1 - rOff;
+        srcLines.push(rIdx >= 0 && rIdx < rLines.length ? rLines[rIdx] : (row.rightText ?? ''));
+      }
+      if (row.leftLineNo != null) {
+        const lIdx = row.leftLineNo - 1 - lOff;
+        if (firstL < 0) firstL = lIdx;
+        lCount++;
+      }
+    }
+    const insertAt =
+      lCount > 0
+        ? Math.max(0, Math.min(lLines.length, firstL))
+        : Math.max(0, Math.min(lLines.length, findInsertIndex(startRow, 'left')));
+    lLines.splice(insertAt, lCount, ...srcLines);
+    adjustBookmarksForSplice('left', insertAt + 1, lCount, srcLines.length);
+    leftText.value = lLines.join('\n');
+    leftDirty.value = true;
+  }
+
+  selectedRowRange.value = null;
+  domSelectedRowRange.value = null;
+  recordMacroStepIfActive({ type: direction === 'lr' ? 'copyLeftToRight' : 'copyRightToLeft' });
+  void computeDiff();
+  emit(
+    'notify',
+    direction === 'lr'
+      ? `${tr('已复制选中行到右侧', 'Copied selected lines to Right')} (${sliceRows.length})`
+      : `${tr('已复制选中行到左侧', 'Copied selected lines to Left')} (${sliceRows.length})`,
+    'success',
+  );
 }
 
 function copyAll(direction: 'lr' | 'rl') {
@@ -3370,6 +3583,7 @@ const showHScrollBar = computed<boolean>(
   () =>
     !wordWrap.value &&
     !editRawMode.value &&
+    !showMarkdownPreview.value &&
     !(showPdfVisual.value && hasPdfDoc.value) &&
     hScrollOverflowPx.value > 0,
 );
@@ -3719,6 +3933,7 @@ function setFilterMode(mode: 'all' | 'diffs' | 'context' | 'same') {
 function setViewMode(mode: ViewMode) {
   viewMode.value = mode;
   if (editRawMode.value) editRawMode.value = false;
+  if (showMarkdownPreview.value) showMarkdownPreview.value = false;
 }
 
 function toggleCollapseUnchanged() {
@@ -3926,6 +4141,66 @@ const activeRow = computed<ExtendedDiffRow | null>(() => {
 });
 
 // ---------- B7: Row Range Selection & Session Manual Line Ignore ----------
+const domSelectedRowRange = ref<[number, number] | null>(null);
+
+function syncDomSelectedRowRange() {
+  if (typeof window === 'undefined' || !scrollContainer.value) {
+    domSelectedRowRange.value = null;
+    return;
+  }
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    domSelectedRowRange.value = null;
+    return;
+  }
+  const findRowAttr = (node: Node | null): number | null => {
+    let cur: Node | null = node;
+    while (cur && cur !== scrollContainer.value) {
+      if (cur instanceof HTMLElement && cur.hasAttribute('data-row')) {
+        const parsed = Number.parseInt(cur.getAttribute('data-row') ?? '', 10);
+        return Number.isFinite(parsed) ? parsed : null;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  };
+  const rA = findRowAttr(sel.anchorNode);
+  const rB = findRowAttr(sel.focusNode);
+  if (rA !== null && rB !== null && rA !== rB) {
+    domSelectedRowRange.value = [Math.min(rA, rB), Math.max(rA, rB)];
+  } else {
+    domSelectedRowRange.value = null;
+  }
+}
+
+const effectiveSelectedRowRange = computed<[number, number] | null>(() => {
+  if (selectedRowRange.value && selectedRowRange.value[1] > selectedRowRange.value[0]) {
+    return selectedRowRange.value;
+  }
+  if (domSelectedRowRange.value && domSelectedRowRange.value[1] > domSelectedRowRange.value[0]) {
+    return domSelectedRowRange.value;
+  }
+  return null;
+});
+
+const hasMultiLineSelection = computed<boolean>(() => effectiveSelectedRowRange.value !== null);
+
+const selectedRowCount = computed<number>(() => {
+  const range = effectiveSelectedRowRange.value;
+  return range ? range[1] - range[0] + 1 : 0;
+});
+
+const canCopySelectedRange = computed<boolean>(() => {
+  const range = effectiveSelectedRowRange.value;
+  const rows = diffResult.value?.rows;
+  if (!range || !rows) return false;
+  const end = Math.min(range[1], rows.length - 1);
+  for (let i = Math.max(0, range[0]); i <= end; i++) {
+    if (rows[i].kind !== 'equal') return true;
+  }
+  return false;
+});
+
 function onDiffRowClick(rowIndex: number, ev: MouseEvent) {
   if (ev.shiftKey && selectedRowAnchor.value !== null) {
     selectedRowRange.value = [
@@ -3941,7 +4216,7 @@ function onDiffRowClick(rowIndex: number, ev: MouseEvent) {
 }
 
 function isRowInSelectedRange(rowIndex: number): boolean {
-  const range = selectedRowRange.value;
+  const range = effectiveSelectedRowRange.value;
   if (!range) return false;
   return rowIndex >= range[0] && rowIndex <= range[1];
 }
@@ -4741,6 +5016,38 @@ async function doExportHtml() {
   }
 }
 
+async function doExportRedlineHtml() {
+  try {
+    const leftDisplay = leftPathInput.value || leftLabel.value || tr('左侧文档', 'Left Document');
+    const rightDisplay = rightPathInput.value || rightLabel.value || tr('右侧文档', 'Right Document');
+    const leftTitle = basename(leftDisplay) || leftDisplay;
+    const rightTitle = basename(rightDisplay) || rightDisplay;
+    const html = await exportDocumentRedlineHtml(
+      leftTitle,
+      rightTitle,
+      leftText.value,
+      rightText.value,
+      buildEffectiveDiffOptions(),
+      localeTag(),
+    );
+    const saved = await saveExportReport(
+      `redline-report-${Date.now()}.html`,
+      html,
+      'HTML Report',
+      ['html'],
+    );
+    if (saved) {
+      emit(
+        'notify',
+        `${tr('已导出红线修订报告', 'Exported redline report')}: ${saved}`,
+        'success',
+      );
+    }
+  } catch (err) {
+    emit('notify', localizeDisplayText(err instanceof Error ? err.message : String(err)), 'error');
+  }
+}
+
 function openApplyPatchTab() {
   const target = leftPathInput.value.trim();
   const title = target ? `${tr('应用补丁', 'Apply Patch')}: ${basename(target)}` : tr('应用补丁', 'Apply Patch');
@@ -5274,6 +5581,19 @@ onBeforeUnmount(() => {
           {{ t('text.docAdv.pdfVisual') }}
         </button>
 
+        <!-- Side-by-Side Markdown Rendered Diff Preview Toggle -->
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showMarkdownPreview, 'md-detected-btn': isMarkdownDoc && !showMarkdownPreview }"
+          :aria-pressed="showMarkdownPreview"
+          data-testid="btn-markdown-preview"
+          :title="tr('左右并排渲染 Markdown 预览并高亮块级差异（同步滚动）', 'Side-by-side rendered Markdown diff preview with synchronized scroll')"
+          @click="toggleMarkdownPreview"
+        >
+          <Icon name="file" :size="13" /> {{ tr('Markdown 预览对比', 'Markdown Preview') }}
+        </button>
+
         <!-- Contextual Local Offline OCR Action (respects enterprisePolicy.disableOcr) -->
         <button
           v-if="hasOcrEligibleDoc && !ocrDisabledByPolicy"
@@ -5313,7 +5633,12 @@ onBeforeUnmount(() => {
       >
         <Icon name="file" :size="13" /> {{ tr('单文件编辑', 'Text Edit') }}
       </button>
-      <button v-if="!isSingleFileMode" class="btn sm" :class="{ active: editRawMode }" @click="editRawMode = !editRawMode">
+      <button
+        v-if="!isSingleFileMode"
+        class="btn sm"
+        :class="{ active: editRawMode }"
+        @click="editRawMode = !editRawMode; if (editRawMode) showMarkdownPreview = false"
+      >
         <Icon name="edit" :size="13" /> {{ editRawMode ? tr('退出双栏源码编辑', 'Exit Raw Edit') : tr('直接编辑文本', 'Raw Edit') }}
       </button>
       <button
@@ -5335,6 +5660,52 @@ onBeforeUnmount(() => {
         ↷
       </button>
       <template v-if="!isSingleFileMode">
+        <template v-if="hasMultiLineSelection">
+          <button
+            type="button"
+            class="btn sm active"
+            data-testid="btn-copy-selection-lr"
+            :disabled="computing || rightLocked || !canCopySelectedRange"
+            :title="tr('仅将当前选中的多行从左侧复制到右侧', 'Copy only selected lines from Left to Right')"
+            @click="copySelectedRows('lr')"
+          >
+            {{ tr('复制选中行→右', 'Copy Selection → Right') }}
+            <span class="fold-count-pill">{{ selectedRowCount }}</span>
+          </button>
+          <button
+            type="button"
+            class="btn sm active"
+            data-testid="btn-copy-selection-rl"
+            :disabled="computing || leftLocked || !canCopySelectedRange"
+            :title="tr('仅将当前选中的多行从右侧复制到左侧', 'Copy only selected lines from Right to Left')"
+            @click="copySelectedRows('rl')"
+          >
+            {{ tr('复制选中行←左', 'Copy Selection ← Left') }}
+            <span class="fold-count-pill">{{ selectedRowCount }}</span>
+          </button>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-copy-line-lr"
+            :disabled="computing || rightLocked || !activeRow || activeRow.kind === 'equal'"
+            :title="tr('仅将当前行从左侧复制到右侧（不影响同差异块其他行）', 'Copy only the current line from Left to Right')"
+            @click="activeRow && copySingleLine(activeRow, 'lr')"
+          >
+            {{ tr('复制当前行→右', 'Copy Line → Right') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-copy-line-rl"
+            :disabled="computing || leftLocked || !activeRow || activeRow.kind === 'equal'"
+            :title="tr('仅将当前行从右侧复制到左侧（不影响同差异块其他行）', 'Copy only the current line from Right to Left')"
+            @click="activeRow && copySingleLine(activeRow, 'rl')"
+          >
+            {{ tr('复制当前行←左', 'Copy Line ← Left') }}
+          </button>
+        </template>
         <button class="btn sm" :disabled="computing" @click="copyAll('lr')" :title="tr('全量覆盖右侧', 'Copy all Left to Right')">
           {{ tr('全部 →', 'All →') }}
         </button>
@@ -5400,6 +5771,47 @@ onBeforeUnmount(() => {
           <button class="format-item" @click="applyTransform('trim-trailing')">
             <span>✂ {{ tr('去除行尾空白', 'Trim Trailing WS') }}</span>
             <span class="format-hint">{{ tr('清理空格/Tab', 'Spaces & tabs') }}</span>
+          </button>
+          <div class="format-sep" />
+          <div class="format-dedupe-head" @click.stop>
+            <span class="format-dedupe-title">{{ tr('按行去重', 'Dedupe Lines') }}</span>
+            <label class="format-dedupe-ci">
+              <input
+                v-model="dedupeCaseInsensitive"
+                type="checkbox"
+                data-testid="chk-dedupe-ignore-case"
+              />
+              {{ tr('忽略大小写', 'Ignore Case') }}
+            </label>
+          </div>
+          <button
+            v-if="!isSingleFileMode"
+            type="button"
+            class="format-item"
+            data-testid="btn-dedupe-both"
+            @click="applyDedupeLines('both')"
+          >
+            <span>≡ {{ tr('按行去重 (双侧)', 'Dedupe Lines (Both)') }}</span>
+            <span class="format-hint">{{ tr('保留原顺序', 'Keep order') }}</span>
+          </button>
+          <button
+            type="button"
+            class="format-item"
+            data-testid="btn-dedupe-left"
+            @click="applyDedupeLines('left')"
+          >
+            <span>≡ {{ isSingleFileMode ? tr('按行去重', 'Dedupe Lines') : tr('按行去重 (左侧)', 'Dedupe Lines (Left)') }}</span>
+            <span class="format-hint">{{ tr('保留原顺序', 'Keep order') }}</span>
+          </button>
+          <button
+            v-if="!isSingleFileMode"
+            type="button"
+            class="format-item"
+            data-testid="btn-dedupe-right"
+            @click="applyDedupeLines('right')"
+          >
+            <span>≡ {{ tr('按行去重 (右侧)', 'Dedupe Lines (Right)') }}</span>
+            <span class="format-hint">{{ tr('保留原顺序', 'Keep order') }}</span>
           </button>
         </div>
       </div>
@@ -5754,6 +6166,15 @@ onBeforeUnmount(() => {
             @click="activePopover = null; doExportHtml()"
           >
             {{ t('exportHtml') }}
+          </button>
+          <button
+            type="button"
+            class="pro-popover-item"
+            data-testid="btn-export-redline-html"
+            :title="tr('导出合同/文档风格的行内删除线与新增下划线修订报告', 'Export document redline HTML report with inline deletions and insertions')"
+            @click="activePopover = null; doExportRedlineHtml()"
+          >
+            {{ tr('导出红线修订报告', 'Export Redline Report') }}
           </button>
           <button
             type="button"
@@ -6307,6 +6728,17 @@ onBeforeUnmount(() => {
       @ocr-text="handleOcrTextApplied"
     />
 
+    <!-- Zero-XSS Side-by-Side Markdown Rendered Diff Preview -->
+    <MarkdownDiffPreview
+      v-else-if="showMarkdownPreview"
+      :left-text="leftText"
+      :right-text="rightText"
+      :left-title="basename(leftPathInput) || leftLabel || tr('左侧文档', 'Left Document')"
+      :right-title="basename(rightPathInput) || rightLabel || tr('右侧文档', 'Right Document')"
+      @close="showMarkdownPreview = false"
+      @jump-line="handleMarkdownJumpLine"
+    />
+
     <!-- Synchronized Virtualized Diff Workspace -->
     <div v-else class="td-workspace" @wheel="onWorkspaceWheel">
       <!-- Structural Semantic Outline Drawer -->
@@ -6359,6 +6791,8 @@ onBeforeUnmount(() => {
         :class="{ wrap: wordWrap }"
         :style="scrollPaneStyle"
         @scroll.passive="onScroll"
+        @mouseup="syncDomSelectedRowRange"
+        @keyup="syncDomSelectedRowRange"
       >
         <div
           v-if="activeItemCount > 0"
@@ -6611,19 +7045,27 @@ onBeforeUnmount(() => {
                     <template v-if="hunkStartRowMap.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)">
                       <button
                         class="hunk-btn lr"
-                        :disabled="computing"
-                        :title="tr('将此差异块从左复制到右', 'Copy hunk Left → Right')"
+                        :disabled="computing || rightLocked"
+                        :title="tr('将此差异块从左复制到右（Alt+点击仅复制此行）', 'Copy hunk Left → Right (Alt+Click copies only this line)')"
                         :aria-label="tr('复制差异块 L→R', 'Copy hunk L→R')"
-                        @click.stop="copyHunk(hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!, 'lr')"
+                        @click.stop="
+                          $event.altKey
+                            ? copySingleLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'lr')
+                            : copyHunk(hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!, 'lr')
+                        "
                       >
                         →
                       </button>
                       <button
                         class="hunk-btn rl"
-                        :disabled="computing"
-                        :title="tr('将此差异块从右复制到左', 'Copy hunk Right → Left')"
+                        :disabled="computing || leftLocked"
+                        :title="tr('将此差异块从右复制到左（Alt+点击仅复制此行）', 'Copy hunk Right → Left (Alt+Click copies only this line)')"
                         :aria-label="tr('复制差异块 R→L', 'Copy hunk R→L')"
-                        @click.stop="copyHunk(hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!, 'rl')"
+                        @click.stop="
+                          $event.altKey
+                            ? copySingleLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'rl')
+                            : copyHunk(hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!, 'rl')
+                        "
                       >
                         ←
                       </button>
@@ -6636,18 +7078,20 @@ onBeforeUnmount(() => {
                     >
                       <button
                         class="hunk-btn lr single"
-                        :disabled="computing"
-                        :title="tr('仅复制此行 L→R', 'Copy line L→R')"
-                        :aria-label="tr('复制此行 L→R', 'Copy line L→R')"
+                        :data-testid="`btn-row-copy-lr-${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex}`"
+                        :disabled="computing || rightLocked"
+                        :title="tr('复制当前行→右', 'Copy Line → Right')"
+                        :aria-label="tr('复制当前行→右', 'Copy Line → Right')"
                         @click.stop="copySingleLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'lr')"
                       >
                         →
                       </button>
                       <button
                         class="hunk-btn rl single"
-                        :disabled="computing"
-                        :title="tr('仅复制此行 R→L', 'Copy line R→L')"
-                        :aria-label="tr('复制此行 R→L', 'Copy line R→L')"
+                        :data-testid="`btn-row-copy-rl-${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex}`"
+                        :disabled="computing || leftLocked"
+                        :title="tr('复制当前行←左', 'Copy Line ← Left')"
+                        :aria-label="tr('复制当前行←左', 'Copy Line ← Left')"
                         @click.stop="copySingleLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'rl')"
                       >
                         ←
@@ -6965,6 +7409,38 @@ onBeforeUnmount(() => {
                       )
                     "
                   >
+                    <div
+                      v-if="
+                        !isEditingCell(
+                          (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex,
+                          (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.side === 'left' ? 'left' : 'right',
+                        ) &&
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.kind !== 'equal' &&
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.kind !== 'unimportant'
+                      "
+                      class="td-urow-actions"
+                    >
+                      <button
+                        type="button"
+                        class="hunk-btn lr single"
+                        :disabled="computing || rightLocked"
+                        :title="tr('复制当前行→右', 'Copy Line → Right')"
+                        :aria-label="tr('复制当前行→右', 'Copy Line → Right')"
+                        @click.stop="copySingleLine((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'lr')"
+                      >
+                        →
+                      </button>
+                      <button
+                        type="button"
+                        class="hunk-btn rl single"
+                        :disabled="computing || leftLocked"
+                        :title="tr('复制当前行←左', 'Copy Line ← Left')"
+                        :aria-label="tr('复制当前行←左', 'Copy Line ← Left')"
+                        @click.stop="copySingleLine((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'rl')"
+                      >
+                        ←
+                      </button>
+                    </div>
                     <input
                       v-if="
                         isEditingCell(
@@ -7055,7 +7531,7 @@ onBeforeUnmount(() => {
 
     <!-- Bottom Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler (B6) -->
     <LineDetailsRuler
-      v-if="showLineDetails && activeRow && !isSingleFileMode && !(showPdfVisual && hasPdfDoc)"
+      v-if="showLineDetails && activeRow && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc)"
       :active-row="activeRow"
       :show-whitespace="showWhitespaceLocal"
       :computing="computing"
@@ -7066,7 +7542,7 @@ onBeforeUnmount(() => {
 
     <!-- Bottom 2-Way Merge Output Drawer (B9) -->
     <TwoWayMergeDrawer
-      v-if="showTwoWayMerge && !isSingleFileMode && !(showPdfVisual && hasPdfDoc)"
+      v-if="showTwoWayMerge && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc)"
       :left-text="leftText"
       :right-text="rightText"
       :left-path="leftPathInput"
@@ -7104,19 +7580,38 @@ onBeforeUnmount(() => {
         {{ tr('复制右侧该行文本', 'Copy Right Line Text') }}
       </button>
       <div class="td-ctx-sep" />
+      <template v-if="hasMultiLineSelection">
+        <button
+          class="td-ctx-item"
+          data-testid="ctx-copy-selection-lr"
+          :disabled="computing || rightLocked || !canCopySelectedRange"
+          @click="copySelectedRows('lr'); rowCtxMenu = null"
+        >
+          {{ tr('复制选中行→右', 'Copy Selection → Right') }} ({{ selectedRowCount }})
+        </button>
+        <button
+          class="td-ctx-item"
+          data-testid="ctx-copy-selection-rl"
+          :disabled="computing || leftLocked || !canCopySelectedRange"
+          @click="copySelectedRows('rl'); rowCtxMenu = null"
+        >
+          {{ tr('复制选中行←左', 'Copy Selection ← Left') }} ({{ selectedRowCount }})
+        </button>
+        <div class="td-ctx-sep" />
+      </template>
       <button
         class="td-ctx-item"
         :disabled="rowCtxMenu.row.kind === 'equal' || rightLocked"
         @click="copySingleLine(rowCtxMenu.row, 'lr'); rowCtxMenu = null"
       >
-        {{ tr('将此行复制到右侧 (L → R)', 'Copy Line to Right (L → R)') }}
+        {{ tr('复制当前行→右', 'Copy Line → Right') }}
       </button>
       <button
         class="td-ctx-item"
         :disabled="rowCtxMenu.row.kind === 'equal' || leftLocked"
         @click="copySingleLine(rowCtxMenu.row, 'rl'); rowCtxMenu = null"
       >
-        {{ tr('将此行复制到左侧 (R → L)', 'Copy Line to Left (R → L)') }}
+        {{ tr('复制当前行←左', 'Copy Line ← Left') }}
       </button>
       <div class="td-ctx-sep" />
       <button
@@ -7282,6 +7777,30 @@ onBeforeUnmount(() => {
   height: 1px;
   background: var(--border-subtle);
   margin: 3px 4px;
+}
+.format-dedupe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 9px 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.format-dedupe-title {
+  font-weight: 600;
+}
+.format-dedupe-ci {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.md-detected-btn {
+  border-color: var(--accent);
+  color: var(--accent-text);
+  background: var(--accent-soft);
 }
 
 .virtual-label {
@@ -7681,10 +8200,20 @@ onBeforeUnmount(() => {
   color: var(--diff-green);
 }
 .td-ucode {
+  position: relative;
   padding: 0 8px;
   white-space: pre;
   overflow: hidden;
   user-select: text;
+}
+.td-urow-actions {
+  position: absolute;
+  inset-inline-end: 6px;
+  top: 2px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 .td-ucode.editing {
   padding: 0 2px;
@@ -7895,12 +8424,14 @@ mark.find-hl {
   cursor: wait;
 }
 .hunk-btn.single {
-  opacity: 0;
+  opacity: 0.42;
   transition: opacity 0.12s ease;
 }
 .td-row:hover .hunk-btn.single:not(:disabled),
-.td-row.active .hunk-btn.single:not(:disabled) {
-  opacity: 0.85;
+.td-row.active .hunk-btn.single:not(:disabled),
+.td-urow:hover .hunk-btn.single:not(:disabled),
+.td-urow.active .hunk-btn.single:not(:disabled) {
+  opacity: 0.92;
 }
 .hunk-btn.single:hover:not(:disabled) {
   opacity: 1;

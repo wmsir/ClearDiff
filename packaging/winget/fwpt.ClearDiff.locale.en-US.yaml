@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: fwpt.ClearDiff
-PackageVersion: 1.10.0
+PackageVersion: 1.11.0
 PackageLocale: en-US
 Publisher: fwpt.cn
 PublisherUrl: https://fwpt.cn/cleardiff.html
@@ -16,13 +16,17 @@ ShortDescription: Cross-platform offline file, folder, table, hex, picture, regi
 Description: >-
   ClearDiff is a local-first, offline-capable comparison, synchronization, and
   merge suite developed by fwpt.cn. It covers 12 professional workbenches
-  including Folder Compare, Folder Sync, 3-Way Folder Merge, Text Compare &
-  2-Way/3-Way Merge, Structured JSON/YAML/XML/TOML Semantic Merge, Standalone
-  Patch Review & Directory Apply, Spreadsheet/Excel/ODS/HTML Table Compare,
-  Hex Binary Compare & Find/Replace, Picture/PSD/HEIC Pixel Compare, Office &
-  PDF Visual Compare with local OCR, Windows Registry Compare, Git Workbench,
-  and 12-protocol Remote & Archive Compare, plus full headless CLI automation
-  and enterprise policy governance.
+  including Folder Compare & Insights (duplicate finder, DST/timezone rules,
+  structure copy, visual batch scripts), Folder Sync with SHA-256 verification,
+  3-Way Folder Merge, Text Compare & 2-Way/3-Way Merge (grammar importance
+  rules, line/selection copy, Markdown diff preview, Redline HTML reports,
+  structured JSON/YAML/XML/TOML semantic merge), Standalone Patch Review,
+  Table & SQLite 3 Database Compare (CSV/TSV/Fixed-Width/JSONL/Markdown/HTML/
+  Excel/ODS, column summaries, 3-way table merge), Hex Binary Compare & Analysis
+  Drawer (checksums, Shannon entropy, readable strings), 2-Way/3-Way Picture
+  Compare (SSIM/PSNR, PSD/HEIC), Office & PDF Visual Compare with local OCR,
+  Windows Registry Compare, Git Workbench with interactive Commit Topology
+  Graph, and 12-protocol Remote & Archive Compare.
 Moniker: cleardiff
 Tags:
   - diff
@@ -37,14 +41,12 @@ Tags:
   - sftp
   - offline
 ReleaseNotes: |-
-  ClearDiff v1.10.0 Highlights:
-  - SFTP multi-hop ProxyJump bastion tunneling, system ssh-agent authentication, and streaming remote range reads for large files.
-  - Built-in dependency-free Git packfile (.idx/.pack) delta reconstruction and full branch, fetch/pull/push, merge, cherry-pick, and conflict resolution workflows.
-  - Built-in offline PDF vector & text page rasterizer fallback and Photoshop PSD multi-layer alpha compositing.
-  - Tree-aware 3-way semantic merge for JSON, YAML, XML, and TOML with zero key-reordering conflicts.
-  - Excel formula cell in-place write-back and automatic merged-cell coordinate shifting on row/column insert or delete.
-  - Extended attributes (xattr) and Windows NTFS Alternate Data Streams (ADS) comparison, encrypted ZIP write-back, and in-place batch editing for .tar, .tar.gz, and .7z archives.
-  - Expanded headless CLI coverage (registry diff, ignored columns, alignment overrides, linked HTML folder reports, semantic merge, xattr) and visual enterprise offline policy configurator.
+  ClearDiff v1.11.0 Highlights:
+  - Text & Document Review: grammar element importance rules (ignore strings, keywords, identifiers + Code Structure Preset), line/selection-level copy & line deduplication, safe side-by-side rendered Markdown diff preview, and document Redline HTML reports.
+  - Folder & Sync Automation: DST +/-1h tolerance and manual timezone offset (-24h to +24h), Folder Insights (SHA-256 duplicate content finder & disk size breakdown), copy empty folder structure only, post-copy SHA-256 verification & sync HTML report, and visual batch script editor & runner with dry-run templates.
+  - Tables & Databases: native SQLite 3 database (.db/.sqlite/.sqlite3) comparison, JSONL/NDJSON, Markdown table, and Fixed-Width column support, numeric column summary strip (Sum/Delta/Avg/Min/Max), and 3-Way Table Merge (Base/Left/Right).
+  - Picture & Binary Analysis: SSIM/PSNR image quality metrics, self-contained HTML image diff report, 3-Way Picture Compare with diff pair switcher & overlay, plus Hex multi-encoding text column and Binary Analysis Drawer (selection/full checksums, Shannon block entropy chart, readable strings diff).
+  - Interactive Git multi-lane Commit Topology Graph with filtering and Shift+Click pair diffing, plus 17-locale full parity (2,905 localized keys).
 ReleaseNotesUrl: https://fwpt.cn/cleardiff-changelog.html
 Documentations:
   - DocumentLabel: Official Documentation

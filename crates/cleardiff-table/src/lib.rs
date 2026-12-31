@@ -1,10 +1,25 @@
+mod extra_formats;
 mod html_table;
 mod ods_json_edit;
+mod sqlite_reader;
+mod table_merge;
 
+pub use extra_formats::{
+    load_fixed_width_table_from_text, load_jsonl_table_from_text, load_markdown_table_from_text,
+    looks_like_markdown_table, parse_markdown_tables, ParsedMarkdownTable,
+};
 pub use html_table::{
     decode_html_entities, load_html_table_from_text, parse_html_tables, ParsedHtmlTable,
 };
 pub use ods_json_edit::export_table_as_xlsx;
+pub use sqlite_reader::{
+    is_sqlite_magic, list_sqlite_tables, load_sqlite_table_from_bytes, parse_create_table_columns,
+    SqliteDatabase, SqliteTableSchema, SqliteTextEncoding,
+};
+pub use table_merge::{
+    export_merged_table_file, merge_loaded_tables_three_way, merge_tables_three_way,
+    TableMergeCell, TableMergeResult, TableMergeRow, TableMergeRowKind, TableMergeSummary,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read as _, Write as _};
@@ -84,6 +99,10 @@ pub struct TableCompareOptions {
     /// `ignore_case`) so reordered exports align cleanly.
     #[serde(default)]
     pub sort_before_compare: bool,
+    /// Optional fixed character widths per column; when non-empty, plain text files are split by
+    /// character width safely on UTF-8 boundaries instead of delimiter-based parsing.
+    #[serde(default)]
+    pub fixed_widths: Vec<usize>,
 }
 
 fn default_true() -> bool {
@@ -107,6 +126,7 @@ impl Default for TableCompareOptions {
             column_order: Vec::new(),
             compare_formulas: false,
             sort_before_compare: false,
+            fixed_widths: Vec::new(),
         }
     }
 }
@@ -234,6 +254,26 @@ pub struct TableCompareStats {
     pub diff_cells: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableColumnSummary {
+    pub col_index: usize,
+    pub name: String,
+    pub left_non_empty: usize,
+    pub right_non_empty: usize,
+    pub left_numeric_count: usize,
+    pub right_numeric_count: usize,
+    pub left_sum: Option<f64>,
+    pub right_sum: Option<f64>,
+    pub sum_delta: Option<f64>,
+    pub left_avg: Option<f64>,
+    pub right_avg: Option<f64>,
+    pub left_min: Option<f64>,
+    pub right_min: Option<f64>,
+    pub left_max: Option<f64>,
+    pub right_max: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableCompareResult {
@@ -250,6 +290,9 @@ pub struct TableCompareResult {
     pub active_right_sheet: Option<String>,
     pub rows: Vec<TableAlignedRow>,
     pub stats: TableCompareStats,
+    /// Per-column non-empty & numeric aggregate statistics across left and right tables.
+    #[serde(default)]
+    pub column_summaries: Vec<TableColumnSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -321,7 +364,11 @@ pub fn load_table_from_text(
     has_header: bool,
 ) -> CoreResult<LoadedTable> {
     if is_json {
-        return load_json_table(text);
+        return load_json_table(text)
+            .or_else(|json_err| extra_formats::load_jsonl_table_from_text(text).map_err(|_| json_err));
+    }
+    if delimiter.is_none() && extra_formats::looks_like_markdown_table(text) {
+        return extra_formats::load_markdown_table_from_text(text, None, has_header);
     }
     let delim = detect_delimiter(text, delimiter)?;
     let mut rdr = csv::ReaderBuilder::new()
@@ -779,6 +826,30 @@ pub(crate) fn is_spreadsheet_ext(ext: &str) -> bool {
     matches!(ext, "xlsx" | "xls" | "xlsm" | "xlsb" | "ods")
 }
 
+/// Loads a table from raw text honoring all [`TableCompareOptions`] (including `fixed_widths`,
+/// Markdown pipe tables, JSON/JSONL, and CSV/TSV).
+pub fn load_table_from_text_with_options(
+    text: &str,
+    is_json: bool,
+    opts: &TableCompareOptions,
+) -> CoreResult<LoadedTable> {
+    if !is_json && !opts.fixed_widths.is_empty() {
+        return extra_formats::load_fixed_width_table_from_text(
+            text,
+            &opts.fixed_widths,
+            opts.has_header,
+        );
+    }
+    if !is_json && opts.delimiter.is_none() && extra_formats::looks_like_markdown_table(text) {
+        return extra_formats::load_markdown_table_from_text(
+            text,
+            opts.left_sheet.as_deref(),
+            opts.has_header,
+        );
+    }
+    load_table_from_text(text, is_json, opts.delimiter.as_deref(), opts.has_header)
+}
+
 pub fn load_table_file(
     path: &Path,
     sheet_opt: Option<&str>,
@@ -788,8 +859,9 @@ pub fn load_table_file(
     load_table_file_with_options(path, sheet_opt, delimiter, has_header, false)
 }
 
-/// Loads a CSV, TSV, JSON, or spreadsheet table file, optionally reading spreadsheet formulas
-/// (prefixed with `=`) instead of cached values when `compare_formulas` is `true`.
+/// Loads a CSV, TSV, JSON, JSONL/NDJSON, Markdown pipe table, HTML table, SQLite 3 database, or
+/// spreadsheet table file, optionally reading spreadsheet formulas (prefixed with `=`) instead of
+/// cached values when `compare_formulas` is `true`.
 pub fn load_table_file_with_options(
     path: &Path,
     sheet_opt: Option<&str>,
@@ -844,11 +916,66 @@ pub fn load_table_file_with_options(
     }
 
     let raw = read_table_file_bounded(path, "对比")?;
+    if sqlite_reader::is_sqlite_ext(&ext) || sqlite_reader::is_sqlite_magic(&raw) {
+        return sqlite_reader::load_sqlite_table_from_bytes(&raw, sheet_opt);
+    }
+
     let (text, _, _, _) = decode_bytes(&raw, None);
     if html_table::is_html_ext(&ext) {
         return html_table::load_html_table_from_text(&text, sheet_opt, has_header);
     }
+    if extra_formats::is_jsonl_ext(&ext) {
+        return extra_formats::load_jsonl_table_from_text(&text);
+    }
+    if extra_formats::is_markdown_ext(&ext) {
+        return extra_formats::load_markdown_table_from_text(&text, sheet_opt, has_header);
+    }
     load_table_from_text(&text, ext == "json", delimiter, has_header)
+}
+
+/// Loads a table file honoring full [`TableCompareOptions`], including fixed-width column parsing.
+pub fn load_table_file_with_compare_options(
+    path: &Path,
+    sheet_opt: Option<&str>,
+    opts: &TableCompareOptions,
+) -> CoreResult<LoadedTable> {
+    if !opts.fixed_widths.is_empty() {
+        validate_path(path)?;
+        if !path.is_file() {
+            return Err(CoreError::NotFound(path.display().to_string()));
+        }
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_TABLE_FILE_BYTES {
+            return Err(CoreError::FileTooLarge(format!(
+                "{} 超过表格对比文件大小上限 128 MB",
+                path.display()
+            )));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !is_spreadsheet_ext(&ext) && !sqlite_reader::is_sqlite_ext(&ext) {
+            let raw = read_table_file_bounded(path, "对比")?;
+            if sqlite_reader::is_sqlite_magic(&raw) {
+                return sqlite_reader::load_sqlite_table_from_bytes(&raw, sheet_opt);
+            }
+            let (text, _, _, _) = decode_bytes(&raw, None);
+            return extra_formats::load_fixed_width_table_from_text(
+                &text,
+                &opts.fixed_widths,
+                opts.has_header,
+            );
+        }
+    }
+    load_table_file_with_options(
+        path,
+        sheet_opt,
+        opts.delimiter.as_deref(),
+        opts.has_header,
+        opts.compare_formulas,
+    )
 }
 
 fn parse_flexible_number(s: &str) -> Option<f64> {
@@ -923,7 +1050,188 @@ fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
     None
 }
 
-fn build_column_rule_lut(
+fn parse_summary_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<f64>() {
+        return v.is_finite().then_some(v);
+    }
+
+    let mut rest = t;
+    let mut neg = false;
+    if let Some(after) = rest.strip_prefix('-') {
+        neg = true;
+        rest = after.trim_start();
+    } else if let Some(after) = rest.strip_prefix('+') {
+        rest = after.trim_start();
+    }
+
+    // Strip a single leading currency symbol (`$`, `¥`, `￥`, `€`, `£`, `₹`)
+    let mut chars = rest.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, '$' | '¥' | '￥' | '€' | '£' | '₹') {
+            rest = chars.as_str().trim_start();
+            // Also support `$-1,200.50` / `$+500`
+            if !neg {
+                if let Some(after) = rest.strip_prefix('-') {
+                    neg = true;
+                    rest = after.trim_start();
+                } else if let Some(after) = rest.strip_prefix('+') {
+                    rest = after.trim_start();
+                }
+            }
+        }
+    }
+
+    if rest.is_empty() || rest.len() > 64 || !rest.is_ascii() {
+        return None;
+    }
+
+    // Validate optional thousands grouping when commas are present (e.g. `1,234,567.89`).
+    if rest.contains(',') {
+        let int_part = rest.split(['.', 'e', 'E']).next().unwrap_or(rest);
+        if rest[int_part.len()..].contains(',') {
+            return None;
+        }
+        let mut groups = int_part.split(',');
+        let first_grp = groups.next()?;
+        if first_grp.is_empty()
+            || first_grp.len() > 3
+            || !first_grp.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        for grp in groups {
+            if grp.len() != 3 || !grp.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+    }
+
+    let mut stack_buf = [0u8; 64];
+    let mut len = 0usize;
+    for &b in rest.as_bytes() {
+        if b == b',' {
+            continue;
+        }
+        stack_buf[len] = b;
+        len += 1;
+    }
+    let parsed = std::str::from_utf8(&stack_buf[..len])
+        .ok()
+        .and_then(|compact| compact.parse::<f64>().ok())
+        .filter(|v| v.is_finite())?;
+    let val = if neg { -parsed } else { parsed };
+    Some(if val == 0.0 { 0.0 } else { val })
+}
+
+#[derive(Default)]
+struct ColumnSideAccum {
+    non_empty: usize,
+    numeric_count: usize,
+    sum: f64,
+    min: f64,
+    max: f64,
+}
+
+impl ColumnSideAccum {
+    fn push(&mut self, raw: &str) {
+        if raw.trim().is_empty() {
+            return;
+        }
+        self.non_empty += 1;
+        if let Some(v) = parse_summary_number(raw) {
+            if self.numeric_count == 0 {
+                self.min = v;
+                self.max = v;
+                self.sum = v;
+            } else {
+                self.sum += v;
+                if v < self.min {
+                    self.min = v;
+                }
+                if v > self.max {
+                    self.max = v;
+                }
+            }
+            self.numeric_count += 1;
+        }
+    }
+
+    fn finish(&self) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+        if self.numeric_count == 0 {
+            return (None, None, None, None);
+        }
+        let sum = self.sum.is_finite().then_some(self.sum);
+        let avg = sum
+            .map(|s| s / self.numeric_count as f64)
+            .filter(|v| v.is_finite());
+        let min = self.min.is_finite().then_some(self.min);
+        let max = self.max.is_finite().then_some(self.max);
+        (sum, avg, min, max)
+    }
+}
+
+fn compute_column_summaries(
+    left: &LoadedTable,
+    right: &LoadedTable,
+    columns: &[TableColumnInfo],
+) -> Vec<TableColumnSummary> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_index, col)| {
+            let mut l_acc = ColumnSideAccum::default();
+            if let Some(li) = col.left_index {
+                for row in &left.rows {
+                    if let Some(val) = row.get(li) {
+                        l_acc.push(val);
+                    }
+                }
+            }
+            let mut r_acc = ColumnSideAccum::default();
+            if let Some(ri) = col.right_index {
+                for row in &right.rows {
+                    if let Some(val) = row.get(ri) {
+                        r_acc.push(val);
+                    }
+                }
+            }
+
+            let (left_sum, left_avg, left_min, left_max) = l_acc.finish();
+            let (right_sum, right_avg, right_min, right_max) = r_acc.finish();
+            let sum_delta = match (left_sum, right_sum) {
+                (Some(ls), Some(rs)) => {
+                    let d = rs - ls;
+                    d.is_finite().then_some(if d == 0.0 { 0.0 } else { d })
+                }
+                _ => None,
+            };
+
+            TableColumnSummary {
+                col_index,
+                name: col.name.clone(),
+                left_non_empty: l_acc.non_empty,
+                right_non_empty: r_acc.non_empty,
+                left_numeric_count: l_acc.numeric_count,
+                right_numeric_count: r_acc.numeric_count,
+                left_sum,
+                right_sum,
+                sum_delta,
+                left_avg,
+                right_avg,
+                left_min,
+                right_min,
+                left_max,
+                right_max,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn build_column_rule_lut(
     columns_len: usize,
     opts: &TableCompareOptions,
 ) -> Vec<Option<&TableColumnRule>> {
@@ -942,7 +1250,7 @@ fn build_column_rule_lut(
     lut
 }
 
-fn cells_equal_with_rule(
+pub(crate) fn cells_equal_with_rule(
     a: &str,
     b: &str,
     opts: &TableCompareOptions,
@@ -1003,7 +1311,11 @@ fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
     cells_equal_with_rule(a, b, opts, None)
 }
 
-fn make_row_key(row: &[String], key_cols: &[Option<usize>], opts: &TableCompareOptions) -> String {
+pub(crate) fn make_row_key(
+    row: &[String],
+    key_cols: &[Option<usize>],
+    opts: &TableCompareOptions,
+) -> String {
     key_cols
         .iter()
         .map(|idx| {
@@ -1026,13 +1338,13 @@ fn make_row_key(row: &[String], key_cols: &[Option<usize>], opts: &TableCompareO
         .join("\u{1F}")
 }
 
-fn table_width(t: &LoadedTable) -> usize {
+pub(crate) fn table_width(t: &LoadedTable) -> usize {
     t.headers
         .len()
         .max(t.rows.iter().map(Vec::len).max().unwrap_or(0))
 }
 
-fn header_norm(h: &str) -> String {
+pub(crate) fn header_norm(h: &str) -> String {
     h.trim().to_lowercase()
 }
 
@@ -1587,6 +1899,7 @@ pub fn compare_tables(
     }
 
     stats.total_rows = aligned.len();
+    let column_summaries = compute_column_summaries(left, right, &columns);
 
     TableCompareResult {
         headers,
@@ -1598,6 +1911,7 @@ pub fn compare_tables(
         active_right_sheet: right.active_sheet.clone(),
         rows: aligned,
         stats,
+        column_summaries,
     }
 }
 
@@ -1685,24 +1999,8 @@ pub fn compare_table_files(
     opts: &TableCompareOptions,
 ) -> CoreResult<TableCompareResult> {
     let (left_res, right_res) = rayon::join(
-        || {
-            load_table_file_with_options(
-                left_path,
-                opts.left_sheet.as_deref(),
-                opts.delimiter.as_deref(),
-                opts.has_header,
-                opts.compare_formulas,
-            )
-        },
-        || {
-            load_table_file_with_options(
-                right_path,
-                opts.right_sheet.as_deref(),
-                opts.delimiter.as_deref(),
-                opts.has_header,
-                opts.compare_formulas,
-            )
-        },
+        || load_table_file_with_compare_options(left_path, opts.left_sheet.as_deref(), opts),
+        || load_table_file_with_compare_options(right_path, opts.right_sheet.as_deref(), opts),
     );
     Ok(compare_tables(&left_res?, &right_res?, opts))
 }
@@ -1712,9 +2010,17 @@ enum WorkbookHandle {
         wb: Box<calamine::Sheets<std::io::BufReader<std::fs::File>>>,
         sheets: Vec<String>,
     },
+    Sqlite {
+        db: Box<sqlite_reader::SqliteDatabase>,
+        sheets: Vec<String>,
+    },
     HtmlTables {
         sheets: Vec<String>,
         tables: Vec<ParsedHtmlTable>,
+    },
+    MarkdownTables {
+        sheets: Vec<String>,
+        tables: Vec<ParsedMarkdownTable>,
     },
     Single {
         sheet_name: String,
@@ -1751,20 +2057,37 @@ impl WorkbookHandle {
                 wb: Box::new(wb),
                 sheets,
             })
+        } else if sqlite_reader::is_sqlite_ext(&ext) {
+            let raw = read_table_file_bounded(path, "对比")?;
+            let db = sqlite_reader::SqliteDatabase::parse(raw)?;
+            let sheets = db.table_names();
+            Ok(Self::Sqlite {
+                db: Box::new(db),
+                sheets,
+            })
         } else if html_table::is_html_ext(&ext) {
             let raw = read_table_file_bounded(path, "对比")?;
             let (text, _, _, _) = decode_bytes(&raw, None);
             let tables = html_table::parse_html_tables(&text)?;
             let sheets = tables.iter().map(|t| t.name.clone()).collect();
             Ok(Self::HtmlTables { sheets, tables })
+        } else if extra_formats::is_markdown_ext(&ext) && opts.fixed_widths.is_empty() {
+            let raw = read_table_file_bounded(path, "对比")?;
+            let (text, _, _, _) = decode_bytes(&raw, None);
+            let tables = extra_formats::parse_markdown_tables(&text)?;
+            let sheets = tables.iter().map(|t| t.name.clone()).collect();
+            Ok(Self::MarkdownTables { sheets, tables })
         } else {
-            let table = load_table_file_with_options(
-                path,
-                None,
-                opts.delimiter.as_deref(),
-                opts.has_header,
-                opts.compare_formulas,
-            )?;
+            let raw = read_table_file_bounded(path, "对比")?;
+            if sqlite_reader::is_sqlite_magic(&raw) {
+                let db = sqlite_reader::SqliteDatabase::parse(raw)?;
+                let sheets = db.table_names();
+                return Ok(Self::Sqlite {
+                    db: Box::new(db),
+                    sheets,
+                });
+            }
+            let table = load_table_file_with_compare_options(path, None, opts)?;
             Ok(Self::Single {
                 sheet_name: "Sheet1".to_string(),
                 table,
@@ -1774,16 +2097,20 @@ impl WorkbookHandle {
 
     fn sheet_names(&self) -> Vec<String> {
         match self {
-            Self::Spreadsheet { sheets, .. } | Self::HtmlTables { sheets, .. } => sheets.clone(),
+            Self::Spreadsheet { sheets, .. }
+            | Self::Sqlite { sheets, .. }
+            | Self::HtmlTables { sheets, .. }
+            | Self::MarkdownTables { sheets, .. } => sheets.clone(),
             Self::Single { sheet_name, .. } => vec![sheet_name.clone()],
         }
     }
 
     fn has_sheet(&self, name: &str) -> bool {
         match self {
-            Self::Spreadsheet { sheets, .. } | Self::HtmlTables { sheets, .. } => {
-                sheets.iter().any(|s| s == name)
-            }
+            Self::Spreadsheet { sheets, .. }
+            | Self::Sqlite { sheets, .. }
+            | Self::HtmlTables { sheets, .. }
+            | Self::MarkdownTables { sheets, .. } => sheets.iter().any(|s| s == name),
             Self::Single { sheet_name, .. } => sheet_name == name,
         }
     }
@@ -1797,7 +2124,13 @@ impl WorkbookHandle {
                 opts.has_header,
                 opts.compare_formulas,
             ),
+            Self::Sqlite { db, .. } => db.load_table(Some(name)),
             Self::HtmlTables { tables, .. } => Ok(html_table::table_from_parsed_html(
+                tables,
+                Some(name),
+                opts.has_header,
+            )),
+            Self::MarkdownTables { tables, .. } => Ok(extra_formats::table_from_parsed_markdown(
                 tables,
                 Some(name),
                 opts.has_header,
@@ -5169,5 +5502,67 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn computes_numeric_column_summaries_with_currency_and_thousands_commas() {
+        let l = load(
+            "name,amount,cost,note\n\
+             Alice,\"$1,200.50\",¥100,ok\n\
+             Bob,\"-$200.50\",€50.50,\n\
+             Carol,500,N/A,done\n",
+        );
+        let r = load(
+            "name,amount,cost,note\n\
+             Alice,\"$1,500.00\",¥120,ok\n\
+             Bob,300,€80.50,updated\n\
+             Carol,,200,done\n",
+        );
+        let res = compare_tables(&l, &r, &TableCompareOptions::default());
+        assert_eq!(res.column_summaries.len(), 4);
+
+        // Col 0: text only
+        let s0 = &res.column_summaries[0];
+        assert_eq!(s0.col_index, 0);
+        assert_eq!(s0.name, "name");
+        assert_eq!(s0.left_non_empty, 3);
+        assert_eq!(s0.right_non_empty, 3);
+        assert_eq!(s0.left_numeric_count, 0);
+        assert_eq!(s0.right_numeric_count, 0);
+        assert_eq!(s0.left_sum, None);
+        assert_eq!(s0.right_sum, None);
+        assert_eq!(s0.sum_delta, None);
+
+        // Col 1: amount -> left = [1200.5, -200.5, 500] (sum=1500, avg=500, min=-200.5, max=1200.5)
+        //                   right = [1500, 300] (non_empty=2, sum=1800, avg=900, min=300, max=1500)
+        let s1 = &res.column_summaries[1];
+        assert_eq!(s1.left_non_empty, 3);
+        assert_eq!(s1.right_non_empty, 2);
+        assert_eq!(s1.left_numeric_count, 3);
+        assert_eq!(s1.right_numeric_count, 2);
+        assert_eq!(s1.left_sum, Some(1500.0));
+        assert_eq!(s1.right_sum, Some(1800.0));
+        assert_eq!(s1.sum_delta, Some(300.0));
+        assert_eq!(s1.left_avg, Some(500.0));
+        assert_eq!(s1.right_avg, Some(900.0));
+        assert_eq!(s1.left_min, Some(-200.5));
+        assert_eq!(s1.right_min, Some(300.0));
+        assert_eq!(s1.left_max, Some(1200.5));
+        assert_eq!(s1.right_max, Some(1500.0));
+
+        // Col 2: cost -> left has "N/A" (non_empty=3, numeric=2, sum=150.5); right has 3 nums (sum=400.5)
+        let s2 = &res.column_summaries[2];
+        assert_eq!(s2.left_non_empty, 3);
+        assert_eq!(s2.left_numeric_count, 2);
+        assert_eq!(s2.left_sum, Some(150.5));
+        assert_eq!(s2.right_numeric_count, 3);
+        assert_eq!(s2.right_sum, Some(400.5));
+        assert_eq!(s2.sum_delta, Some(250.0));
+
+        // Verify camelCase JSON serialization of columnSummaries
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("\"columnSummaries\""));
+        assert!(json.contains("\"sumDelta\""));
+        assert!(json.contains("\"leftNumericCount\""));
     }
 }

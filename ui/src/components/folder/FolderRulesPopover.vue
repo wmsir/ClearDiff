@@ -14,6 +14,8 @@ const props = defineProps<{
   normalizeUnicodeFilenames: boolean;
   ignoreFolderStructure: boolean;
   compareExtendedAttrs: boolean;
+  ignoreDstOneHour: boolean;
+  timezoneOffsetHours: number;
   archiveCompareMode: ArchiveCompareMode;
   contentIncludeKeyword: string;
   contentExcludeKeyword: string;
@@ -29,6 +31,8 @@ const emit = defineEmits<{
   (e: 'update:normalizeUnicodeFilenames', value: boolean): void;
   (e: 'update:ignoreFolderStructure', value: boolean): void;
   (e: 'update:compareExtendedAttrs', value: boolean): void;
+  (e: 'update:ignoreDstOneHour', value: boolean): void;
+  (e: 'update:timezoneOffsetHours', value: number): void;
   (e: 'update:archiveCompareMode', value: ArchiveCompareMode): void;
   (e: 'update:contentIncludeKeyword', value: string): void;
   (e: 'update:contentExcludeKeyword', value: string): void;
@@ -59,6 +63,26 @@ function onToggleIgnoreStructure(ev: Event) {
 
 function onToggleCompareExtendedAttrs(ev: Event) {
   emit('update:compareExtendedAttrs', (ev.target as HTMLInputElement).checked);
+  emit('rule-changed');
+}
+
+function onToggleIgnoreDst(ev: Event) {
+  emit('update:ignoreDstOneHour', (ev.target as HTMLInputElement).checked);
+  emit('rule-changed');
+}
+
+function onTimezoneOffsetChange(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const parsed = Number.parseInt(input.value, 10);
+  const clamped = Number.isFinite(parsed) ? Math.max(-24, Math.min(24, parsed)) : 0;
+  input.value = String(clamped);
+  emit('update:timezoneOffsetHours', clamped);
+  emit('rule-changed');
+}
+
+function resetTimezoneOffset() {
+  if (props.timezoneOffsetHours === 0) return;
+  emit('update:timezoneOffsetHours', 0);
   emit('rule-changed');
 }
 
@@ -166,6 +190,47 @@ function submitAlignmentOverride() {
           <option value="binary">{{ tr('按二进制比对', 'Binary') }}</option>
           <option value="documentText">{{ tr('提取文档文本', 'Document Text') }}</option>
         </select>
+      </div>
+
+      <div class="fc-rules-section-title">{{ tr('时间戳与时区偏移', 'Timestamp & Timezone') }}</div>
+      <label
+        class="fc-rules-check"
+        :title="tr('容忍因夏令时切换导致的恰好 ±1 小时修改时间差', 'Ignore exact ±1 hour timestamp shifts caused by daylight saving time')"
+      >
+        <input
+          :checked="props.ignoreDstOneHour"
+          type="checkbox"
+          data-testid="chk-fc-ignore-dst"
+          @change="onToggleIgnoreDst"
+        />
+        {{ tr('忽略夏令时 ±1 小时偏差', 'Ignore DST ±1h offset') }}
+      </label>
+      <div class="fc-rules-row">
+        <span class="fc-rules-label">{{ tr('时区偏移（小时）', 'Timezone offset (hours)') }}</span>
+        <div class="fc-tz-wrap">
+          <input
+            :value="props.timezoneOffsetHours"
+            type="number"
+            min="-24"
+            max="24"
+            step="1"
+            class="input mono fc-tz-input"
+            data-testid="input-fc-tz-offset"
+            :title="tr('将左侧文件修改时间偏移指定小时数（范围 -24 至 +24）', 'Shift left timestamps by the specified hours (-24 to +24)')"
+            @change="onTimezoneOffsetChange"
+            @keydown.enter="onTimezoneOffsetChange"
+          />
+          <button
+            v-if="props.timezoneOffsetHours !== 0"
+            type="button"
+            class="btn sm ghost"
+            data-testid="btn-fc-tz-reset"
+            :title="tr('重置为 0 小时', 'Reset to 0 hours')"
+            @click="resetTimezoneOffset"
+          >
+            0
+          </button>
+        </div>
       </div>
 
       <div class="fc-rules-section-title">{{ tr('文件内容关键词过滤', 'Content Keyword Filter') }}</div>
@@ -344,6 +409,15 @@ function submitAlignmentOverride() {
 }
 .fc-rules-label {
   white-space: nowrap;
+}
+.fc-tz-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.fc-tz-input {
+  width: 74px;
+  text-align: right;
 }
 .fc-rules-grid {
   display: grid;

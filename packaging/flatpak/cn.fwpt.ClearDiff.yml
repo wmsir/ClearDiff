@@ -52,12 +52,12 @@ modules:
       - type: file
         only-arches:
           - x86_64
-        url: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_amd64.deb
+        url: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.11.0_amd64.deb
         sha256: "0000000000000000000000000000000000000000000000000000000000000000"
       - type: file
         only-arches:
           - aarch64
-        url: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_arm64.deb
+        url: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.11.0_arm64.deb
         sha256: "0000000000000000000000000000000000000000000000000000000000000000"
       - type: file
         path: cn.fwpt.ClearDiff.metainfo.xml

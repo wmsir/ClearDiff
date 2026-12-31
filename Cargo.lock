@@ -832,7 +832,11 @@ name = "cleardiff-hex"
 version = "1.10.1"
 dependencies = [
  "cleardiff-core",
+ "crc32fast",
+ "md-5",
  "serde",
+ "sha1",
+ "sha2 0.10.9",
 ]
 
 [[package]]

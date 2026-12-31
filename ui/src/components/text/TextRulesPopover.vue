@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import Icon from '../Icon.vue';
 import { t, tr } from '../../i18n';
 import type { DelimitedIgnoreRule, ReplacementRule } from '../../api/types';
@@ -65,6 +65,28 @@ function updateOption<K extends keyof ExtendedDiffOptions>(key: K, value: Extend
   emit('update:diffOptions', {
     ...props.diffOptions,
     [key]: value,
+  });
+  emit('rule-change');
+}
+
+const codeStructurePresetActive = computed<boolean>(() =>
+  Boolean(
+    props.diffOptions?.ignoreComments &&
+      props.diffOptions?.ignoreStrings &&
+      props.diffOptions?.ignoreIdentifiers &&
+      !props.diffOptions?.ignoreKeywords,
+  ),
+);
+
+function toggleCodeStructurePreset() {
+  if (!props.diffOptions) return;
+  const enable = !codeStructurePresetActive.value;
+  emit('update:diffOptions', {
+    ...props.diffOptions,
+    ignoreComments: enable,
+    ignoreStrings: enable,
+    ignoreIdentifiers: enable,
+    ignoreKeywords: false,
   });
   emit('rule-change');
 }
@@ -307,6 +329,53 @@ function removeReplacementRule(idx: number) {
       />
       {{ tr('忽略数字', 'Ignore Numbers') }}
     </label>
+    <label
+      class="rule-check"
+      :title="tr('比较代码时忽略字符串字面量内容差异', 'Ignore string literal differences while comparing code')"
+    >
+      <input
+        type="checkbox"
+        data-testid="chk-ignore-strings"
+        :checked="Boolean(diffOptions.ignoreStrings)"
+        @change="updateOption('ignoreStrings', ($event.target as HTMLInputElement).checked)"
+      />
+      {{ tr('忽略字符串', 'Ignore Strings') }}
+    </label>
+    <label
+      class="rule-check"
+      :title="tr('比较代码时忽略编程语言及 SQL 关键字修饰符差异', 'Ignore language and SQL keyword differences while comparing code')"
+    >
+      <input
+        type="checkbox"
+        data-testid="chk-ignore-keywords"
+        :checked="Boolean(diffOptions.ignoreKeywords)"
+        @change="updateOption('ignoreKeywords', ($event.target as HTMLInputElement).checked)"
+      />
+      {{ tr('忽略关键字', 'Ignore Keywords') }}
+    </label>
+    <label
+      class="rule-check"
+      :title="tr('比较代码时忽略变量与标识符重命名差异，仅关注结构与字面值变化', 'Ignore identifier renaming differences to focus on code structure and values')"
+    >
+      <input
+        type="checkbox"
+        data-testid="chk-ignore-identifiers"
+        :checked="Boolean(diffOptions.ignoreIdentifiers)"
+        @change="updateOption('ignoreIdentifiers', ($event.target as HTMLInputElement).checked)"
+      />
+      {{ tr('忽略标识符', 'Ignore Identifiers') }}
+    </label>
+    <button
+      type="button"
+      class="btn xs"
+      :class="{ active: codeStructurePresetActive }"
+      :aria-pressed="codeStructurePresetActive"
+      data-testid="btn-code-structure-preset"
+      :title="tr('一键启用忽略注释、字符串与标识符，专注代码控制流与结构差异', 'Quickly toggle ignoring comments, strings, and identifiers to focus on code structure')"
+      @click="toggleCodeStructurePreset"
+    >
+      {{ tr('代码结构优先', 'Code Structure Preset') }}
+    </button>
     <label
       class="rule-check"
       :title="tr('检测从一处移除并在另一处插入的相同代码块', 'Detect blocks removed in one place and inserted elsewhere')"

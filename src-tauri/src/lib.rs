@@ -1096,6 +1096,18 @@ pub fn run() {
             commands::read_hex_diff_only_page_cmd,
             commands::start_cloud_oauth_login_cmd,
             commands::refresh_cloud_oauth_token_cmd,
+            commands::export_document_redline_html_cmd,
+            commands::dedupe_text_lines_cmd,
+            commands::analyze_folder_insights_cmd,
+            commands::copy_folder_structure_cmd,
+            commands::export_sync_plan_html_cmd,
+            commands::run_batch_script_cmd,
+            commands::merge_tables_three_way_cmd,
+            commands::export_merged_table_cmd,
+            commands::export_image_diff_html_cmd,
+            commands::compute_hex_checksums_cmd,
+            commands::compute_hex_entropy_cmd,
+            commands::extract_hex_strings_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");

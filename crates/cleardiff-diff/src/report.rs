@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use similar::TextDiff;
+use similar::{ChangeTag, TextDiff};
 
 use crate::merge::{MergeHunkKind, MergeResolution, ThreeWayMergeResult};
 use crate::text::{DiffRowKind, InlineSpan, TextDiffResult};
@@ -302,10 +302,761 @@ pub fn export_three_way_merge_html_localized(
     )
 }
 
+struct RedlineLabels {
+    heading: &'static str,
+    original_doc: &'static str,
+    revised_doc: &'static str,
+    unimportant: &'static str,
+    empty_doc: &'static str,
+}
+
+impl RedlineLabels {
+    fn for_locale(locale: &str) -> Self {
+        match cleardiff_core::resolve_report_locale(locale) {
+            "zh-CN" => Self {
+                heading: "ClearDiff 文档修订红线报告",
+                original_doc: "原文档",
+                revised_doc: "修订稿",
+                unimportant: "非重要差异",
+                empty_doc: "文档内容为空",
+            },
+            "zh-TW" => Self {
+                heading: "ClearDiff 文件修訂紅線報告",
+                original_doc: "原文件",
+                revised_doc: "修訂稿",
+                unimportant: "非重要差異",
+                empty_doc: "文件內容為空",
+            },
+            "de-DE" => Self {
+                heading: "ClearDiff Dokument-Redline-Bericht",
+                original_doc: "Original",
+                revised_doc: "Überarbeitet",
+                unimportant: "Unwesentlich",
+                empty_doc: "Dokument ist leer",
+            },
+            "ja-JP" => Self {
+                heading: "ClearDiff 文書改訂レッドラインレポート",
+                original_doc: "元の文書",
+                revised_doc: "改訂文書",
+                unimportant: "軽微な差分",
+                empty_doc: "文書は空です",
+            },
+            "hi-IN" => Self {
+                heading: "ClearDiff दस्तावेज़ रेडलाइन रिपोर्ट",
+                original_doc: "मूल दस्तावेज़",
+                revised_doc: "संशोधित दस्तावेज़",
+                unimportant: "गौण अंतर",
+                empty_doc: "दस्तावेज़ खाली है",
+            },
+            "fr-FR" => Self {
+                heading: "Rapport de révision de document — ClearDiff",
+                original_doc: "Original",
+                revised_doc: "Révisé",
+                unimportant: "Mineur",
+                empty_doc: "Document vide",
+            },
+            "ru-RU" => Self {
+                heading: "Отчёт редакторских правок документа — ClearDiff",
+                original_doc: "Исходный",
+                revised_doc: "Редакция",
+                unimportant: "Несущественно",
+                empty_doc: "Документ пуст",
+            },
+            "it-IT" => Self {
+                heading: "Rapporto di revisione documento — ClearDiff",
+                original_doc: "Originale",
+                revised_doc: "Revisionato",
+                unimportant: "Secondario",
+                empty_doc: "Documento vuoto",
+            },
+            "pt-BR" => Self {
+                heading: "Relatório de revisão de documento — ClearDiff",
+                original_doc: "Original",
+                revised_doc: "Revisado",
+                unimportant: "Menor",
+                empty_doc: "Documento vazio",
+            },
+            "ko-KR" => Self {
+                heading: "ClearDiff 문서 개정 레드라인 보고서",
+                original_doc: "원본",
+                revised_doc: "수정본",
+                unimportant: "비중요 차이",
+                empty_doc: "문서가 비어 있습니다",
+            },
+            "es-ES" => Self {
+                heading: "Informe de revisión de documento — ClearDiff",
+                original_doc: "Original",
+                revised_doc: "Revisado",
+                unimportant: "Menor",
+                empty_doc: "Documento vacío",
+            },
+            "tr-TR" => Self {
+                heading: "ClearDiff Belge Revizyon Raporu",
+                original_doc: "Orijinal",
+                revised_doc: "Revize",
+                unimportant: "Önemsiz",
+                empty_doc: "Belge boş",
+            },
+            "id-ID" => Self {
+                heading: "Laporan Revisi Dokumen — ClearDiff",
+                original_doc: "Dokumen Asli",
+                revised_doc: "Dokumen Revisi",
+                unimportant: "Minor",
+                empty_doc: "Dokumen kosong",
+            },
+            "nl-NL" => Self {
+                heading: "ClearDiff Documentrevisierapport",
+                original_doc: "Origineel",
+                revised_doc: "Herzien",
+                unimportant: "Ondergeschikt",
+                empty_doc: "Document is leeg",
+            },
+            "ar-SA" => Self {
+                heading: "تقرير مراجعة وتعديلات المستند — ClearDiff",
+                original_doc: "المستند الأصلي",
+                revised_doc: "النسخة المعدّلة",
+                unimportant: "تغييرات طفيفة",
+                empty_doc: "المستند فارغ",
+            },
+            "vi-VN" => Self {
+                heading: "Báo cáo rà soát chỉnh sửa tài liệu — ClearDiff",
+                original_doc: "Bản gốc",
+                revised_doc: "Bản sửa đổi",
+                unimportant: "Không quan trọng",
+                empty_doc: "Tài liệu trống",
+            },
+            "bn-BD" => Self {
+                heading: "ClearDiff নথি সংশোধন রেডলাইন প্রতিবেদন",
+                original_doc: "মূল নথি",
+                revised_doc: "সংশোধিত নথি",
+                unimportant: "অপ্রধান",
+                empty_doc: "নথিটি খালি",
+            },
+            _ => Self {
+                heading: "ClearDiff Document Redline Report",
+                original_doc: "Original",
+                revised_doc: "Revised",
+                unimportant: "Unimportant",
+                empty_doc: "Document is empty",
+            },
+        }
+    }
+}
+
+const MAX_REDLINE_INLINE_LINE_BYTES: usize = 4_096;
+const MAX_REDLINE_INLINE_LINES: usize = 4_000;
+const REDLINE_INLINE_BUDGET: Duration = Duration::from_millis(500);
+
+fn try_render_zipped_redline_spans(
+    left_spans: &[InlineSpan],
+    right_spans: &[InlineSpan],
+) -> Option<String> {
+    let mut out = String::with_capacity(
+        left_spans.iter().map(|s| s.text.len()).sum::<usize>()
+            + right_spans.iter().map(|s| s.text.len()).sum::<usize>()
+            + 32,
+    );
+    let mut li = 0usize;
+    let mut ri = 0usize;
+
+    while li < left_spans.len() || ri < right_spans.len() {
+        while li < left_spans.len() && left_spans[li].changed {
+            if !left_spans[li].text.is_empty() {
+                out.push_str("<del class=\"rl-del-inline\">");
+                out.push_str(&escape_html(&left_spans[li].text));
+                out.push_str("</del>");
+            }
+            li += 1;
+        }
+        while ri < right_spans.len() && right_spans[ri].changed {
+            if !right_spans[ri].text.is_empty() {
+                out.push_str("<ins class=\"rl-ins-inline\">");
+                out.push_str(&escape_html(&right_spans[ri].text));
+                out.push_str("</ins>");
+            }
+            ri += 1;
+        }
+        if li < left_spans.len() && ri < right_spans.len() {
+            if left_spans[li].text != right_spans[ri].text {
+                return None;
+            }
+            out.push_str(&escape_html(&left_spans[li].text));
+            li += 1;
+            ri += 1;
+        } else if li < left_spans.len() || ri < right_spans.len() {
+            return None;
+        }
+    }
+
+    Some(out)
+}
+
+fn render_inline_redline_modified(
+    left: &str,
+    right: &str,
+    left_spans: Option<&[InlineSpan]>,
+    right_spans: Option<&[InlineSpan]>,
+    inline_lines_used: &mut usize,
+    inline_deadline: Instant,
+) -> String {
+    if let (Some(ls), Some(rs)) = (left_spans, right_spans) {
+        if let Some(zipped) = try_render_zipped_redline_spans(ls, rs) {
+            return if zipped.is_empty() {
+                "<span class=\"rl-blank\">&nbsp;</span>".to_string()
+            } else {
+                zipped
+            };
+        }
+    }
+
+    if left.len() <= MAX_REDLINE_INLINE_LINE_BYTES
+        && right.len() <= MAX_REDLINE_INLINE_LINE_BYTES
+        && *inline_lines_used < MAX_REDLINE_INLINE_LINES
+        && Instant::now() <= inline_deadline
+    {
+        *inline_lines_used += 1;
+        let diff = TextDiff::configure()
+            .timeout(Duration::from_millis(15))
+            .diff_chars(left, right);
+        let mut out = String::with_capacity(left.len() + right.len() + 32);
+        let mut active_tag: Option<ChangeTag> = None;
+        let mut buf = String::new();
+
+        let flush = |tag: Option<ChangeTag>, text: &mut String, dst: &mut String| {
+            if text.is_empty() {
+                return;
+            }
+            match tag {
+                Some(ChangeTag::Equal) => dst.push_str(&escape_html(text)),
+                Some(ChangeTag::Delete) => {
+                    dst.push_str("<del class=\"rl-del-inline\">");
+                    dst.push_str(&escape_html(text));
+                    dst.push_str("</del>");
+                }
+                Some(ChangeTag::Insert) => {
+                    dst.push_str("<ins class=\"rl-ins-inline\">");
+                    dst.push_str(&escape_html(text));
+                    dst.push_str("</ins>");
+                }
+                None => {}
+            }
+            text.clear();
+        };
+
+        for change in diff.iter_all_changes() {
+            let tag = change.tag();
+            if active_tag != Some(tag) {
+                flush(active_tag, &mut buf, &mut out);
+                active_tag = Some(tag);
+            }
+            buf.push_str(change.value());
+        }
+        flush(active_tag, &mut buf, &mut out);
+
+        return if out.is_empty() {
+            "<span class=\"rl-blank\">&nbsp;</span>".to_string()
+        } else {
+            out
+        };
+    }
+
+    let mut out = String::with_capacity(left.len() + right.len() + 64);
+    if !left.is_empty() {
+        out.push_str("<del class=\"rl-del-inline\">");
+        out.push_str(&escape_html(left));
+        out.push_str("</del>");
+    }
+    if !right.is_empty() {
+        out.push_str("<ins class=\"rl-ins-inline\">");
+        out.push_str(&escape_html(right));
+        out.push_str("</ins>");
+    }
+    if out.is_empty() {
+        "<span class=\"rl-blank\">&nbsp;</span>".to_string()
+    } else {
+        out
+    }
+}
+
+/// Convenience wrapper for [`export_document_redline_html_localized`] using automatic locale detection.
+pub fn export_document_redline_html(
+    left_title: &str,
+    right_title: &str,
+    diff: &TextDiffResult,
+) -> String {
+    export_document_redline_html_localized(left_title, right_title, diff, "auto")
+}
+
+/// Exports a self-contained, print-friendly legal/document inline redline HTML report.
+///
+/// Renders summary metric cards (added, deleted, modified, unimportant, unchanged) with full
+/// localization across all 17 canonical locales, followed by a single-column flowing redline
+/// document with margin change bars, red strikethrough deletions (`<del>`), green underlined
+/// insertions (`<ins>`), inline character-level change spans for modified lines, and `@media print`
+/// pagination rules. All user-supplied titles and document text are strictly HTML-escaped.
+pub fn export_document_redline_html_localized(
+    left_title: &str,
+    right_title: &str,
+    diff: &TextDiffResult,
+    locale: &str,
+) -> String {
+    let lbl = cleardiff_core::ReportLabels::for_locale(locale);
+    let rl = RedlineLabels::for_locale(locale);
+
+    let mut body_html = String::with_capacity(diff.rows.len() * 160 + 256);
+    let inline_deadline = Instant::now() + REDLINE_INLINE_BUDGET;
+    let mut inline_lines_used = 0usize;
+
+    if diff.rows.is_empty() {
+        body_html.push_str(&format!(
+            "    <div class=\"rl-empty\">{}</div>\n",
+            escape_html(rl.empty_doc)
+        ));
+    } else {
+        for row in &diff.rows {
+            match row.kind {
+                DiffRowKind::Equal => {
+                    let line_ref = row
+                        .right_line_no
+                        .or(row.left_line_no)
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    let txt = row
+                        .right_text
+                        .as_deref()
+                        .or(row.left_text.as_deref())
+                        .unwrap_or("");
+                    let content = if txt.is_empty() {
+                        "<span class=\"rl-blank\">&nbsp;</span>".to_string()
+                    } else {
+                        escape_html(txt)
+                    };
+                    body_html.push_str(&format!(
+                        "    <div class=\"rl-row rl-eq\"><span class=\"rl-mark\" aria-hidden=\"true\"></span><span class=\"rl-ln\">{line_ref}</span><div class=\"rl-text\">{content}</div></div>\n"
+                    ));
+                }
+                DiffRowKind::Unimportant => {
+                    let line_ref = match (row.left_line_no, row.right_line_no) {
+                        (Some(l), Some(r)) if l == r => l.to_string(),
+                        (Some(l), Some(r)) => format!("{l}→{r}"),
+                        (Some(l), None) => format!("L{l}"),
+                        (None, Some(r)) => format!("R{r}"),
+                        (None, None) => String::new(),
+                    };
+                    let txt = row
+                        .right_text
+                        .as_deref()
+                        .or(row.left_text.as_deref())
+                        .unwrap_or("");
+                    let content = if txt.is_empty() {
+                        "<span class=\"rl-blank\">&nbsp;</span>".to_string()
+                    } else {
+                        escape_html(txt)
+                    };
+                    body_html.push_str(&format!(
+                        "    <div class=\"rl-row rl-unimp\"><span class=\"rl-mark\" aria-hidden=\"true\">·</span><span class=\"rl-ln\">{line_ref}</span><div class=\"rl-text\">{content}</div></div>\n"
+                    ));
+                }
+                DiffRowKind::LeftOnly => {
+                    let line_ref = row
+                        .left_line_no
+                        .map(|n| format!("L{n}"))
+                        .unwrap_or_default();
+                    let txt = row.left_text.as_deref().unwrap_or("");
+                    let content = if txt.is_empty() {
+                        "<del class=\"rl-del-inline rl-blank-chg\">&nbsp;</del>".to_string()
+                    } else {
+                        format!("<del class=\"rl-del-inline\">{}</del>", escape_html(txt))
+                    };
+                    body_html.push_str(&format!(
+                        "    <div class=\"rl-row rl-del\"><span class=\"rl-mark\" aria-hidden=\"true\">−</span><span class=\"rl-ln\">{line_ref}</span><div class=\"rl-text\">{content}</div></div>\n"
+                    ));
+                }
+                DiffRowKind::RightOnly => {
+                    let line_ref = row
+                        .right_line_no
+                        .map(|n| format!("R{n}"))
+                        .unwrap_or_default();
+                    let txt = row.right_text.as_deref().unwrap_or("");
+                    let content = if txt.is_empty() {
+                        "<ins class=\"rl-ins-inline rl-blank-chg\">&nbsp;</ins>".to_string()
+                    } else {
+                        format!("<ins class=\"rl-ins-inline\">{}</ins>", escape_html(txt))
+                    };
+                    body_html.push_str(&format!(
+                        "    <div class=\"rl-row rl-ins\"><span class=\"rl-mark\" aria-hidden=\"true\">+</span><span class=\"rl-ln\">{line_ref}</span><div class=\"rl-text\">{content}</div></div>\n"
+                    ));
+                }
+                DiffRowKind::Changed => {
+                    let line_ref = match (row.left_line_no, row.right_line_no) {
+                        (Some(l), Some(r)) if l == r => l.to_string(),
+                        (Some(l), Some(r)) => format!("{l}→{r}"),
+                        (Some(l), None) => format!("L{l}"),
+                        (None, Some(r)) => format!("R{r}"),
+                        (None, None) => String::new(),
+                    };
+                    let l_txt = row.left_text.as_deref().unwrap_or("");
+                    let r_txt = row.right_text.as_deref().unwrap_or("");
+                    let content = render_inline_redline_modified(
+                        l_txt,
+                        r_txt,
+                        row.left_spans.as_deref(),
+                        row.right_spans.as_deref(),
+                        &mut inline_lines_used,
+                        inline_deadline,
+                    );
+                    body_html.push_str(&format!(
+                        "    <div class=\"rl-row rl-mod\"><span class=\"rl-mark\" aria-hidden=\"true\">±</span><span class=\"rl-ln\">{line_ref}</span><div class=\"rl-text\">{content}</div></div>\n"
+                    ));
+                }
+            }
+        }
+    }
+
+    let safe_left_title = escape_html(left_title);
+    let safe_right_title = escape_html(right_title);
+    let safe_heading = escape_html(rl.heading);
+    let doc_title = format!("{safe_heading} — {safe_left_title} → {safe_right_title}");
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="{html_lang}" dir="{html_dir}">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{doc_title}</title>
+<style>
+  :root {{
+    --bg-canvas: #f3f5f8;
+    --bg-paper: #ffffff;
+    --ink-primary: #18202c;
+    --ink-muted: #5b6575;
+    --ink-subtle: #8b95a5;
+    --border-hairline: #e2e8f0;
+    --del-ink: #b91c1c;
+    --del-bg: #fee2e2;
+    --del-bar: #dc2626;
+    --del-row: #fef7f7;
+    --ins-ink: #065f46;
+    --ins-bg: #d1fae5;
+    --ins-bar: #059669;
+    --ins-row: #f3fdf8;
+    --mod-bar: #2563eb;
+    --mod-row: #f8fbff;
+    --unimp-bar: #cbd5e1;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 28px 18px 48px;
+    background: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans", sans-serif;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .rl-page {{
+    max-width: 920px;
+    margin: 0 auto;
+    background: var(--bg-paper);
+    border: 1px solid var(--border-hairline);
+    border-radius: 10px;
+    box-shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
+    overflow: hidden;
+  }}
+  .rl-header {{
+    padding: 24px 30px 20px;
+    border-bottom: 1px solid var(--border-hairline);
+    background: linear-gradient(180deg, #fbfcfe 0%, #ffffff 100%);
+  }}
+  .rl-header h1 {{
+    margin: 0 0 10px 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink-primary);
+  }}
+  .rl-doc-meta {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    font-size: 13px;
+    color: var(--ink-muted);
+    margin-bottom: 16px;
+  }}
+  .rl-doc-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: #f8fafc;
+    border: 1px solid var(--border-hairline);
+    max-width: 100%;
+    word-break: break-all;
+  }}
+  .rl-doc-pill strong {{
+    color: var(--ink-primary);
+    font-weight: 600;
+  }}
+  .rl-summary-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }}
+  .rl-card {{
+    padding: 10px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border-hairline);
+    background: #ffffff;
+  }}
+  .rl-card-label {{
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    margin-bottom: 2px;
+  }}
+  .rl-card-value {{
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+  }}
+  .rl-card-add {{ border-inline-start: 4px solid var(--ins-bar); }}
+  .rl-card-add .rl-card-value {{ color: var(--ins-ink); }}
+  .rl-card-del {{ border-inline-start: 4px solid var(--del-bar); }}
+  .rl-card-del .rl-card-value {{ color: var(--del-ink); }}
+  .rl-card-mod {{ border-inline-start: 4px solid var(--mod-bar); }}
+  .rl-card-mod .rl-card-value {{ color: #1d4ed8; }}
+  .rl-card-unimp {{ border-inline-start: 4px solid var(--unimp-bar); }}
+  .rl-card-unimp .rl-card-value {{ color: var(--ink-muted); }}
+  .rl-card-same {{ border-inline-start: 4px solid #94a3b8; }}
+  .rl-card-same .rl-card-value {{ color: var(--ink-primary); }}
+  .rl-legend {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--ink-muted);
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-hairline);
+  }}
+  .rl-legend-item {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }}
+  .rl-body {{
+    padding: 20px 26px 32px;
+    font-family: Georgia, "Noto Serif SC", "Songti SC", "Times New Roman", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 14.5px;
+    line-height: 1.78;
+  }}
+  .rl-empty {{
+    padding: 36px 16px;
+    text-align: center;
+    color: var(--ink-subtle);
+    font-style: italic;
+  }}
+  .rl-row {{
+    display: grid;
+    grid-template-columns: 18px 54px 1fr;
+    gap: 0 8px;
+    align-items: baseline;
+    padding: 2px 10px 2px 8px;
+    border-inline-start: 3px solid transparent;
+    border-radius: 2px;
+  }}
+  .rl-row.rl-del {{
+    border-inline-start-color: var(--del-bar);
+    background: var(--del-row);
+  }}
+  .rl-row.rl-ins {{
+    border-inline-start-color: var(--ins-bar);
+    background: var(--ins-row);
+  }}
+  .rl-row.rl-mod {{
+    border-inline-start-color: var(--mod-bar);
+    background: var(--mod-row);
+  }}
+  .rl-row.rl-unimp {{
+    border-inline-start-color: var(--unimp-bar);
+    color: var(--ink-muted);
+  }}
+  .rl-mark {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    font-weight: 700;
+    text-align: center;
+    user-select: none;
+  }}
+  .rl-del .rl-mark {{ color: var(--del-bar); }}
+  .rl-ins .rl-mark {{ color: var(--ins-bar); }}
+  .rl-mod .rl-mark {{ color: var(--mod-bar); }}
+  .rl-unimp .rl-mark {{ color: var(--ink-subtle); }}
+  .rl-ln {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--ink-subtle);
+    text-align: end;
+    user-select: none;
+    white-space: nowrap;
+  }}
+  .rl-text {{
+    white-space: pre-wrap;
+    word-break: break-word;
+    min-width: 0;
+  }}
+  del.rl-del-inline {{
+    color: var(--del-ink);
+    background: var(--del-bg);
+    text-decoration: line-through;
+    text-decoration-thickness: 1.5px;
+    text-decoration-color: var(--del-bar);
+    padding: 0 2px;
+    border-radius: 2px;
+  }}
+  ins.rl-ins-inline {{
+    color: var(--ins-ink);
+    background: var(--ins-bg);
+    text-decoration: underline;
+    text-decoration-thickness: 1.5px;
+    text-decoration-color: var(--ins-bar);
+    text-underline-offset: 2px;
+    padding: 0 2px;
+    border-radius: 2px;
+  }}
+  .rl-blank {{
+    display: inline-block;
+    min-height: 1em;
+  }}
+  .rl-blank-chg {{
+    display: inline-block;
+    min-width: 1.5em;
+  }}
+  @page {{
+    size: A4;
+    margin: 16mm 14mm;
+  }}
+  @media print {{
+    body {{
+      background: #ffffff;
+      padding: 0;
+      color: #111827;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }}
+    .rl-page {{
+      max-width: none;
+      border: none;
+      border-radius: 0;
+      box-shadow: none;
+    }}
+    .rl-header {{
+      padding: 0 0 14px;
+      background: #ffffff;
+      break-after: avoid;
+      page-break-after: avoid;
+    }}
+    .rl-summary-grid {{
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .rl-body {{
+      padding: 12px 0 0;
+      font-size: 11pt;
+      line-height: 1.65;
+    }}
+    .rl-row {{
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    del.rl-del-inline {{
+      text-decoration: line-through !important;
+    }}
+    ins.rl-ins-inline {{
+      text-decoration: underline !important;
+    }}
+  }}
+</style>
+</head>
+<body>
+<article class="rl-page">
+  <header class="rl-header">
+    <h1>{safe_heading}</h1>
+    <div class="rl-doc-meta">
+      <span class="rl-doc-pill"><strong>{orig_lbl}:</strong> {safe_left_title}</span>
+      <span aria-hidden="true">→</span>
+      <span class="rl-doc-pill"><strong>{rev_lbl}:</strong> {safe_right_title}</span>
+      <span class="rl-doc-pill"><strong>{hunks_lbl}:</strong> {hunks}</span>
+    </div>
+    <section class="rl-summary-grid" aria-label="Summary">
+      <div class="rl-card rl-card-add">
+        <div class="rl-card-label">{added_lbl}</div>
+        <div class="rl-card-value">{added}</div>
+      </div>
+      <div class="rl-card rl-card-del">
+        <div class="rl-card-label">{deleted_lbl}</div>
+        <div class="rl-card-value">{deleted}</div>
+      </div>
+      <div class="rl-card rl-card-mod">
+        <div class="rl-card-label">{modified_lbl}</div>
+        <div class="rl-card-value">{modified}</div>
+      </div>
+      <div class="rl-card rl-card-unimp">
+        <div class="rl-card-label">{unimp_lbl}</div>
+        <div class="rl-card-value">{unimportant}</div>
+      </div>
+      <div class="rl-card rl-card-same">
+        <div class="rl-card-label">{same_lbl}</div>
+        <div class="rl-card-value">{same}</div>
+      </div>
+    </section>
+    <div class="rl-legend">
+      <span class="rl-legend-item"><del class="rl-del-inline">{deleted_lbl}</del></span>
+      <span class="rl-legend-item"><ins class="rl-ins-inline">{added_lbl}</ins></span>
+      <span class="rl-legend-item">± {modified_lbl}</span>
+      <span class="rl-legend-item">· {unimp_lbl}</span>
+    </div>
+  </header>
+  <main class="rl-body">
+{body}  </main>
+</article>
+</body>
+</html>"#,
+        html_lang = lbl.html_lang,
+        html_dir = lbl.html_dir,
+        doc_title = doc_title,
+        safe_heading = safe_heading,
+        orig_lbl = escape_html(rl.original_doc),
+        rev_lbl = escape_html(rl.revised_doc),
+        safe_left_title = safe_left_title,
+        safe_right_title = safe_right_title,
+        hunks_lbl = escape_html(lbl.hunks),
+        hunks = diff.stats.total_hunks,
+        added_lbl = escape_html(lbl.added),
+        added = diff.stats.right_only_lines,
+        deleted_lbl = escape_html(lbl.deleted),
+        deleted = diff.stats.left_only_lines,
+        modified_lbl = escape_html(lbl.modified),
+        modified = diff.stats.changed_lines,
+        unimp_lbl = escape_html(rl.unimportant),
+        unimportant = diff.stats.unimportant_lines,
+        same_lbl = escape_html(lbl.same),
+        same = diff.stats.same_lines,
+        body = body_html,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::merge::merge_three_way;
+    use crate::text::{diff_texts, TextDiffOptions};
 
     #[test]
     fn exports_three_way_merge_html_cleanly() {
@@ -315,5 +1066,204 @@ mod tests {
         assert!(html.contains("left_val"));
         assert!(html.contains("right_val"));
         assert!(html.contains("mk-conflict"));
+    }
+
+    #[test]
+    fn redline_html_renders_summary_inline_spans_markers_and_print_styles() {
+        let left = concat!(
+            "MASTER SERVICE AGREEMENT\n",
+            "Section 1. Confidentiality applies.\n",
+            "The fee is $1,000 due within 15 days.\n",
+            "Legacy clause to remove.\n",
+            "End of agreement."
+        );
+        let right = concat!(
+            "master service agreement\n",
+            "Section 1. Confidentiality applies.\n",
+            "The fee is $1,250 due within 30 days.\n",
+            "New indemnification clause added.\n",
+            "Extra notice clause.\n",
+            "End of agreement."
+        );
+
+        let diff = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_case: true,
+                ..Default::default()
+            },
+        );
+        let html = export_document_redline_html_localized(
+            "MSA_v1.docx",
+            "MSA_v2.docx",
+            &diff,
+            "en-US",
+        );
+
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("<html lang=\"en\" dir=\"ltr\">"));
+        assert!(html.contains("ClearDiff Document Redline Report"));
+        assert!(html.contains("MSA_v1.docx"));
+        assert!(html.contains("MSA_v2.docx"));
+        // Summary metric cards present
+        assert!(html.contains("rl-summary-grid"));
+        assert!(html.contains("rl-card-add"));
+        assert!(html.contains("rl-card-del"));
+        assert!(html.contains("rl-card-mod"));
+        assert!(html.contains("rl-card-unimp"));
+        // Flowing single-column redline rows and margin markers
+        assert!(html.contains("rl-row rl-unimp"));
+        assert!(html.contains("rl-row rl-eq"));
+        assert!(html.contains("rl-row rl-mod"));
+        assert!(html.contains("rl-row rl-ins"));
+        // Inline char-level redline spans inside modified row (`000` -> `250` shares trailing `0`)
+        assert!(html.contains(
+            "<del class=\"rl-del-inline\">00</del><ins class=\"rl-ins-inline\">25</ins>0"
+        ));
+        assert!(html.contains(
+            "<del class=\"rl-del-inline\">15</del><ins class=\"rl-ins-inline\">30</ins>"
+        ));
+        // Print pagination styles
+        assert!(html.contains("@page"));
+        assert!(html.contains("@media print"));
+        assert!(html.contains("break-inside: avoid"));
+
+        // Verify fallback char-level redline works even when compute_inline was disabled
+        let no_inline_diff = diff_texts(
+            "Pay $100 today.",
+            "Pay $200 today.",
+            &TextDiffOptions {
+                compute_inline: false,
+                ..Default::default()
+            },
+        );
+        let no_inline_html = export_document_redline_html("old.txt", "new.txt", &no_inline_diff);
+        assert!(no_inline_html.contains("<del class=\"rl-del-inline\">1</del><ins class=\"rl-ins-inline\">2</ins>"));
+
+        // Verify deleted-only row and empty document handling
+        let del_diff = diff_texts("keep\nremoved line", "keep", &TextDiffOptions::default());
+        let del_html = export_document_redline_html_localized("a.txt", "b.txt", &del_diff, "en");
+        assert!(del_html.contains("rl-row rl-del"));
+        assert!(del_html.contains("<del class=\"rl-del-inline\">removed line</del>"));
+
+        let empty_diff = diff_texts("", "", &TextDiffOptions::default());
+        let empty_html =
+            export_document_redline_html_localized("empty1", "empty2", &empty_diff, "zh-CN");
+        assert!(empty_html.contains("rl-empty"));
+        assert!(empty_html.contains("文档内容为空"));
+    }
+
+    #[test]
+    fn redline_html_escapes_all_xss_vectors_strictly() {
+        let left = concat!(
+            "<script>alert('eq')</script>\n",
+            "Old <img src=x onerror=\"alert(1)\"> clause\n",
+            "<svg onload=alert('del')>deleted</svg>\n",
+            "Anchor line between delete and insert\n",
+            "CASE <b onmouseover='x'>unimp</b>"
+        );
+        let right = concat!(
+            "<script>alert('eq')</script>\n",
+            "New <img src=y onerror=\"alert(2)\"> clause\n",
+            "Anchor line between delete and insert\n",
+            "<iframe src=\"javascript:alert(3)\">added</iframe>\n",
+            "case <b onmouseover='x'>unimp</b>"
+        );
+
+        let diff = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_case: true,
+                ..Default::default()
+            },
+        );
+        let html = export_document_redline_html_localized(
+            "\"><script>alert('leftTitle')</script>",
+            "' onclick=\"alert('rightTitle')\"><img src=x>",
+            &diff,
+            "en",
+        );
+
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img "));
+        assert!(!html.contains("<svg "));
+        assert!(!html.contains("<iframe "));
+        assert!(html.contains("&lt;script&gt;alert(&#39;leftTitle&#39;)&lt;/script&gt;"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;eq&#39;)&lt;/script&gt;"));
+        assert!(html.contains("&lt;svg onload=alert(&#39;del&#39;)&gt;deleted&lt;/svg&gt;"));
+        assert!(html.contains("&lt;iframe src=&quot;javascript:alert(3)&quot;&gt;added&lt;/iframe&gt;"));
+    }
+
+    #[test]
+    fn redline_html_localizes_all_17_locales_and_obeys_copy_policy() {
+        let diff = diff_texts(
+            "Line A\nOld term",
+            "Line A\nNew term\nAdded term",
+            &TextDiffOptions::default(),
+        );
+        let en_html = export_document_redline_html_localized("orig.docx", "rev.docx", &diff, "en");
+
+        let canonical_locales: [(&str, &str, &str); 17] = [
+            ("en", "en", "ltr"),
+            ("zh-CN", "zh-CN", "ltr"),
+            ("zh-TW", "zh-Hant", "ltr"),
+            ("de", "de", "ltr"),
+            ("ja", "ja", "ltr"),
+            ("hi", "hi", "ltr"),
+            ("fr", "fr", "ltr"),
+            ("ru", "ru", "ltr"),
+            ("it", "it", "ltr"),
+            ("pt", "pt-BR", "ltr"),
+            ("ko", "ko", "ltr"),
+            ("es", "es", "ltr"),
+            ("tr", "tr", "ltr"),
+            ("id", "id", "ltr"),
+            ("nl", "nl", "ltr"),
+            ("ar", "ar", "rtl"),
+            ("vi", "vi", "ltr"),
+        ];
+
+        let forbidden_terms = [
+            concat!("git", "hub.com"),
+            concat!("tau", "ri"),
+            concat!("ru", "st"),
+            concat!("v", "ue"),
+            concat!("elec", "tron"),
+            concat!("web", "view2"),
+            concat!("beyond ", "compare"),
+            concat!("win", "merge"),
+            concat!("ara", "xis"),
+            concat!("kaleido", "scope"),
+        ];
+
+        for (tag, expected_lang, expected_dir) in canonical_locales {
+            let html = export_document_redline_html_localized("orig.docx", "rev.docx", &diff, tag);
+            assert!(
+                html.contains(&format!("<html lang=\"{expected_lang}\" dir=\"{expected_dir}\">")),
+                "Locale {tag} missing expected lang/dir header"
+            );
+            if tag != "en" {
+                assert!(
+                    !html.contains("<h1>ClearDiff Document Redline Report</h1>"),
+                    "Locale {tag} fell back to English heading"
+                );
+            } else {
+                assert_eq!(html, en_html);
+            }
+            let lower = html.to_ascii_lowercase();
+            for term in forbidden_terms {
+                assert!(
+                    !lower.contains(term),
+                    "Locale {tag} redline HTML violated copy policy with forbidden term: {term}"
+                );
+            }
+        }
+
+        // Unknown locale safely falls back to English LTR
+        let fallback = export_document_redline_html_localized("a", "b", &diff, "zz-UNKNOWN");
+        assert!(fallback.contains("<html lang=\"en\" dir=\"ltr\">"));
+        assert!(fallback.contains("ClearDiff Document Redline Report"));
     }
 }

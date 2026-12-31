@@ -18,10 +18,57 @@ import {
 } from './archiveXlsx';
 import { assertFullReadableWeb } from './bridgeDemo';
 import { readRawBytesWeb, readTextFileWeb, saveTextFileWeb, writeRawBytesWeb } from './encodingBinary';
+import {
+  computeTableColumnSummariesWeb,
+  isJsonlPathWeb,
+  isMarkdownTablePathWeb,
+  isSqlite3Bytes,
+  isSqlitePathWeb,
+  parseFixedWidthTableWeb,
+  parseJsonlTableWeb,
+  parseMarkdownTablesWeb,
+  parseSqlite3SheetWeb,
+  type TableColumnSummaryWeb,
+} from './sqliteTableWeb';
 import { lcsDiffOps } from './textDiffAlgo';
+
+export {
+  computeTableColumnSummariesWeb,
+  isJsonlPathWeb,
+  isMarkdownTablePathWeb,
+  isSqlite3Bytes,
+  isSqlitePathWeb,
+  mergeTablesThreeWayWeb,
+  parseCreateTableColumnsWeb,
+  parseFixedWidthTableWeb,
+  parseJsonlTableWeb,
+  parseMarkdownTablesWeb,
+  parseNumericTableCellWeb,
+  parseSqlite3SheetWeb,
+  parseSqlite3TablesWeb,
+  type ParsedMarkdownTableWeb,
+  type ParsedPlainTableWeb,
+  type ParsedSqliteDatabaseWeb,
+  type ParsedTableSheetWeb,
+  type SqliteTableDataWeb,
+  type SqliteTextEncodingWeb,
+  type TableColumnSummaryWeb,
+  type TableMergeCellWeb,
+  type TableMergeInputWeb,
+  type TableMergeOptionsWeb,
+  type TableMergeResultWeb,
+  type TableMergeRowKindWeb,
+  type TableMergeRowWeb,
+  type TableMergeSummaryWeb,
+} from './sqliteTableWeb';
 
 export interface TableCompareOptionsWeb extends TableCompareOptions {
   sortBeforeCompare?: boolean;
+  fixedWidths?: number[];
+}
+
+export interface TableCompareResultWeb extends TableCompareResult {
+  columnSummaries?: TableColumnSummaryWeb[];
 }
 
 // ---------- Table Compare Engine ----------
@@ -83,13 +130,52 @@ function matrixFromGrid(all: string[][], hasHeader: boolean): { headers: string[
   return { headers: Array.from({ length: cols }, (_, i) => `Col ${i + 1}`), rows: all };
 }
 
+export type TableTextFormatWeb =
+  | boolean
+  | 'csv'
+  | 'tsv'
+  | 'json'
+  | 'jsonl'
+  | 'markdown'
+  | 'fixedWidth'
+  | 'html';
+
 function parseTableTextToMatrix(
   txt: string,
-  format: boolean | 'csv' | 'tsv' | 'json' | 'html',
+  format: TableTextFormatWeb,
   opts: TableCompareOptionsWeb,
   requestedSheet?: string | null,
 ): ParsedTableMatrix {
+  if (opts.fixedWidths && opts.fixedWidths.length > 0 && format !== 'json' && format !== 'jsonl' && format !== 'html' && format !== 'markdown') {
+    const parsed = parseFixedWidthTableWeb(txt, opts.fixedWidths, opts.hasHeader);
+    return { headers: parsed.headers, rows: parsed.rows, sheets: [], activeSheet: null };
+  }
   const mode = format === true ? 'json' : format === false ? 'csv' : format;
+  if (mode === 'fixedWidth') {
+    const parsed = parseFixedWidthTableWeb(txt, opts.fixedWidths ?? [], opts.hasHeader);
+    return { headers: parsed.headers, rows: parsed.rows, sheets: [], activeSheet: null };
+  }
+  if (mode === 'jsonl') {
+    const parsed = parseJsonlTableWeb(txt);
+    return { headers: parsed.headers, rows: parsed.rows, sheets: [], activeSheet: null };
+  }
+  if (mode === 'markdown') {
+    const tables = parseMarkdownTablesWeb(txt);
+    if (tables.length === 0) {
+      return { headers: [], rows: [], sheets: [], activeSheet: null };
+    }
+    const sheetNames = tables.map((tbl) => tbl.name);
+    const wanted = (requestedSheet ?? '').trim();
+    const chosen =
+      (wanted ? tables.find((tbl) => tbl.name === wanted || tbl.name.toLowerCase() === wanted.toLowerCase()) : undefined) ??
+      tables[0];
+    return {
+      headers: chosen.headers,
+      rows: chosen.rows,
+      sheets: sheetNames,
+      activeSheet: chosen.name,
+    };
+  }
   if (mode === 'html') {
     const parsed = parseHtmlTablesWeb(txt, requestedSheet);
     const { headers, rows } = matrixFromGrid(parsed.rows, opts.hasHeader);
@@ -143,7 +229,7 @@ function compareTableMatricesWeb(
   l: ParsedTableMatrix,
   r: ParsedTableMatrix,
   opts: TableCompareOptionsWeb,
-): TableCompareResult {
+): TableCompareResultWeb {
 
   const ignoredSet = new Set<number>(opts.ignoredColumns ?? []);
   const keySet = new Set<number>(opts.keyColumns ?? []);
@@ -371,6 +457,7 @@ function compareTableMatricesWeb(
     }
   }
   stats.totalRows = aligned.length;
+  const columnSummaries = computeTableColumnSummariesWeb(columns, aligned);
   return {
     headers,
     leftSheets: l.sheets,
@@ -381,29 +468,33 @@ function compareTableMatricesWeb(
     stats,
     columns,
     alignedByHeader,
+    columnSummaries,
   };
 }
 
 export function compareTableTextsWeb(
   leftText: string,
   rightText: string,
-  isJsonOrFormat: boolean | 'csv' | 'tsv' | 'json' | 'html',
+  isJsonOrFormat: TableTextFormatWeb,
   opts: TableCompareOptionsWeb,
-): TableCompareResult {
+): TableCompareResultWeb {
   const l = parseTableTextToMatrix(leftText, isJsonOrFormat, opts, opts.leftSheet);
   const r = parseTableTextToMatrix(rightText, isJsonOrFormat, opts, opts.rightSheet);
   return compareTableMatricesWeb(l, r, opts);
 }
 
 /**
- * Convenience entry point supporting CSV/TSV/JSON/HTML table text comparison with
+ * Convenience entry point supporting CSV/TSV/JSON/JSONL/Markdown/Fixed-Width/HTML table text comparison with
  * `sortBeforeCompare` and optional sheet selection (B12).
  */
 export function compareTablesWeb(
   leftText: string,
   rightText: string,
-  opts?: Partial<TableCompareOptionsWeb> & { format?: 'csv' | 'tsv' | 'json' | 'html'; isJson?: boolean },
-): TableCompareResult {
+  opts?: Partial<TableCompareOptionsWeb> & {
+    format?: 'csv' | 'tsv' | 'json' | 'jsonl' | 'markdown' | 'fixedWidth' | 'html';
+    isJson?: boolean;
+  },
+): TableCompareResultWeb {
   const format = opts?.format ?? (opts?.isJson ? 'json' : 'csv');
   const fullOpts: TableCompareOptionsWeb = {
     delimiter: opts?.delimiter ?? null,
@@ -420,6 +511,7 @@ export function compareTablesWeb(
     columnOrder: opts?.columnOrder,
     compareFormulas: opts?.compareFormulas,
     sortBeforeCompare: opts?.sortBeforeCompare,
+    fixedWidths: opts?.fixedWidths,
   };
   return compareTableTextsWeb(leftText, rightText, format, fullOpts);
 }
@@ -428,8 +520,19 @@ export async function compareTableFilesWeb(
   leftPath: string,
   rightPath: string,
   opts: TableCompareOptionsWeb,
-): Promise<TableCompareResult> {
+): Promise<TableCompareResultWeb> {
   const loadSide = async (path: string, requestedSheet?: string | null): Promise<ParsedTableMatrix> => {
+    if (isSqlitePathWeb(path)) {
+      await assertFullReadableWeb(path);
+      const bytes = await readRawBytesWeb(path);
+      const parsed = parseSqlite3SheetWeb(bytes, requestedSheet);
+      return {
+        headers: parsed.headers,
+        rows: parsed.rows,
+        sheets: parsed.sheetNames,
+        activeSheet: parsed.activeSheet,
+      };
+    }
     if (isXlsxPath(path)) {
       await assertFullReadableWeb(path);
       const bytes = await readRawBytesWeb(path);
@@ -454,15 +557,38 @@ export async function compareTableFilesWeb(
         activeSheet: parsed.activeSheet,
       };
     }
+    if (opts.fixedWidths && opts.fixedWidths.length > 0) {
+      const doc = await readTextFileWeb(path);
+      return parseTableTextToMatrix(doc.content, 'fixedWidth', opts, requestedSheet);
+    }
+    // Check magic bytes for SQLite files with non-standard extension
+    try {
+      const raw = await readRawBytesWeb(path);
+      if (isSqlite3Bytes(raw)) {
+        const parsed = parseSqlite3SheetWeb(raw, requestedSheet);
+        return {
+          headers: parsed.headers,
+          rows: parsed.rows,
+          sheets: parsed.sheetNames,
+          activeSheet: parsed.activeSheet,
+        };
+      }
+    } catch {
+      // fall through to text reader
+    }
     const doc = await readTextFileWeb(path);
     const lower = path.toLowerCase();
-    const fmt: 'csv' | 'tsv' | 'json' | 'html' = isHtmlTablePathWeb(lower)
+    const fmt: 'csv' | 'tsv' | 'json' | 'jsonl' | 'markdown' | 'html' = isHtmlTablePathWeb(lower)
       ? 'html'
-      : lower.endsWith('.json')
-        ? 'json'
-        : lower.endsWith('.tsv')
-          ? 'tsv'
-          : 'csv';
+      : isJsonlPathWeb(lower)
+        ? 'jsonl'
+        : isMarkdownTablePathWeb(lower)
+          ? 'markdown'
+          : lower.endsWith('.json')
+            ? 'json'
+            : lower.endsWith('.tsv')
+              ? 'tsv'
+              : 'csv';
     return parseTableTextToMatrix(doc.content, fmt, opts, requestedSheet);
   };
   const [l, r] = await Promise.all([

@@ -68,8 +68,16 @@ import {
   readTextFileWeb,
   renamePathWeb,
   sha256BytesWeb,
+  StreamingSha256,
   writeRawBytesWeb,
 } from './encodingBinary';
+import {
+  escapeHtmlWeb,
+  formatBytesCompactWeb,
+  pickLocaleStrings,
+  resolveReportLocaleWeb,
+  type ReportLocaleCode,
+} from './reportHtmlUtil';
 import { diffTextsWeb, mergeThreeWayWeb } from './textDiffAlgo';
 
 // ---------- Folder Compare & Sync (Demo + HarmonyOS FS + Archives + .cdsnap) ----------
@@ -300,6 +308,34 @@ export interface FolderCompareOptionsWeb extends FolderCompareOptions {
   contentKeywordCaseSensitive?: boolean;
   archiveCompareMode?: ArchiveCompareModeWeb;
   ignoredRelPaths?: string[];
+  ignoreDstOneHour?: boolean;
+  timezoneOffsetHours?: number;
+}
+
+/**
+ * Computes the effective timestamp delta in milliseconds (`adjustedLeft - right`),
+ * honoring `timezoneOffsetHours` (clamped to `-24..=24`), `timestampToleranceSecs`,
+ * and `ignoreDstOneHour` (±3600s DST shift treated as equal within tolerance).
+ * Returns `0` when timestamps are considered equal, `> 0` when left is newer, `< 0` when right is newer.
+ */
+export function effectiveTimestampDiffMsWeb(
+  leftMs: number,
+  rightMs: number,
+  opts: {
+    timestampToleranceSecs?: number;
+    ignoreDstOneHour?: boolean;
+    timezoneOffsetHours?: number;
+  },
+): number {
+  const tzHours = Math.max(-24, Math.min(24, Math.trunc(Number(opts.timezoneOffsetHours) || 0)));
+  const tolMs = Math.max(0, Number(opts.timestampToleranceSecs ?? 2)) * 1000;
+  const adjustedLeft = leftMs + tzHours * 3_600_000;
+  const diffMs = adjustedLeft - rightMs;
+  if (Math.abs(diffMs) <= tolMs) return 0;
+  if (opts.ignoreDstOneHour && Math.abs(Math.abs(diffMs) - 3_600_000) <= tolMs) {
+    return 0;
+  }
+  return diffMs;
 }
 
 export interface FolderEntryNodeWeb extends FolderEntryNode {
@@ -457,7 +493,6 @@ export async function compareFoldersWeb(
     (opts.ignoredRelPaths ?? []).map((p) => cleanRelKey(p, normalizeUnicode)).filter(Boolean),
   );
 
-  const tolMs = (opts.timestampToleranceSecs ?? 2) * 1000;
   const includeMasks = compileMaskList(opts.includeMasks ?? []);
   const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
 
@@ -825,7 +860,8 @@ export async function compareFoldersWeb(
       if (forceDocText) {
         asyncCandidates.push(item);
       } else if (opts.criteria === 'timestampSize') {
-        item.sameContent = l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
+        item.sameContent =
+          l.size === r.size && effectiveTimestampDiffMsWeb(l.modifiedMs, r.modifiedMs, opts) === 0;
       } else if (opts.criteria === 'crc32' && l.crc32 != null && r.crc32 != null) {
         item.sameContent = l.size === r.size && l.crc32 === r.crc32;
       } else if (l.sha256 && r.sha256) {
@@ -837,7 +873,8 @@ export async function compareFoldersWeb(
         item.sameContent = true;
       } else if (l.isSnapshotEntry && r.isSnapshotEntry) {
         // Both are snapshots without hashes: compare size + timestamp tolerance
-        item.sameContent = l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
+        item.sameContent =
+          l.size === r.size && effectiveTimestampDiffMsWeb(l.modifiedMs, r.modifiedMs, opts) === 0;
       } else {
         asyncCandidates.push(item);
       }
@@ -898,7 +935,7 @@ export async function compareFoldersWeb(
           return;
         }
         item.sameContent =
-          l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
+          l.size === r.size && effectiveTimestampDiffMsWeb(l.modifiedMs, r.modifiedMs, opts) === 0;
         return;
       }
 
@@ -1037,6 +1074,7 @@ export async function compareFoldersWeb(
     if (l && r) {
       if (!isDir) {
         const sameContent = Boolean(item.sameContent);
+        const tsDiffMs = effectiveTimestampDiffMsWeb(l.modifiedMs, r.modifiedMs, opts);
         if (item.unreadable) {
           status = 'diff';
           detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
@@ -1044,7 +1082,7 @@ export async function compareFoldersWeb(
         } else if (sameContent) {
           status = 'same';
           detail = item.detail ?? null;
-        } else if (l.modifiedMs - r.modifiedMs > tolMs) {
+        } else if (tsDiffMs > 0) {
           status = 'leftNewer';
           detail =
             item.detail ??
@@ -1054,7 +1092,7 @@ export async function compareFoldersWeb(
                 : trWeb('左侧较新', 'Left newer')
               : trWeb('二进制内容不同', 'Binary content differs'));
           contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
-        } else if (r.modifiedMs - l.modifiedMs > tolMs) {
+        } else if (tsDiffMs < 0) {
           status = 'rightNewer';
           detail =
             item.detail ??
@@ -2899,5 +2937,1189 @@ export async function movePathWeb(src: string, dst: string): Promise<string> {
   await deletePathWeb(cleanSrc);
   return cleanDst;
 }
+
+// ============================================================================
+// Folder Insights (Duplicate Finder + Size / Extension / Largest-Dir Breakdown),
+// Copy Folder Structure Only, & Self-Contained Sync Plan / Execution HTML Report
+// ============================================================================
+
+export interface FolderInsightInputEntryWeb {
+  relPath: string;
+  fullPath?: string;
+  isDir?: boolean;
+  size: number;
+  modifiedMs?: number;
+  sha256?: string | null;
+  bytes?: Uint8Array | null;
+  content?: string | null;
+}
+
+export interface DuplicateFileEntryWeb {
+  side: 'left' | 'right';
+  relPath: string;
+  fullPath: string;
+  modifiedMs: number;
+}
+
+export interface DuplicateFileGroupWeb {
+  sha256: string;
+  sizeBytes: number;
+  wastedBytes: number;
+  entries: DuplicateFileEntryWeb[];
+}
+
+export interface ExtensionSizeStatWeb {
+  extension: string;
+  fileCount: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface LargestFileEntryWeb {
+  side: 'left' | 'right';
+  relPath: string;
+  fullPath: string;
+  sizeBytes: number;
+}
+
+export interface LargestDirEntryWeb {
+  side: 'left' | 'right';
+  relPath: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface FolderInsightsReportWeb {
+  totalFiles: number;
+  totalBytes: number;
+  leftBytes: number;
+  rightBytes: number;
+  duplicateGroups: DuplicateFileGroupWeb[];
+  totalDuplicateFiles: number;
+  totalWastedBytes: number;
+  extensionBreakdown: ExtensionSizeStatWeb[];
+  largestFiles: LargestFileEntryWeb[];
+  largestDirs: LargestDirEntryWeb[];
+}
+
+export interface CopyStructureReportWeb {
+  createdDirs: number;
+  existingDirs: number;
+  skippedSymlinks: number;
+}
+
+export interface SyncExecutionReportExtendedWeb extends SyncExecutionReport {
+  verifiedFiles?: number;
+  verificationFailures?: number;
+}
+
+function extractFileExtensionWeb(relPath: string): string {
+  const clean = relPath.replace(/\\/g, '/');
+  const slash = clean.lastIndexOf('/');
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return '(no ext)';
+  return base.slice(dot).toLowerCase();
+}
+
+function computeEntrySha256Sync(entry: FolderInsightInputEntryWeb): string | null {
+  if (entry.sha256 && entry.sha256.trim()) {
+    return entry.sha256.trim().toLowerCase();
+  }
+  if (entry.bytes instanceof Uint8Array) {
+    const h = new StreamingSha256();
+    h.update(entry.bytes);
+    return h.digestHex();
+  }
+  if (typeof entry.content === 'string') {
+    const h = new StreamingSha256();
+    h.update(encUtf8(entry.content));
+    return h.digestHex();
+  }
+  return null;
+}
+
+/**
+ * Pure-TS folder insights analyzer: groups duplicate files by exact size + SHA-256 / content hash,
+ * and computes extension size breakdown, largest files (top 50), and largest directories (top 30).
+ */
+export function analyzeFolderInsightsWeb(
+  leftEntries: FolderInsightInputEntryWeb[],
+  rightEntries: FolderInsightInputEntryWeb[] = [],
+): FolderInsightsReportWeb {
+  interface TaggedItem {
+    side: 'left' | 'right';
+    relPath: string;
+    fullPath: string;
+    size: number;
+    modifiedMs: number;
+    raw: FolderInsightInputEntryWeb;
+  }
+
+  const allFiles: TaggedItem[] = [];
+  let leftBytes = 0;
+  let rightBytes = 0;
+
+  const collect = (list: FolderInsightInputEntryWeb[], side: 'left' | 'right') => {
+    for (let i = 0; i < (list || []).length; i++) {
+      const e = list[i];
+      if (!e || e.isDir) continue;
+      const rel = String(e.relPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel) continue;
+      const size = Math.max(0, Math.floor(Number(e.size) || 0));
+      const fullPath = e.fullPath || rel;
+      const modifiedMs = Number(e.modifiedMs) || 0;
+      if (side === 'left') leftBytes += size;
+      else rightBytes += size;
+      allFiles.push({ side, relPath: rel, fullPath, size, modifiedMs, raw: e });
+    }
+  };
+
+  collect(leftEntries, 'left');
+  collect(rightEntries, 'right');
+
+  const totalFiles = allFiles.length;
+  const totalBytes = leftBytes + rightBytes;
+
+  // 1. Group non-empty files by size first, then SHA-256 / content hash
+  const bySize = new Map<number, TaggedItem[]>();
+  const extMap = new Map<string, { fileCount: number; totalBytes: number }>();
+  const dirMap = new Map<string, { side: 'left' | 'right'; relPath: string; fileCount: number; totalBytes: number }>();
+
+  for (let i = 0; i < allFiles.length; i++) {
+    const f = allFiles[i];
+    if (f.size > 0) {
+      let bucket = bySize.get(f.size);
+      if (!bucket) {
+        bucket = [];
+        bySize.set(f.size, bucket);
+      }
+      bucket.push(f);
+    }
+
+    // Extension breakdown
+    const ext = extractFileExtensionWeb(f.relPath);
+    const exStat = extMap.get(ext);
+    if (exStat) {
+      exStat.fileCount++;
+      exStat.totalBytes += f.size;
+    } else {
+      extMap.set(ext, { fileCount: 1, totalBytes: f.size });
+    }
+
+    // Ancestor directory breakdown
+    const parts = f.relPath.split('/');
+    if (parts.length <= 1) {
+      const key = `${f.side}\0.`;
+      const existing = dirMap.get(key);
+      if (existing) {
+        existing.fileCount++;
+        existing.totalBytes += f.size;
+      } else {
+        dirMap.set(key, { side: f.side, relPath: '.', fileCount: 1, totalBytes: f.size });
+      }
+    } else {
+      for (let d = 1; d < parts.length; d++) {
+        const dirRel = parts.slice(0, d).join('/');
+        const key = `${f.side}\0${dirRel}`;
+        const existing = dirMap.get(key);
+        if (existing) {
+          existing.fileCount++;
+          existing.totalBytes += f.size;
+        } else {
+          dirMap.set(key, { side: f.side, relPath: dirRel, fileCount: 1, totalBytes: f.size });
+        }
+      }
+    }
+  }
+
+  const duplicateGroups: DuplicateFileGroupWeb[] = [];
+  for (const [sizeBytes, candidates] of bySize.entries()) {
+    if (candidates.length < 2) continue;
+    const byHash = new Map<string, DuplicateFileEntryWeb[]>();
+    for (const item of candidates) {
+      const hash = computeEntrySha256Sync(item.raw);
+      if (!hash) continue;
+      let arr = byHash.get(hash);
+      if (!arr) {
+        arr = [];
+        byHash.set(hash, arr);
+      }
+      arr.push({
+        side: item.side,
+        relPath: item.relPath,
+        fullPath: item.fullPath,
+        modifiedMs: item.modifiedMs,
+      });
+    }
+    for (const [sha256, entries] of byHash.entries()) {
+      if (entries.length < 2) continue;
+      entries.sort((a, b) => (a.side !== b.side ? (a.side < b.side ? -1 : 1) : a.relPath.localeCompare(b.relPath)));
+      duplicateGroups.push({
+        sha256,
+        sizeBytes,
+        wastedBytes: sizeBytes * (entries.length - 1),
+        entries,
+      });
+    }
+  }
+
+  duplicateGroups.sort(
+    (a, b) =>
+      b.wastedBytes - a.wastedBytes ||
+      b.sizeBytes - a.sizeBytes ||
+      (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0),
+  );
+  const cappedDupGroups = duplicateGroups.slice(0, 500);
+  let totalDuplicateFiles = 0;
+  let totalWastedBytes = 0;
+  for (const g of duplicateGroups) {
+    totalDuplicateFiles += g.entries.length - 1;
+    totalWastedBytes += g.wastedBytes;
+  }
+
+  const extensionBreakdown: ExtensionSizeStatWeb[] = Array.from(extMap.entries())
+    .map(([extension, st]) => ({
+      extension,
+      fileCount: st.fileCount,
+      totalBytes: st.totalBytes,
+      percent: totalBytes > 0 ? Math.round((st.totalBytes / totalBytes) * 10_000) / 100 : 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.totalBytes - a.totalBytes ||
+        b.fileCount - a.fileCount ||
+        (a.extension < b.extension ? -1 : a.extension > b.extension ? 1 : 0),
+    )
+    .slice(0, 30);
+
+  const largestFiles: LargestFileEntryWeb[] = allFiles
+    .slice()
+    .sort(
+      (a, b) =>
+        b.size - a.size ||
+        (a.side !== b.side ? (a.side < b.side ? -1 : 1) : a.relPath.localeCompare(b.relPath)),
+    )
+    .slice(0, 50)
+    .map((f) => ({
+      side: f.side,
+      relPath: f.relPath,
+      fullPath: f.fullPath,
+      sizeBytes: f.size,
+    }));
+
+  const largestDirs: LargestDirEntryWeb[] = Array.from(dirMap.values())
+    .sort(
+      (a, b) =>
+        b.totalBytes - a.totalBytes ||
+        b.fileCount - a.fileCount ||
+        (a.side !== b.side ? (a.side < b.side ? -1 : 1) : a.relPath.localeCompare(b.relPath)),
+    )
+    .slice(0, 30);
+
+  return {
+    totalFiles,
+    totalBytes,
+    leftBytes,
+    rightBytes,
+    duplicateGroups: cappedDupGroups,
+    totalDuplicateFiles,
+    totalWastedBytes,
+    extensionBreakdown,
+    largestFiles,
+    largestDirs,
+  };
+}
+
+/**
+ * Async folder-root wrapper that scans `leftRoot` and `rightRoot`, hashes size-colliding
+ * files via streaming SHA-256, and returns a full `FolderInsightsReportWeb`.
+ */
+export async function analyzeFolderRootsInsightsWeb(
+  leftRoot: string,
+  rightRoot: string,
+  maxFiles = 50_000,
+  signal?: AbortSignal,
+): Promise<FolderInsightsReportWeb> {
+  const cap = Math.max(1, Math.min(200_000, Math.floor(Number(maxFiles) || 50_000)));
+  const scanSide = async (root: string): Promise<FolderInsightInputEntryWeb[]> => {
+    if (!root || !root.trim()) return [];
+    const scan = await scanFolderWeb(root, signal);
+    const out: FolderInsightInputEntryWeb[] = [];
+    for (const item of scan.entries.values()) {
+      if (item.isDir) continue;
+      if (out.length >= cap) break;
+      out.push({
+        relPath: item.relPath,
+        fullPath: item.fullPath,
+        isDir: false,
+        size: item.size,
+        modifiedMs: item.modifiedMs,
+        sha256: item.sha256 ?? null,
+      });
+    }
+    return out;
+  };
+
+  const [leftList, rightList] = await Promise.all([scanSide(leftRoot), scanSide(rightRoot)]);
+
+  // Compute SHA-256 ONLY for size-colliding files across both sides
+  const bySize = new Map<number, FolderInsightInputEntryWeb[]>();
+  for (const list of [leftList, rightList]) {
+    for (const item of list) {
+      if (item.size <= 0) continue;
+      let bucket = bySize.get(item.size);
+      if (!bucket) {
+        bucket = [];
+        bySize.set(item.size, bucket);
+      }
+      bucket.push(item);
+    }
+  }
+  for (const [size, bucket] of bySize.entries()) {
+    if (bucket.length < 2) continue;
+    for (const item of bucket) {
+      if (signal?.aborted) throw createAbortError();
+      if (item.sha256) continue;
+      try {
+        item.sha256 =
+          item.fullPath && item.fullPath.includes('!/')
+            ? await sha256BytesWeb(await readFolderEntryBytesWeb(item.fullPath))
+            : item.fullPath
+              ? await hashFileStreamingWeb(item.fullPath, size, signal)
+              : null;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+      }
+    }
+  }
+
+  return analyzeFolderInsightsWeb(leftList, rightList);
+}
+
+/**
+ * Mirrors only the directory hierarchy of `srcRoot` into `dstRoot` (up to `maxDepth`),
+ * creating zero files and strictly rejecting path traversal or self-descendant targets.
+ */
+export async function copyFolderStructureOnlyWeb(
+  srcRoot: string,
+  dstRoot: string,
+  maxDepth?: number | null,
+  signal?: AbortSignal,
+): Promise<CopyStructureReportWeb> {
+  ensureDemoSeeded();
+  const cleanSrc = (srcRoot ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  const cleanDst = (dstRoot ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!cleanSrc || !cleanDst) {
+    throw new Error('源文件夹和目标文件夹不能为空 / Source and destination folders are required');
+  }
+  if (cleanDst === cleanSrc || cleanDst.startsWith(`${cleanSrc}/`)) {
+    throw new Error(
+      '目标文件夹不能位于源文件夹内部 / Destination folder cannot be inside source folder',
+    );
+  }
+  if (isFolderVirtualSourceWeb(cleanDst)) {
+    throw new Error('无法写入只读压缩包或快照路径 / Cannot write into read-only archive or snapshot');
+  }
+
+  const [srcScan, dstScan] = await Promise.all([
+    scanFolderWeb(cleanSrc, signal),
+    scanFolderWeb(cleanDst, signal).catch(() => ({ entries: new Map<string, WebFsItem>(), truncated: false })),
+  ]);
+
+  const existingDirsSet = new Set<string>();
+  for (const item of dstScan.entries.values()) {
+    if (item.isDir) existingDirsSet.add(item.relPath);
+  }
+
+  const targetDirs = new Set<string>();
+  for (const item of srcScan.entries.values()) {
+    if (signal?.aborted || harmonyIsScanCancelled()) throw createAbortError();
+    const rel = item.relPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!isSafeRelPath(rel)) continue;
+    const parts = rel.split('/');
+    const dirLevels = item.isDir ? parts.length : parts.length - 1;
+    for (let depth = 1; depth <= dirLevels; depth++) {
+      if (maxDepth != null && depth > maxDepth) break;
+      targetDirs.add(parts.slice(0, depth).join('/'));
+    }
+  }
+
+  const sortedDirs = Array.from(targetDirs).sort(
+    (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
+  );
+
+  let createdDirs = 0;
+  let existingDirs = 0;
+
+  for (const relDir of sortedDirs) {
+    if (signal?.aborted || harmonyIsScanCancelled()) throw createAbortError();
+    if (existingDirsSet.has(relDir)) {
+      existingDirs++;
+      continue;
+    }
+    const slash = relDir.lastIndexOf('/');
+    const parent = slash >= 0 ? `${cleanDst}/${relDir.slice(0, slash)}` : cleanDst;
+    const dirName = slash >= 0 ? relDir.slice(slash + 1) : relDir;
+    await createDirPathWeb(parent, dirName);
+    existingDirsSet.add(relDir);
+    createdDirs++;
+  }
+
+  return {
+    createdDirs,
+    existingDirs,
+    skippedSymlinks: 0,
+  };
+}
+
+interface SyncReportLabels {
+  title: string;
+  preset: string;
+  leftRoot: string;
+  rightRoot: string;
+  modeDryRun: string;
+  modeExecuted: string;
+  copyL2R: string;
+  copyR2L: string;
+  deleteLeft: string;
+  deleteRight: string;
+  conflicts: string;
+  transferSize: string;
+  executionHeading: string;
+  copiedFiles: string;
+  deletedItems: string;
+  skippedItems: string;
+  bytesTransferred: string;
+  verifiedFiles: string;
+  verifyFailures: string;
+  errorsHeading: string;
+  itemsHeading: string;
+  colPath: string;
+  colAction: string;
+  colEnabled: string;
+  colSize: string;
+  colReason: string;
+  yes: string;
+  no: string;
+  noItems: string;
+  presetUpdateL2R: string;
+  presetUpdateR2L: string;
+  presetMirrorL2R: string;
+  presetMirrorR2L: string;
+  presetTwoWay: string;
+}
+
+const SYNC_REPORT_LABELS: Partial<Record<ReportLocaleCode, Partial<SyncReportLabels>>> & {
+  en: SyncReportLabels;
+} = {
+  en: {
+    title: 'ClearDiff Folder Sync Report',
+    preset: 'Sync Preset',
+    leftRoot: 'Left Folder',
+    rightRoot: 'Right Folder',
+    modeDryRun: 'Preview Plan (Dry Run)',
+    modeExecuted: 'Execution Summary',
+    copyL2R: 'Copy Left → Right',
+    copyR2L: 'Copy Right → Left',
+    deleteLeft: 'Delete Left',
+    deleteRight: 'Delete Right',
+    conflicts: 'Conflicts',
+    transferSize: 'Planned Transfer',
+    executionHeading: 'Execution Results',
+    copiedFiles: 'Copied Files',
+    deletedItems: 'Deleted Items',
+    skippedItems: 'Skipped Items',
+    bytesTransferred: 'Bytes Transferred',
+    verifiedFiles: 'SHA-256 Verified',
+    verifyFailures: 'Verification Failures',
+    errorsHeading: 'Errors',
+    itemsHeading: 'Sync Action Items',
+    colPath: 'Relative Path',
+    colAction: 'Action',
+    colEnabled: 'Enabled',
+    colSize: 'Size',
+    colReason: 'Reason',
+    yes: 'Yes',
+    no: 'No',
+    noItems: 'No sync actions required.',
+    presetUpdateL2R: 'Update Left → Right',
+    presetUpdateR2L: 'Update Right → Left',
+    presetMirrorL2R: 'Mirror Left → Right',
+    presetMirrorR2L: 'Mirror Right → Left',
+    presetTwoWay: 'Two-Way Update',
+  },
+  'zh-CN': {
+    title: 'ClearDiff 文件夹同步报告',
+    preset: '同步方案',
+    leftRoot: '左侧目录',
+    rightRoot: '右侧目录',
+    modeDryRun: '同步计划预览',
+    modeExecuted: '同步执行报告',
+    copyL2R: '复制到右侧',
+    copyR2L: '复制到左侧',
+    deleteLeft: '删除左侧',
+    deleteRight: '删除右侧',
+    conflicts: '冲突项',
+    transferSize: '预计传输量',
+    executionHeading: '执行结果摘要',
+    copiedFiles: '已复制文件',
+    deletedItems: '已删除项目',
+    skippedItems: '已跳过项目',
+    bytesTransferred: '已传输字节',
+    verifiedFiles: '校验通过文件',
+    verifyFailures: '校验失败数',
+    errorsHeading: '错误列表',
+    itemsHeading: '同步操作明细',
+    colPath: '相对路径',
+    colAction: '操作',
+    colEnabled: '启用',
+    colSize: '大小',
+    colReason: '原因',
+    yes: '是',
+    no: '否',
+    noItems: '无需执行同步操作。',
+    presetUpdateL2R: '更新右侧 (左 → 右)',
+    presetUpdateR2L: '更新左侧 (右 → 左)',
+    presetMirrorL2R: '镜像同步到右侧',
+    presetMirrorR2L: '镜像同步到左侧',
+    presetTwoWay: '双向更新',
+  },
+  'zh-TW': {
+    title: 'ClearDiff 資料夾同步報告',
+    preset: '同步方案',
+    leftRoot: '左側目錄',
+    rightRoot: '右側目錄',
+    modeDryRun: '同步計畫預覽',
+    modeExecuted: '同步執行報告',
+    copyL2R: '複製到右側',
+    copyR2L: '複製到左側',
+    deleteLeft: '刪除左側',
+    deleteRight: '刪除右側',
+    conflicts: '衝突項目',
+    transferSize: '預計傳輸量',
+    executionHeading: '執行結果摘要',
+    copiedFiles: '已複製檔案',
+    deletedItems: '已刪除項目',
+    skippedItems: '已略過項目',
+    bytesTransferred: '已傳輸位元組',
+    verifiedFiles: '驗證通過檔案',
+    verifyFailures: '驗證失敗數',
+    errorsHeading: '錯誤清單',
+    itemsHeading: '同步操作明細',
+    colPath: '相對路徑',
+    colAction: '操作',
+    colEnabled: '啟用',
+    colSize: '大小',
+    colReason: '原因',
+    yes: '是',
+    no: '否',
+    noItems: '無需執行同步操作。',
+    presetUpdateL2R: '更新右側 (左 → 右)',
+    presetUpdateR2L: '更新左側 (右 → 左)',
+    presetMirrorL2R: '鏡像同步到右側',
+    presetMirrorR2L: '鏡像同步到左側',
+    presetTwoWay: '雙向更新',
+  },
+  ja: {
+    title: 'ClearDiff フォルダ同期レポート',
+    preset: '同期プリセット',
+    leftRoot: '左フォルダ',
+    rightRoot: '右フォルダ',
+    modeDryRun: '同期プラン（プレビュー）',
+    modeExecuted: '同期実行結果',
+    copyL2R: '左 → 右 コピー',
+    copyR2L: '右 → 左 コピー',
+    deleteLeft: '左側を削除',
+    deleteRight: '右側を削除',
+    conflicts: '競合',
+    transferSize: '転送予定サイズ',
+    executionHeading: '実行サマリー',
+    copiedFiles: 'コピー済みファイル',
+    deletedItems: '削除済み項目',
+    skippedItems: 'スキップ項目',
+    bytesTransferred: '転送バイト数',
+    verifiedFiles: '検証済みファイル',
+    verifyFailures: '検証失敗',
+    errorsHeading: 'エラー',
+    itemsHeading: '同期アクション一覧',
+    colPath: '相対パス',
+    colAction: 'アクション',
+    colEnabled: '有効',
+    colSize: 'サイズ',
+    colReason: '理由',
+    yes: 'はい',
+    no: 'いいえ',
+    noItems: '同期アクションはありません。',
+  },
+  ko: {
+    title: 'ClearDiff 폴더 동기화 보고서',
+    preset: '동기화 프리셋',
+    leftRoot: '왼쪽 폴더',
+    rightRoot: '오른쪽 폴더',
+    modeDryRun: '동기화 계획 (미리보기)',
+    modeExecuted: '동기화 실행 결과',
+    copyL2R: '왼쪽 → 오른쪽 복사',
+    copyR2L: '오른쪽 → 왼쪽 복사',
+    deleteLeft: '왼쪽 삭제',
+    deleteRight: '오른쪽 삭제',
+    conflicts: '충돌',
+    transferSize: '예상 전송량',
+    executionHeading: '실행 결과 요약',
+    copiedFiles: '복사된 파일',
+    deletedItems: '삭제된 항목',
+    skippedItems: '건너뛴 항목',
+    bytesTransferred: '전송된 바이트',
+    verifiedFiles: '검증 완료 파일',
+    verifyFailures: '검증 실패',
+    errorsHeading: '오류',
+    itemsHeading: '동기화 작업 목록',
+    colPath: '상대 경로',
+    colAction: '작업',
+    colEnabled: '활성',
+    colSize: '크기',
+    colReason: '사유',
+    yes: '예',
+    no: '아니오',
+    noItems: '동기화 작업이 없습니다.',
+  },
+  de: {
+    title: 'ClearDiff Ordnersynchronisationsbericht',
+    preset: 'Synchronisationsprofil',
+    leftRoot: 'Linker Ordner',
+    rightRoot: 'Rechter Ordner',
+    modeDryRun: 'Vorschauplan',
+    modeExecuted: 'Ausführungsbericht',
+    copyL2R: 'Links → Rechts kopieren',
+    copyR2L: 'Rechts → Links kopieren',
+    deleteLeft: 'Links löschen',
+    deleteRight: 'Rechts löschen',
+    conflicts: 'Konflikte',
+    transferSize: 'Geplante Übertragung',
+    executionHeading: 'Ausführungsergebnisse',
+    copiedFiles: 'Kopierte Dateien',
+    deletedItems: 'Gelöschte Elemente',
+    skippedItems: 'Übersprungene Elemente',
+    bytesTransferred: 'Übertragene Bytes',
+    verifiedFiles: 'Geprüfte Dateien',
+    verifyFailures: 'Prüffehler',
+    errorsHeading: 'Fehler',
+    itemsHeading: 'Synchronisationsaktionen',
+    colPath: 'Relativer Pfad',
+    colAction: 'Aktion',
+    colEnabled: 'Aktiv',
+    colSize: 'Größe',
+    colReason: 'Grund',
+    yes: 'Ja',
+    no: 'Nein',
+    noItems: 'Keine Aktionen erforderlich.',
+  },
+  fr: {
+    title: 'Rapport de synchronisation de dossiers ClearDiff',
+    preset: 'Profil de synchronisation',
+    leftRoot: 'Dossier gauche',
+    rightRoot: 'Dossier droit',
+    modeDryRun: 'Plan de synchronisation',
+    modeExecuted: 'Rapport d’exécution',
+    copyL2R: 'Copier gauche → droite',
+    copyR2L: 'Copier droite → gauche',
+    deleteLeft: 'Supprimer à gauche',
+    deleteRight: 'Supprimer à droite',
+    conflicts: 'Conflits',
+    transferSize: 'Volume prévu',
+    executionHeading: 'Résultats d’exécution',
+    copiedFiles: 'Fichiers copiés',
+    deletedItems: 'Éléments supprimés',
+    skippedItems: 'Éléments ignorés',
+    bytesTransferred: 'Octets transférés',
+    verifiedFiles: 'Fichiers vérifiés',
+    verifyFailures: 'Échecs de vérification',
+    errorsHeading: 'Erreurs',
+    itemsHeading: 'Actions de synchronisation',
+    colPath: 'Chemin relatif',
+    colAction: 'Action',
+    colEnabled: 'Activé',
+    colSize: 'Taille',
+    colReason: 'Motif',
+    yes: 'Oui',
+    no: 'Non',
+    noItems: 'Aucune action requise.',
+  },
+  es: {
+    title: 'Informe de sincronización de carpetas ClearDiff',
+    preset: 'Modo de sincronización',
+    leftRoot: 'Carpeta izquierda',
+    rightRoot: 'Carpeta derecha',
+    modeDryRun: 'Plan de vista previa',
+    modeExecuted: 'Resumen de ejecución',
+    copyL2R: 'Copiar izq. → der.',
+    copyR2L: 'Copiar der. → izq.',
+    deleteLeft: 'Eliminar izquierda',
+    deleteRight: 'Eliminar derecha',
+    conflicts: 'Conflictos',
+    transferSize: 'Transferencia prevista',
+    executionHeading: 'Resultados de ejecución',
+    copiedFiles: 'Archivos copiados',
+    deletedItems: 'Elementos eliminados',
+    skippedItems: 'Elementos omitidos',
+    bytesTransferred: 'Bytes transferidos',
+    verifiedFiles: 'Verificados',
+    verifyFailures: 'Fallos de verificación',
+    errorsHeading: 'Errores',
+    itemsHeading: 'Elementos de sincronización',
+    colPath: 'Ruta relativa',
+    colAction: 'Acción',
+    colEnabled: 'Activo',
+    colSize: 'Tamaño',
+    colReason: 'Motivo',
+    yes: 'Sí',
+    no: 'No',
+    noItems: 'No se requieren acciones.',
+  },
+  pt: {
+    title: 'Relatório de Sincronização de Pastas ClearDiff',
+    preset: 'Modo de sincronização',
+    leftRoot: 'Pasta esquerda',
+    rightRoot: 'Pasta direita',
+    modeDryRun: 'Plano de pré-visualização',
+    modeExecuted: 'Resumo da execução',
+    copyL2R: 'Copiar esq. → dir.',
+    copyR2L: 'Copiar dir. → esq.',
+    deleteLeft: 'Excluir esquerda',
+    deleteRight: 'Excluir direita',
+    conflicts: 'Conflitos',
+    transferSize: 'Transferência prevista',
+    executionHeading: 'Resultados da execução',
+    copiedFiles: 'Arquivos copiados',
+    deletedItems: 'Itens excluídos',
+    skippedItems: 'Itens ignorados',
+    bytesTransferred: 'Bytes transferidos',
+    verifiedFiles: 'Verificados',
+    verifyFailures: 'Falhas de verificação',
+    errorsHeading: 'Erros',
+    itemsHeading: 'Ações de sincronização',
+    colPath: 'Caminho relativo',
+    colAction: 'Ação',
+    colEnabled: 'Ativo',
+    colSize: 'Tamanho',
+    colReason: 'Motivo',
+    yes: 'Sim',
+    no: 'Não',
+    noItems: 'Nenhuma ação necessária.',
+  },
+  ru: {
+    title: 'Отчёт синхронизации папок ClearDiff',
+    preset: 'Режим синхронизации',
+    leftRoot: 'Левая папка',
+    rightRoot: 'Правая папка',
+    modeDryRun: 'План синхронизации',
+    modeExecuted: 'Результаты выполнения',
+    copyL2R: 'Копировать слева → направо',
+    copyR2L: 'Копировать справа → налево',
+    deleteLeft: 'Удалить слева',
+    deleteRight: 'Удалить справа',
+    conflicts: 'Конфликты',
+    transferSize: 'Объём передачи',
+    executionHeading: 'Итоги выполнения',
+    copiedFiles: 'Скопировано файлов',
+    deletedItems: 'Удалено объектов',
+    skippedItems: 'Пропущено',
+    bytesTransferred: 'Передано байт',
+    verifiedFiles: 'Проверено',
+    verifyFailures: 'Ошибки проверки',
+    errorsHeading: 'Ошибки',
+    itemsHeading: 'Операции синхронизации',
+    colPath: 'Относительный путь',
+    colAction: 'Действие',
+    colEnabled: 'Вкл.',
+    colSize: 'Размер',
+    colReason: 'Причина',
+    yes: 'Да',
+    no: 'Нет',
+    noItems: 'Операции синхронизации не требуются.',
+  },
+  it: {
+    title: 'Report sincronizzazione cartelle ClearDiff',
+    preset: 'Modalità sincronizzazione',
+    leftRoot: 'Cartella sinistra',
+    rightRoot: 'Cartella destra',
+    modeDryRun: 'Piano di anteprima',
+    modeExecuted: 'Riepilogo esecuzione',
+    copyL2R: 'Copia sinistra → destra',
+    copyR2L: 'Copia destra → sinistra',
+    deleteLeft: 'Elimina a sinistra',
+    deleteRight: 'Elimina a destra',
+    conflicts: 'Conflitti',
+    transferSize: 'Trasferimento previsto',
+    executionHeading: 'Risultati esecuzione',
+    copiedFiles: 'File copiati',
+    deletedItems: 'Elementi eliminati',
+    skippedItems: 'Elementi ignorati',
+    bytesTransferred: 'Byte trasferiti',
+    verifiedFiles: 'Verificati',
+    verifyFailures: 'Errori di verifica',
+    errorsHeading: 'Errori',
+    itemsHeading: 'Azioni di sincronizzazione',
+    colPath: 'Percorso relativo',
+    colAction: 'Azione',
+    colEnabled: 'Attivo',
+    colSize: 'Dimensione',
+    colReason: 'Motivo',
+    yes: 'Sì',
+    no: 'No',
+    noItems: 'Nessuna azione richiesta.',
+  },
+  nl: {
+    title: 'ClearDiff Mapsynchronisatierapport',
+    preset: 'Synchronisatieprofiel',
+    leftRoot: 'Linkermap',
+    rightRoot: 'Rechtermap',
+    modeDryRun: 'Voorbeeldplan',
+    modeExecuted: 'Uitvoeringsoverzicht',
+    copyL2R: 'Kopieer links → rechts',
+    copyR2L: 'Kopieer rechts → links',
+    deleteLeft: 'Verwijder links',
+    deleteRight: 'Verwijder rechts',
+    conflicts: 'Conflicten',
+    transferSize: 'Geplande overdracht',
+    executionHeading: 'Uitvoeringsresultaten',
+    copiedFiles: 'Gekopieerde bestanden',
+    deletedItems: 'Verwijderde items',
+    skippedItems: 'Overgeslagen items',
+    bytesTransferred: 'Overgedragen bytes',
+    verifiedFiles: 'Geverifieerd',
+    verifyFailures: 'Verificatiefouten',
+    errorsHeading: 'Fouten',
+    itemsHeading: 'Synchronisatieacties',
+    colPath: 'Relatief pad',
+    colAction: 'Actie',
+    colEnabled: 'Ingeschakeld',
+    colSize: 'Grootte',
+    colReason: 'Reden',
+    yes: 'Ja',
+    no: 'Nee',
+    noItems: 'Geen synchronisatieacties nodig.',
+  },
+  tr: {
+    title: 'ClearDiff Klasör Eşitleme Raporu',
+    preset: 'Eşitleme Ön Ayarı',
+    leftRoot: 'Sol Klasör',
+    rightRoot: 'Sağ Klasör',
+    modeDryRun: 'Önizleme Planı',
+    modeExecuted: 'Yürütme Özeti',
+    copyL2R: 'Soldan Sağa Kopyala',
+    copyR2L: 'Sağdan Sola Kopyala',
+    deleteLeft: 'Soldan Sil',
+    deleteRight: 'Sağdan Sil',
+    conflicts: 'Çakışmalar',
+    transferSize: 'Planlanan Aktarım',
+    executionHeading: 'Yürütme Sonuçları',
+    copiedFiles: 'Kopyalanan Dosyalar',
+    deletedItems: 'Silinen Öğeler',
+    skippedItems: 'Atlanan Öğeler',
+    bytesTransferred: 'Aktarılan Bayt',
+    verifiedFiles: 'Doğrulanan Dosyalar',
+    verifyFailures: 'Doğrulama Hataları',
+    errorsHeading: 'Hatalar',
+    itemsHeading: 'Eşitleme İşlemleri',
+    colPath: 'Göreli Yol',
+    colAction: 'İşlem',
+    colEnabled: 'Etkin',
+    colSize: 'Boyut',
+    colReason: 'Neden',
+    yes: 'Evet',
+    no: 'Hayır',
+    noItems: 'Eşitleme işlemi gerekmiyor.',
+  },
+  id: {
+    title: 'Laporan Sinkronisasi Folder ClearDiff',
+    preset: 'Mode Sinkronisasi',
+    leftRoot: 'Folder Kiri',
+    rightRoot: 'Folder Kanan',
+    modeDryRun: 'Pratinjau Rencana',
+    modeExecuted: 'Ringkasan Eksekusi',
+    copyL2R: 'Salin Kiri → Kanan',
+    copyR2L: 'Salin Kanan → Kiri',
+    deleteLeft: 'Hapus Kiri',
+    deleteRight: 'Hapus Kanan',
+    conflicts: 'Konflik',
+    transferSize: 'Perkiraan Transfer',
+    executionHeading: 'Hasil Eksekusi',
+    copiedFiles: 'Berkas Disalin',
+    deletedItems: 'Item Dihapus',
+    skippedItems: 'Item Dilewati',
+    bytesTransferred: 'Byte Ditransfer',
+    verifiedFiles: 'Terverifikasi',
+    verifyFailures: 'Gagal Verifikasi',
+    errorsHeading: 'Kesalahan',
+    itemsHeading: 'Daftar Tindakan Sinkronisasi',
+    colPath: 'Jalur Relatif',
+    colAction: 'Tindakan',
+    colEnabled: 'Aktif',
+    colSize: 'Ukuran',
+    colReason: 'Alasan',
+    yes: 'Ya',
+    no: 'Tidak',
+    noItems: 'Tidak ada tindakan sinkronisasi.',
+  },
+  vi: {
+    title: 'Báo cáo đồng bộ thư mục ClearDiff',
+    preset: 'Chế độ đồng bộ',
+    leftRoot: 'Thư mục trái',
+    rightRoot: 'Thư mục phải',
+    modeDryRun: 'Kế hoạch xem trước',
+    modeExecuted: 'Kết quả thực thi',
+    copyL2R: 'Sao chép trái → phải',
+    copyR2L: 'Sao chép phải → trái',
+    deleteLeft: 'Xóa bên trái',
+    deleteRight: 'Xóa bên phải',
+    conflicts: 'Xung đột',
+    transferSize: 'Dung lượng dự kiến',
+    executionHeading: 'Tóm tắt thực thi',
+    copiedFiles: 'Tệp đã sao chép',
+    deletedItems: 'Mục đã xóa',
+    skippedItems: 'Mục bỏ qua',
+    bytesTransferred: 'Dung lượng đã truyền',
+    verifiedFiles: 'Đã xác minh',
+    verifyFailures: 'Lỗi xác minh',
+    errorsHeading: 'Lỗi',
+    itemsHeading: 'Chi tiết thao tác đồng bộ',
+    colPath: 'Đường dẫn tương đối',
+    colAction: 'Thao tác',
+    colEnabled: 'Bật',
+    colSize: 'Kích thước',
+    colReason: 'Lý do',
+    yes: 'Có',
+    no: 'Không',
+    noItems: 'Không cần thao tác đồng bộ.',
+  },
+  ar: {
+    title: 'تقرير مزامنة المجلدات ClearDiff',
+    preset: 'نمط المزامنة',
+    leftRoot: 'المجلد الأيسر',
+    rightRoot: 'المجلد الأيمن',
+    modeDryRun: 'خطة معاينة',
+    modeExecuted: 'ملخص التنفيذ',
+    copyL2R: 'نسخ يسار ← يمين',
+    copyR2L: 'نسخ يمين ← يسار',
+    deleteLeft: 'حذف من اليسار',
+    deleteRight: 'حذف من اليمين',
+    conflicts: 'التعارضات',
+    transferSize: 'الحجم المتوقع',
+    executionHeading: 'نتائج التنفيذ',
+    copiedFiles: 'الملفات المنسوخة',
+    deletedItems: 'العناصر المحذوفة',
+    skippedItems: 'العناصر المتخطاة',
+    bytesTransferred: 'البيانات المنقولة',
+    verifiedFiles: 'ملفات موثقة',
+    verifyFailures: 'أخطاء التحقق',
+    errorsHeading: 'الأخطاء',
+    itemsHeading: 'عمليات المزامنة',
+    colPath: 'المسار النسبي',
+    colAction: 'الإجراء',
+    colEnabled: 'مفعّل',
+    colSize: 'الحجم',
+    colReason: 'السبب',
+    yes: 'نعم',
+    no: 'لا',
+    noItems: 'لا توجد عمليات مزامنة مطلوبة.',
+  },
+  hi: {
+    title: 'ClearDiff फ़ोल्डर सिंक रिपोर्ट',
+    preset: 'सिंक प्रीसेट',
+    leftRoot: 'बायाँ फ़ोल्डर',
+    rightRoot: 'दायाँ फ़ोल्डर',
+    modeDryRun: 'पूर्वावलोकन योजना',
+    modeExecuted: 'निष्पादन सारांश',
+    copyL2R: 'बाएँ → दाएँ कॉपी',
+    copyR2L: 'दाएँ → बाएँ कॉपी',
+    deleteLeft: 'बाएँ हटाएँ',
+    deleteRight: 'दाएँ हटाएँ',
+    conflicts: 'विरोध',
+    transferSize: 'अनुमानित स्थानांतरण',
+    executionHeading: 'निष्पादन परिणाम',
+    copiedFiles: 'कॉपी की गई फ़ाइलें',
+    deletedItems: 'हटाए गए आइटम',
+    skippedItems: 'छोड़े गए आइटम',
+    bytesTransferred: 'स्थानांतरित बाइट्स',
+    verifiedFiles: 'सत्यापित फ़ाइलें',
+    verifyFailures: 'सत्यापन विफलताएँ',
+    errorsHeading: 'त्रुटियाँ',
+    itemsHeading: 'सिंक क्रियाएँ',
+    colPath: 'सापेक्ष पथ',
+    colAction: 'क्रिया',
+    colEnabled: 'सक्रिय',
+    colSize: 'आकार',
+    colReason: 'कारण',
+    yes: 'हाँ',
+    no: 'नहीं',
+    noItems: 'कोई सिंक क्रिया आवश्यक नहीं है।',
+  },
+  bn: {
+    title: 'ClearDiff ফোল্ডার সিঙ্ক রিপোর্ট',
+    preset: 'সিঙ্ক প্রিসেট',
+    leftRoot: 'বাম ফোল্ডার',
+    rightRoot: 'ডান ফোল্ডার',
+    modeDryRun: 'পূর্বরূপ পরিকল্পনা',
+    modeExecuted: 'সম্পাদনের সারাংশ',
+    copyL2R: 'বাম → ডান কপি',
+    copyR2L: 'ডান → বাম কপি',
+    deleteLeft: 'বামে মুছুন',
+    deleteRight: 'ডানে মুছুন',
+    conflicts: 'দ্বন্দ্ব',
+    transferSize: 'পরিকল্পিত স্থানান্তর',
+    executionHeading: 'সম্পাদনের ফলাফল',
+    copiedFiles: 'কপি করা ফাইল',
+    deletedItems: 'মুছে ফেলা আইটেম',
+    skippedItems: 'বাদ দেওয়া আইটেম',
+    bytesTransferred: 'স্থানান্তরিত বাইট',
+    verifiedFiles: 'যাচাইকৃত ফাইল',
+    verifyFailures: 'যাচাই ব্যর্থতা',
+    errorsHeading: 'ত্রুটি',
+    itemsHeading: 'সিঙ্ক কার্যক্রম',
+    colPath: 'আপেক্ষিক পথ',
+    colAction: 'কার্যক্রম',
+    colEnabled: 'সক্রিয়',
+    colSize: 'আকার',
+    colReason: 'কারণ',
+    yes: 'হ্যাঁ',
+    no: 'না',
+    noItems: 'কোনো সিঙ্ক কার্যক্রম প্রয়োজন নেই।',
+  },
+};
+
+function presetDisplayLabel(preset: SyncPreset, lbl: SyncReportLabels): string {
+  switch (preset) {
+    case 'updateLeftToRight':
+      return lbl.presetUpdateL2R;
+    case 'updateRightToLeft':
+      return lbl.presetUpdateR2L;
+    case 'mirrorLeftToRight':
+      return lbl.presetMirrorL2R;
+    case 'mirrorRightToLeft':
+      return lbl.presetMirrorR2L;
+    case 'twoWayUpdate':
+      return lbl.presetTwoWay;
+    default:
+      return String(preset);
+  }
+}
+
+/**
+ * Generates a self-contained, print-friendly, XSS-safe single-file HTML report
+ * for a folder sync plan (dry-run preview) or completed execution report.
+ */
+export function exportSyncPlanHtmlWeb(
+  plan: SyncPlan,
+  report?: SyncExecutionReportExtendedWeb | null,
+  locale?: string,
+): string {
+  const resolved = resolveReportLocaleWeb(locale);
+  const lbl = pickLocaleStrings(SYNC_REPORT_LABELS, resolved.code);
+  const modeLabel = report ? lbl.modeExecuted : lbl.modeDryRun;
+  const presetText = presetDisplayLabel(plan.preset, lbl);
+
+  let execSection = '';
+  if (report) {
+    const errorsList =
+      Array.isArray(report.errors) && report.errors.length > 0
+        ? `<div class="err-box"><h3>${escapeHtmlWeb(lbl.errorsHeading)} (${report.errors.length})</h3><ul>${report.errors.map((e) => `<li>${escapeHtmlWeb(e)}</li>`).join('')}</ul></div>`
+        : '';
+    const verifyCards =
+      report.verifiedFiles != null || report.verificationFailures != null
+        ? `<div class="card ok"><div class="val">${report.verifiedFiles ?? 0}</div><div class="lbl">${escapeHtmlWeb(lbl.verifiedFiles)}</div></div><div class="card ${(report.verificationFailures ?? 0) > 0 ? 'warn' : ''}"><div class="val">${report.verificationFailures ?? 0}</div><div class="lbl">${escapeHtmlWeb(lbl.verifyFailures)}</div></div>`
+        : '';
+    execSection = `<section class="panel"><h2>${escapeHtmlWeb(lbl.executionHeading)}</h2><div class="cards"><div class="card ok"><div class="val">${report.copiedFiles}</div><div class="lbl">${escapeHtmlWeb(lbl.copiedFiles)}</div></div><div class="card del"><div class="val">${report.deletedItems}</div><div class="lbl">${escapeHtmlWeb(lbl.deletedItems)}</div></div><div class="card"><div class="val">${report.skippedItems}</div><div class="lbl">${escapeHtmlWeb(lbl.skippedItems)}</div></div><div class="card"><div class="val">${escapeHtmlWeb(formatBytesCompactWeb(report.bytesTransferred))}</div><div class="lbl">${escapeHtmlWeb(lbl.bytesTransferred)}</div></div>${verifyCards}</div>${errorsList}</section>`;
+  }
+
+  const items = Array.isArray(plan.items) ? plan.items : [];
+  const itemsBody =
+    items.length > 0
+      ? items
+          .map(
+            (it) =>
+              `<tr class="act-${escapeHtmlWeb(it.action)}"><td class="mono">${escapeHtmlWeb(it.relPath)}</td><td><span class="pill pill-${escapeHtmlWeb(it.action)}">${escapeHtmlWeb(it.action)}</span></td><td>${escapeHtmlWeb(it.enabled ? lbl.yes : lbl.no)}</td><td>${escapeHtmlWeb(formatBytesCompactWeb(it.size))}</td><td>${escapeHtmlWeb(it.reason)}</td></tr>`,
+          )
+          .join('\n')
+      : `<tr><td colspan="5" class="empty">${escapeHtmlWeb(lbl.noItems)}</td></tr>`;
+
+  return `<!DOCTYPE html>
+<html lang="${resolved.htmlLang}" dir="${resolved.htmlDir}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtmlWeb(lbl.title)}</title>
+<style>
+:root{--bg:#f8fafc;--card:#ffffff;--ink:#0f172a;--muted:#64748b;--border:#e2e8f0;--ok-bg:#dcfce7;--ok-ink:#166534;--del-bg:#fee2e2;--del-ink:#991b1b;--warn-bg:#fef3c7;--warn-ink:#92400e;--info-bg:#dbeafe;--info-ink:#1e40af}
+@media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#181b22;--ink:#e2e8f0;--muted:#94a3b8;--border:#2b3040;--ok-bg:rgba(34,197,94,.2);--ok-ink:#86efac;--del-bg:rgba(239,68,68,.2);--del-ink:#fca5a5;--warn-bg:rgba(245,158,11,.2);--warn-ink:#fcd34d;--info-bg:rgba(59,130,246,.2);--info-ink:#93c5fd}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.5}
+.wrap{max-width:1200px;margin:0 auto}
+header,.panel{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px 22px;margin-bottom:16px}
+.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+h1{margin:0;font-size:20px}
+h2{margin:0 0 12px 0;font-size:16px}
+.mode{padding:4px 12px;border-radius:999px;font-size:12px;font-weight:700;background:var(--info-bg);color:var(--info-ink)}
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:6px 16px;font-size:13px;color:var(--muted);margin-bottom:14px}
+.meta strong{color:var(--ink)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.card{padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)}
+.card .val{font-size:18px;font-weight:700}
+.card .lbl{font-size:12px;color:var(--muted)}
+.card.ok .val{color:var(--ok-ink)}
+.card.del .val{color:var(--del-ink)}
+.card.warn .val{color:var(--warn-ink)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{border:1px solid var(--border);padding:6px 9px;text-align:left;vertical-align:top;word-break:break-word}
+th{background:var(--bg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:600}
+.pill-copyLeftToRight,.pill-copyRightToLeft{background:var(--ok-bg);color:var(--ok-ink)}
+.pill-deleteLeft,.pill-deleteRight{background:var(--del-bg);color:var(--del-ink)}
+.pill-conflict{background:var(--warn-bg);color:var(--warn-ink)}
+.pill-skip{background:var(--bg);color:var(--muted)}
+.empty{text-align:center;color:var(--muted);padding:18px}
+.err-box{margin-top:12px;padding:12px 14px;border:1px solid var(--del-ink);border-radius:8px;background:var(--del-bg);color:var(--del-ink)}
+.err-box h3{margin:0 0 6px 0;font-size:13.5px}
+.err-box ul{margin:0;padding-left:20px;font-size:12.5px}
+@media print{body{background:#fff;color:#000;padding:0}header,.panel{border-color:#cbd5e1}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="top">
+      <h1>${escapeHtmlWeb(lbl.title)}</h1>
+      <span class="mode">${escapeHtmlWeb(modeLabel)}</span>
+    </div>
+    <div class="meta">
+      <div><strong>${escapeHtmlWeb(lbl.preset)}:</strong> ${escapeHtmlWeb(presetText)}</div>
+      <div><strong>${escapeHtmlWeb(lbl.leftRoot)}:</strong> ${escapeHtmlWeb(plan.leftRoot)}</div>
+      <div><strong>${escapeHtmlWeb(lbl.rightRoot)}:</strong> ${escapeHtmlWeb(plan.rightRoot)}</div>
+    </div>
+    <div class="cards">
+      <div class="card ok"><div class="val">${plan.copyToRightCount}</div><div class="lbl">${escapeHtmlWeb(lbl.copyL2R)}</div></div>
+      <div class="card ok"><div class="val">${plan.copyToLeftCount}</div><div class="lbl">${escapeHtmlWeb(lbl.copyR2L)}</div></div>
+      <div class="card del"><div class="val">${plan.deleteLeftCount}</div><div class="lbl">${escapeHtmlWeb(lbl.deleteLeft)}</div></div>
+      <div class="card del"><div class="val">${plan.deleteRightCount}</div><div class="lbl">${escapeHtmlWeb(lbl.deleteRight)}</div></div>
+      <div class="card ${plan.conflictCount > 0 ? 'warn' : ''}"><div class="val">${plan.conflictCount}</div><div class="lbl">${escapeHtmlWeb(lbl.conflicts)}</div></div>
+      <div class="card"><div class="val">${escapeHtmlWeb(formatBytesCompactWeb(plan.totalTransferBytes))}</div><div class="lbl">${escapeHtmlWeb(lbl.transferSize)}</div></div>
+    </div>
+  </header>
+  ${execSection}
+  <section class="panel">
+    <h2>${escapeHtmlWeb(lbl.itemsHeading)} (${items.length})</h2>
+    <table>
+      <thead><tr><th>${escapeHtmlWeb(lbl.colPath)}</th><th>${escapeHtmlWeb(lbl.colAction)}</th><th>${escapeHtmlWeb(lbl.colEnabled)}</th><th>${escapeHtmlWeb(lbl.colSize)}</th><th>${escapeHtmlWeb(lbl.colReason)}</th></tr></thead>
+      <tbody>
+${itemsBody}
+      </tbody>
+    </table>
+  </section>
+</div>
+</body>
+</html>`;
+}
+
 
 

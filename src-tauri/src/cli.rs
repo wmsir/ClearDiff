@@ -27,23 +27,28 @@ use cleardiff_core::{
 };
 use cleardiff_diff::{
     apply_patch_text, apply_patch_to_directory, compare_semantic, diff_texts,
-    export_text_diff_html, export_unified_patch, merge_three_way, merge_three_way_structured,
-    DiffAlgorithmKind, DiffRowKind, DirectoryPatchAction, MergeHunkKind, PatchApplyOptions,
-    SemanticChangeKind, StructuredFormat, TextDiffOptions, WhitespaceRule,
+    export_document_redline_html_localized, export_text_diff_html, export_unified_patch,
+    merge_three_way, merge_three_way_structured, DiffAlgorithmKind, DiffRowKind,
+    DirectoryPatchAction, MergeHunkKind, PatchApplyOptions, SemanticChangeKind, StructuredFormat,
+    TextDiffOptions, WhitespaceRule,
 };
 use cleardiff_fs::{
     compare_folders, compare_folders_three_way, execute_folder_merge_with_options,
-    execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html,
-    export_linked_folder_html_report, list_portable_devices, plan_folder_sync,
-    save_folder_snapshot, AlignmentOverrideRule, CompareCriteria, FolderCompareOptions,
-    FolderCompareResult, FolderDiffStatus, FolderMergeAction, SyncActionKind, SyncPreset,
+    execute_folder_sync_with_config, export_folder_diff_csv, export_folder_diff_html,
+    export_linked_folder_html_report, export_sync_plan_html_localized, list_portable_devices,
+    plan_folder_sync, save_folder_snapshot, AlignmentOverrideRule, CompareCriteria,
+    FolderCompareOptions, FolderCompareResult, FolderDiffStatus, FolderMergeAction, SyncActionKind,
+    SyncExecutionReport, SyncOptions, SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
     REF_WORKING_TREE,
 };
 use cleardiff_hex::scan_hex_diff;
-use cleardiff_media::{compare_file_info, compare_images, is_version_or_audio_path};
+use cleardiff_media::{
+    compare_file_info, compare_image_metadata, compare_images, export_image_diff_html_localized,
+    is_version_or_audio_path,
+};
 use cleardiff_remote::{
     compare_sides_with_remote_cancellable, execute_remote_folder_sync, is_remote_uri,
     parse_remote_uri, plan_remote_folder_sync, read_remote_file, RemoteFolderSyncOptions,
@@ -52,7 +57,7 @@ use cleardiff_remote::{
 use cleardiff_table::{
     compare_table_files, export_table_diff_csv, export_table_diff_html, TableCompareOptions,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const EXIT_IDENTICAL: i32 = 0;
 pub const EXIT_DIFFERENT: i32 = 1;
@@ -127,6 +132,7 @@ impl CliKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportFormat {
     Html,
+    Redline,
     Patch,
     Csv,
     Json,
@@ -138,13 +144,14 @@ impl ReportFormat {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "html" | "htm" => Ok(Self::Html),
+            "redline" | "redline-html" => Ok(Self::Redline),
             "patch" | "diff" | "txt" => Ok(Self::Patch),
             "csv" => Ok(Self::Csv),
             "json" => Ok(Self::Json),
             "junit" | "junit-xml" | "xml" => Ok(Self::Junit),
             "sarif" | "sarif-json" => Ok(Self::Sarif),
             other => Err(format!(
-                "unsupported --format '{other}' (expected html|patch|csv|json|junit|sarif)"
+                "unsupported --format '{other}' (expected html|redline|patch|csv|json|junit|sarif)"
             )),
         }
     }
@@ -450,8 +457,16 @@ pub struct CliOptions {
     pub ignore_folder_structure: bool,
     /// Compare file extended attributes / NTFS ADS during folder compare (`--compare-xattr`).
     pub compare_xattr: bool,
+    /// Ignore ±1 hour DST timestamp shifts during folder compare (`--ignore-dst`).
+    pub ignore_dst_one_hour: bool,
+    /// Timezone hour offset applied to left folder timestamps (`--tz-offset <hours>`, `-24..=24`).
+    pub timezone_offset_hours: i32,
+    /// Compute post-copy SHA-256 verification during folder sync (`--verify-copy`).
+    pub verify_after_copy: bool,
     /// Sort table rows deterministically before diffing (`--sort-before-compare`).
     pub sort_before_compare: bool,
+    /// Fixed column character widths for table compare (`--fixed-widths <w1,w2,...>`).
+    pub fixed_widths: Vec<usize>,
     /// Export linked drill-down HTML report bundle for folder compare (`--linked-html <out.html>`).
     pub linked_html: Option<String>,
     /// Headless patch apply (`--apply-patch` `<patchFile>` `<targetFile>`).
@@ -594,6 +609,39 @@ fn parse_alignment_override(raw: &str) -> Result<AlignmentOverrideRule, String> 
     })
 }
 
+fn parse_tz_offset_hours(raw: &str) -> Result<i32, String> {
+    let hours = raw
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| format!("invalid --tz-offset '{raw}' (expected integer hours -24..=24)"))?;
+    if !(-24..=24).contains(&hours) {
+        return Err(format!(
+            "invalid --tz-offset '{raw}' (expected integer hours in -24..=24)"
+        ));
+    }
+    Ok(hours)
+}
+
+fn parse_fixed_widths(raw: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in split_list(raw) {
+        let w = part
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --fixed-widths value '{part}'"))?;
+        if w == 0 {
+            return Err(format!(
+                "invalid --fixed-widths value '{part}' (widths must be positive integers)"
+            ));
+        }
+        out.push(w);
+    }
+    if out.is_empty() {
+        return Err("--fixed-widths requires at least one positive width (e.g. 10,20,15)".into());
+    }
+    Ok(out)
+}
+
 /// Parses headless arguments (excluding argv[0]).
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
@@ -647,7 +695,17 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--ignore-folder-structure" => opts.ignore_folder_structure = true,
             "--compare-xattr" => opts.compare_xattr = true,
+            "--ignore-dst" => opts.ignore_dst_one_hour = true,
+            "--tz-offset" => {
+                let raw_tz = take_value("--tz-offset")?;
+                opts.timezone_offset_hours = parse_tz_offset_hours(&raw_tz)?;
+            }
+            "--verify-copy" => opts.verify_after_copy = true,
             "--sort-before-compare" => opts.sort_before_compare = true,
+            "--fixed-widths" => {
+                let raw_fw = take_value("--fixed-widths")?;
+                opts.fixed_widths.extend(parse_fixed_widths(&raw_fw)?);
+            }
             "--linked-html" => opts.linked_html = Some(take_value("--linked-html")?),
             "--apply-patch" => opts.apply_patch = true,
             "--output" => opts.output = Some(take_value("--output")?),
@@ -727,6 +785,9 @@ fn parse_rules(raw: &[String]) -> Result<Rules, String> {
             "strict-eol" => rules.text.ignore_line_endings = false,
             "ignore-comments" => rules.text.ignore_comments = true,
             "ignore-numbers" => rules.text.ignore_numbers = true,
+            "ignore-strings" => rules.text.ignore_strings = true,
+            "ignore-keywords" => rules.text.ignore_keywords = true,
+            "ignore-identifiers" => rules.text.ignore_identifiers = true,
             "patience" => rules.text.algorithm = DiffAlgorithmKind::Patience,
             "histogram" => rules.text.algorithm = DiffAlgorithmKind::Histogram,
             "myers" => rules.text.algorithm = DiffAlgorithmKind::Myers,
@@ -1106,6 +1167,12 @@ fn run_text_or_document(
             right_label,
             &diff,
         )),
+        Some(ReportFormat::Redline) => Some(export_document_redline_html_localized(
+            left_label,
+            right_label,
+            &diff,
+            "en",
+        )),
         Some(ReportFormat::Patch) => Some(export_unified_patch(left_label, right_label, &l, &r, 3)),
         Some(ReportFormat::Csv) => {
             let mut out = csv_row(&[
@@ -1213,7 +1280,10 @@ fn format_folder_compare_outcome(
         }
     }
     let report = match format {
-        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        None
+        | Some(ReportFormat::Redline | ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => {
+            None
+        }
         Some(ReportFormat::Html) => Some(export_folder_diff_html(
             &format!("ClearDiff Folder Report: {left_label} ⇄ {right_label}"),
             result,
@@ -1286,6 +1356,8 @@ fn build_folder_compare_options(
         alignment_overrides: opts_cli.alignment_overrides.clone(),
         ignore_folder_structure: opts_cli.ignore_folder_structure,
         compare_extended_attrs: opts_cli.compare_xattr,
+        ignore_dst_one_hour: opts_cli.ignore_dst_one_hour,
+        timezone_offset_hours: opts_cli.timezone_offset_hours,
         ..Default::default()
     };
     if let Some(c) = rules.criteria {
@@ -1320,6 +1392,7 @@ fn is_binary_spreadsheet(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_table(
     left: &Path,
     right: &Path,
@@ -1327,6 +1400,7 @@ fn run_table(
     right_label: &str,
     rules: &Rules,
     sort_before_compare: bool,
+    fixed_widths: &[usize],
     format: Option<ReportFormat>,
 ) -> Result<CompareRunOutput, String> {
     let opts = TableCompareOptions {
@@ -1335,6 +1409,7 @@ fn run_table(
         numeric_tolerance: rules.tolerance,
         key_columns: rules.key_columns.clone(),
         sort_before_compare,
+        fixed_widths: fixed_widths.to_vec(),
         ..Default::default()
     };
     let result = compare_table_files(left, right, &opts).map_err(|e| e.to_string())?;
@@ -1379,6 +1454,9 @@ fn run_table(
     }
     let report = match format {
         None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Redline) => {
+            return Err("--format redline is only supported for text and document comparisons".into());
+        }
         Some(ReportFormat::Csv) => Some(export_table_diff_csv(&result, true)),
         Some(ReportFormat::Html) => {
             Some(export_table_diff_html(&result, left_label, right_label, true))
@@ -1451,6 +1529,9 @@ fn run_hex(
     }
     let report = match format {
         None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Redline) => {
+            return Err("--format redline is only supported for text and document comparisons".into());
+        }
         Some(ReportFormat::Csv) => {
             let mut out = csv_row(&["offset_hex".into(), "offset".into(), "length".into()]);
             for r in &rows {
@@ -1524,6 +1605,9 @@ fn run_picture(
     }
     let report = match format {
         None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Redline) => {
+            return Err("--format redline is only supported for text and document comparisons".into());
+        }
         Some(ReportFormat::Csv) => {
             let mut out = csv_row(&[
                 "left".into(),
@@ -1548,20 +1632,12 @@ fn run_picture(
             Some(out)
         }
         Some(ReportFormat::Html) => {
-            let mut html = simple_html(
-                &format!("ClearDiff Picture Report: {left_label} ⇄ {right_label}"),
-                &summary,
-                &["Left", "Right"],
-                &[vec![res.left.sha256.clone(), res.right.sha256.clone()]],
-            );
-            let imgs = format!(
-                "<div style=\"display:flex;gap:12px;margin-top:14px\"><img alt=\"left\" style=\"max-width:32%\" src=\"{}\"><img alt=\"right\" style=\"max-width:32%\" src=\"{}\"><img alt=\"diff\" style=\"max-width:32%\" src=\"{}\"></div></body>",
-                esc(&res.left.data_url),
-                esc(&res.right.data_url),
-                esc(&res.diff_data_url)
-            );
-            html = html.replacen("</body>", &imgs, 1);
-            Some(html)
+            let metadata = compare_image_metadata(left, right).ok();
+            Some(export_image_diff_html_localized(
+                &res,
+                metadata.as_ref(),
+                "en",
+            ))
         }
         Some(ReportFormat::Patch) => {
             return Err(
@@ -1650,6 +1726,9 @@ fn run_git(
     }
     let report = match format {
         None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Redline) => {
+            return Err("--format redline is only supported for text and document comparisons".into());
+        }
         Some(ReportFormat::Html) => Some(export_git_diff_html(repo, &result)),
         Some(ReportFormat::Patch) => Some(
             export_git_diff_patch(repo, &result.left_ref, &result.right_ref)
@@ -1788,6 +1867,9 @@ fn run_registry(
         .collect();
     let report = match format {
         None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Redline) => {
+            return Err("--format redline is only supported for text and document comparisons".into());
+        }
         Some(ReportFormat::Html) => Some(simple_html(
             &format!("ClearDiff Registry Report: {left_label} ⇄ {right_label}"),
             &summary,
@@ -1985,16 +2067,34 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             report: None,
         });
     }
-    let exec = execute_folder_sync_with_options(&left, &right, &plan.items, perm)
+    let sync_opts = SyncOptions {
+        permanent_delete: perm,
+        backup_dir: None,
+        sync_permissions: false,
+        verify_after_copy: opts.verify_after_copy,
+    };
+    let exec = execute_folder_sync_with_config(&left, &right, &plan.items, &sync_opts)
         .map_err(|e| e.to_string())?;
-    if !exec.errors.is_empty() {
+    if !exec.errors.is_empty() || exec.verification_failures > 0 {
+        let mut reasons = exec.errors.clone();
+        if exec.verification_failures > 0 {
+            reasons.push(format!(
+                "{} file(s) failed post-copy SHA-256 verification",
+                exec.verification_failures
+            ));
+        }
         return Err(format!(
             "sync completed with errors: {}",
-            exec.errors.join("; ")
+            reasons.join("; ")
         ));
     }
+    let verify_suffix = if opts.verify_after_copy {
+        format!(", verified {}", exec.verified_files)
+    } else {
+        String::new()
+    };
     let summary = format!(
-        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}",
+        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}{verify_suffix}",
         exec.copied_files,
         exec.bytes_transferred,
         exec.deleted_items,
@@ -2609,6 +2709,9 @@ fn run_file_info(
     }
     let report = match format {
         None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Redline) => {
+            return Err("--format redline is only supported for text and document comparisons".into());
+        }
         Some(ReportFormat::Csv) => {
             let mut csv = String::from("Group,Field,Status,Left,Right\n");
             for r in &cmp.rows {
@@ -2753,53 +2856,74 @@ fn tokenize_script_line(line: &str, script_args: &[String]) -> Vec<String> {
     tokens
 }
 
-/// Runs a ClearDiff automation batch script (`--script <file>` or `@<file> [args...]`).
-///
-/// Supported directives (one per line, `#` comments, `%1`..`%9` argument substitution):
-/// - `criteria <binary|timestamp|crc32|sha256|rules>`
-/// - `filter "<include/exclude masks separated by ; or ,; prefix - to exclude>"`
-/// - `rules <r1,r2,...>`
-/// - `load "<left>" "<right>"` or `load "<left>" "<base>" "<right>"`
-/// - `sync <update-lr|update-rl|mirror-lr|mirror-rl|two-way> [dry-run]`
-/// - `merge "<output>" [conflict=<markers|ours|theirs|fail>] [dry-run]`
-/// - `report "<output.(html|patch|csv)>" [kind=<text|folder|table|hex|picture|document|version>]`
-/// - `snapshot <left|right> "<output.cdsnap>"`
-/// - `log "<logfile>"`
-pub fn run_batch_script(
-    script_path: &Path,
-    script_args: &[String],
-    global_dry_run: bool,
-) -> Result<HeadlessOutcome, String> {
-    let raw = read_text(script_path)?;
+/// Structured execution result for ClearDiff automation batch scripts,
+/// shared between headless CLI `--script` and the desktop `run_batch_script_cmd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchScriptRunResult {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub executed_steps: usize,
+    pub logs: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn parse_script_bool(raw: &str, directive: &str, line_no: usize) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        other => Err(format!(
+            "script line {line_no}: {directive} expects <on|off>, got '{other}'"
+        )),
+    }
+}
+
+fn execute_batch_script_text_inner(
+    script_text: &str,
+    args: &[String],
+    force_dry_run: bool,
+) -> (BatchScriptRunResult, Option<String>) {
     let mut left_path: Option<String> = None;
     let mut base_path: Option<String> = None;
     let mut right_path: Option<String> = None;
     let mut rules: Vec<String> = Vec::new();
     let mut include: Vec<String> = Vec::new();
     let mut exclude: Vec<String> = Vec::new();
+    let mut fixed_widths: Vec<usize> = Vec::new();
+    let mut ignore_dst_one_hour = false;
+    let mut timezone_offset_hours = 0i32;
+    let mut verify_after_copy = false;
     let mut log_file: Option<PathBuf> = None;
     let mut logs: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     let mut all_identical = true;
-    let mut executed_ops = 0usize;
+    let mut executed_steps = 0usize;
     let mut last_report: Option<String> = None;
+    let mut last_sync_plan: Option<SyncPlan> = None;
+    let mut last_sync_report: Option<SyncExecutionReport> = None;
+    let mut last_sync_pair: Option<(String, String)> = None;
 
-    for (line_idx, raw_line) in raw.lines().enumerate() {
+    for (line_idx, raw_line) in script_text.lines().enumerate() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
-        let tokens = tokenize_script_line(trimmed, script_args);
+        let tokens = tokenize_script_line(trimmed, args);
         if tokens.is_empty() {
             continue;
         }
         let cmd = tokens[0].to_ascii_lowercase();
         let line_no = line_idx + 1;
-        match cmd.as_str() {
+
+        let step_res: Result<(), String> = (|| match cmd.as_str() {
             "log" => {
                 let p = tokens
                     .get(1)
                     .ok_or_else(|| format!("script line {line_no}: log requires <path>"))?;
-                log_file = Some(resolve_cli_path(p)?);
+                let resolved = resolve_cli_path(p)?;
+                logs.push(format!("line {line_no}: log {}", display(&resolved)));
+                log_file = Some(resolved);
+                Ok(())
             }
             "criteria" => {
                 let c = tokens
@@ -2807,12 +2931,52 @@ pub fn run_batch_script(
                     .ok_or_else(|| format!("script line {line_no}: criteria requires a mode"))?;
                 rules.push(c.clone());
                 logs.push(format!("line {line_no}: criteria {c}"));
+                Ok(())
             }
             "rules" => {
                 for tok in &tokens[1..] {
                     rules.extend(split_list(tok));
                 }
                 logs.push(format!("line {line_no}: rules updated"));
+                Ok(())
+            }
+            "fixed-widths" => {
+                let raw_fw = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: fixed-widths requires <w1,w2,...>")
+                })?;
+                fixed_widths = parse_fixed_widths(raw_fw)?;
+                logs.push(format!("line {line_no}: fixed-widths {:?}", fixed_widths));
+                Ok(())
+            }
+            "ignore-dst" => {
+                let raw_flag = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: ignore-dst requires <on|off>")
+                })?;
+                ignore_dst_one_hour = parse_script_bool(raw_flag, "ignore-dst", line_no)?;
+                logs.push(format!(
+                    "line {line_no}: ignore-dst {}",
+                    if ignore_dst_one_hour { "on" } else { "off" }
+                ));
+                Ok(())
+            }
+            "tz-offset" => {
+                let raw_tz = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: tz-offset requires <hours>")
+                })?;
+                timezone_offset_hours = parse_tz_offset_hours(raw_tz)?;
+                logs.push(format!("line {line_no}: tz-offset {timezone_offset_hours}"));
+                Ok(())
+            }
+            "verify-copy" => {
+                let raw_flag = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: verify-copy requires <on|off>")
+                })?;
+                verify_after_copy = parse_script_bool(raw_flag, "verify-copy", line_no)?;
+                logs.push(format!(
+                    "line {line_no}: verify-copy {}",
+                    if verify_after_copy { "on" } else { "off" }
+                ));
+                Ok(())
             }
             "filter" => {
                 include.clear();
@@ -2832,6 +2996,7 @@ pub fn run_batch_script(
                     "line {line_no}: filter include={:?} exclude={:?}",
                     include, exclude
                 ));
+                Ok(())
             }
             "load" => {
                 if tokens.len() == 3 {
@@ -2847,33 +3012,127 @@ pub fn run_batch_script(
                         "script line {line_no}: load expects <left> <right> or <left> <base> <right>"
                     ));
                 }
+                last_sync_plan = None;
+                last_sync_report = None;
+                last_sync_pair = None;
                 logs.push(format!("line {line_no}: load {:?}", &tokens[1..]));
+                Ok(())
             }
             "sync" => {
-                let preset = tokens
+                let preset_raw = tokens
                     .get(1)
                     .ok_or_else(|| format!("script line {line_no}: sync requires preset"))?;
                 let (Some(l), Some(r)) = (&left_path, &right_path) else {
                     return Err(format!("script line {line_no}: sync called before load"));
                 };
-                let dry = global_dry_run
+                let dry = force_dry_run
                     || tokens[2..]
                         .iter()
                         .any(|t| t.eq_ignore_ascii_case("dry-run") || t == "--dry-run");
-                let out = run_headless_sync(&CliOptions {
-                    sync_preset: Some(preset.clone()),
+                let sync_cli = CliOptions {
+                    sync_preset: Some(preset_raw.clone()),
                     rules: rules.clone(),
                     include: include.clone(),
                     exclude: exclude.clone(),
+                    ignore_dst_one_hour,
+                    timezone_offset_hours,
+                    verify_after_copy,
                     dry_run: dry,
                     positional: vec![l.clone(), r.clone()],
                     ..Default::default()
-                })?;
+                };
+                if !is_remote_uri(l) && !is_remote_uri(r) {
+                    let preset = parse_sync_preset(preset_raw)?;
+                    let parsed_rules = parse_rules(&sync_cli.rules)?;
+                    let cmp_opts = build_folder_compare_options(&parsed_rules, &sync_cli);
+                    let lp = resolve_cli_path(l)?;
+                    let rp = resolve_cli_path(r)?;
+                    if !lp.is_dir() || !rp.is_dir() {
+                        return Err("--sync requires two existing directory paths".into());
+                    }
+                    let cmp = compare_folders(&lp, &rp, &cmp_opts).map_err(|e| e.to_string())?;
+                    let plan = plan_folder_sync(&cmp, preset);
+                    let actionable = plan.items.iter().filter(|i| i.enabled).count();
+                    if dry {
+                        let summary = format!(
+                            "[sync dry-run] {} planned action(s): {} copy L->R, {} copy R->L, {} del L, {} del R, {} conflict(s)",
+                            actionable,
+                            plan.copy_to_right_count,
+                            plan.copy_to_left_count,
+                            plan.delete_left_count,
+                            plan.delete_right_count,
+                            plan.conflict_count
+                        );
+                        if !(actionable == 0 && plan.conflict_count == 0) {
+                            all_identical = false;
+                        }
+                        last_sync_plan = Some(plan);
+                        last_sync_report = None;
+                        last_sync_pair = Some((l.clone(), r.clone()));
+                        executed_steps += 1;
+                        logs.push(format!("line {line_no}: {summary}"));
+                        return Ok(());
+                    }
+                    let policy = load_enterprise_policy();
+                    let perm = sync_cli.permanent_delete && !policy.disable_permanent_delete;
+                    let sync_opts = SyncOptions {
+                        permanent_delete: perm,
+                        backup_dir: None,
+                        sync_permissions: false,
+                        verify_after_copy,
+                    };
+                    let exec =
+                        execute_folder_sync_with_config(&lp, &rp, &plan.items, &sync_opts)
+                            .map_err(|e| e.to_string())?;
+                    let has_err = !exec.errors.is_empty() || exec.verification_failures > 0;
+                    let verify_suffix = if verify_after_copy {
+                        format!(
+                            ", verified {}, verify_failures {}",
+                            exec.verified_files, exec.verification_failures
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let summary = format!(
+                        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}{verify_suffix}",
+                        exec.copied_files,
+                        exec.bytes_transferred,
+                        exec.deleted_items,
+                        exec.skipped_items,
+                        plan.conflict_count
+                    );
+                    if plan.conflict_count > 0 {
+                        all_identical = false;
+                    }
+                    let err_detail = if has_err {
+                        let mut reasons = exec.errors.clone();
+                        if exec.verification_failures > 0 {
+                            reasons.push(format!(
+                                "{} file(s) failed post-copy SHA-256 verification",
+                                exec.verification_failures
+                            ));
+                        }
+                        Some(format!("sync completed with errors: {}", reasons.join("; ")))
+                    } else {
+                        None
+                    };
+                    last_sync_plan = Some(plan);
+                    last_sync_report = Some(exec);
+                    last_sync_pair = Some((l.clone(), r.clone()));
+                    executed_steps += 1;
+                    logs.push(format!("line {line_no}: {summary}"));
+                    if let Some(msg) = err_detail {
+                        return Err(msg);
+                    }
+                    return Ok(());
+                }
+                let out = run_headless_sync(&sync_cli)?;
                 if !out.identical {
                     all_identical = false;
                 }
-                executed_ops += 1;
+                executed_steps += 1;
                 logs.push(format!("line {line_no}: {}", out.summary));
+                Ok(())
             }
             "merge" => {
                 let output = tokens
@@ -2885,7 +3144,7 @@ pub fn run_batch_script(
                     ));
                 };
                 let mut policy = None;
-                let mut dry = global_dry_run;
+                let mut dry = force_dry_run;
                 for t in &tokens[2..] {
                     if let Some(p) = t.strip_prefix("conflict=") {
                         policy = Some(p.to_string());
@@ -2900,6 +3159,8 @@ pub fn run_batch_script(
                     rules: rules.clone(),
                     include: include.clone(),
                     exclude: exclude.clone(),
+                    ignore_dst_one_hour,
+                    timezone_offset_hours,
                     dry_run: dry,
                     positional: vec![l.clone(), b.clone(), r.clone()],
                     ..Default::default()
@@ -2908,8 +3169,9 @@ pub fn run_batch_script(
                     all_identical = false;
                 }
                 last_report = out.report.clone();
-                executed_ops += 1;
+                executed_steps += 1;
                 logs.push(format!("line {line_no}: {}", out.summary));
+                Ok(())
             }
             "report" => {
                 let output = tokens
@@ -2921,12 +3183,19 @@ pub fn run_batch_script(
                 let kind = tokens[2..]
                     .iter()
                     .find_map(|t| t.strip_prefix("kind=").map(String::from));
+                let format = tokens[2..]
+                    .iter()
+                    .find_map(|t| t.strip_prefix("format=").map(String::from));
                 let out = run_compare(&CliOptions {
                     report: Some(output.clone()),
+                    format,
                     kind,
                     rules: rules.clone(),
                     include: include.clone(),
                     exclude: exclude.clone(),
+                    ignore_dst_one_hour,
+                    timezone_offset_hours,
+                    fixed_widths: fixed_widths.clone(),
                     positional: vec![l.clone(), r.clone()],
                     ..Default::default()
                 })?;
@@ -2934,16 +3203,161 @@ pub fn run_batch_script(
                     all_identical = false;
                 }
                 last_report = out.report.clone();
-                executed_ops += 1;
+                executed_steps += 1;
                 logs.push(format!("line {line_no}: {}", out.summary));
+                Ok(())
+            }
+            "redline-report" => {
+                let output = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: redline-report requires <out.html>")
+                })?;
+                let (Some(l), Some(r)) = (&left_path, &right_path) else {
+                    return Err(format!(
+                        "script line {line_no}: redline-report called before load"
+                    ));
+                };
+                let locale = tokens[2..]
+                    .iter()
+                    .find_map(|t| t.strip_prefix("locale="))
+                    .unwrap_or("en");
+                let parsed_rules = parse_rules(&rules)?;
+                let lp = resolve_cli_path(l)?;
+                let rp = resolve_cli_path(r)?;
+                if !lp.is_file() || !rp.is_file() {
+                    return Err(format!(
+                        "script line {line_no}: redline-report requires two existing files"
+                    ));
+                }
+                let l_txt = read_text(&lp)?;
+                let r_txt = read_text(&rp)?;
+                let diff = diff_texts(&l_txt, &r_txt, &parsed_rules.text);
+                let s = &diff.stats;
+                let identical = s.changed_lines + s.left_only_lines + s.right_only_lines == 0;
+                let html = export_document_redline_html_localized(
+                    &display(&lp),
+                    &display(&rp),
+                    &diff,
+                    locale,
+                );
+                let out_path = resolve_cli_path(output)?;
+                atomic_write_bytes(&out_path, html.as_bytes())
+                    .map_err(|e| format!("{output}: {e}"))?;
+                if !identical {
+                    all_identical = false;
+                }
+                let out_disp = display(&out_path);
+                last_report = Some(out_disp.clone());
+                executed_steps += 1;
+                logs.push(format!(
+                    "line {line_no}: [redline-report] {} hunk(s), {} changed, {} left-only, {} right-only -> {out_disp}",
+                    s.total_hunks, s.changed_lines, s.left_only_lines, s.right_only_lines
+                ));
+                Ok(())
+            }
+            "sync-report" => {
+                let output = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: sync-report requires <out.html>")
+                })?;
+                let (Some(l), Some(r)) = (&left_path, &right_path) else {
+                    return Err(format!(
+                        "script line {line_no}: sync-report called before load"
+                    ));
+                };
+                let preset_override = tokens[2..]
+                    .iter()
+                    .find_map(|t| t.strip_prefix("preset="));
+                let locale = tokens[2..]
+                    .iter()
+                    .find_map(|t| t.strip_prefix("locale="))
+                    .unwrap_or("en");
+                let can_reuse = preset_override.is_none()
+                    && last_sync_plan.is_some()
+                    && last_sync_pair
+                        .as_ref()
+                        .is_some_and(|(pl, pr)| pl == l && pr == r);
+                let (plan_owned, report_ref): (SyncPlan, Option<&SyncExecutionReport>) =
+                    if can_reuse {
+                        (
+                            last_sync_plan.clone().expect("checked is_some"),
+                            last_sync_report.as_ref(),
+                        )
+                    } else {
+                        let preset = parse_sync_preset(preset_override.unwrap_or("update-lr"))?;
+                        let sync_cli = CliOptions {
+                            rules: rules.clone(),
+                            include: include.clone(),
+                            exclude: exclude.clone(),
+                            ignore_dst_one_hour,
+                            timezone_offset_hours,
+                            ..Default::default()
+                        };
+                        let parsed_rules = parse_rules(&sync_cli.rules)?;
+                        let cmp_opts = build_folder_compare_options(&parsed_rules, &sync_cli);
+                        let lp = resolve_cli_path(l)?;
+                        let rp = resolve_cli_path(r)?;
+                        if !lp.is_dir() || !rp.is_dir() {
+                            return Err(format!(
+                                "script line {line_no}: sync-report requires two existing directory paths"
+                            ));
+                        }
+                        let cmp =
+                            compare_folders(&lp, &rp, &cmp_opts).map_err(|e| e.to_string())?;
+                        (plan_folder_sync(&cmp, preset), None)
+                    };
+                let html = export_sync_plan_html_localized(&plan_owned, report_ref, locale);
+                let out_path = resolve_cli_path(output)?;
+                atomic_write_bytes(&out_path, html.as_bytes())
+                    .map_err(|e| format!("{output}: {e}"))?;
+                let out_disp = display(&out_path);
+                last_report = Some(out_disp.clone());
+                executed_steps += 1;
+                logs.push(format!(
+                    "line {line_no}: [sync-report] {} item(s) ({}) -> {out_disp}",
+                    plan_owned.items.len(),
+                    if report_ref.is_some() {
+                        "executed"
+                    } else {
+                        "preview"
+                    }
+                ));
+                Ok(())
+            }
+            "table-report" => {
+                let output = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: table-report requires <out.html|out.csv>")
+                })?;
+                let (Some(l), Some(r)) = (&left_path, &right_path) else {
+                    return Err(format!(
+                        "script line {line_no}: table-report called before load"
+                    ));
+                };
+                let sort_before = tokens[2..]
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("sort") || t == "--sort-before-compare");
+                let out = run_compare(&CliOptions {
+                    report: Some(output.clone()),
+                    kind: Some("table".into()),
+                    rules: rules.clone(),
+                    sort_before_compare: sort_before,
+                    fixed_widths: fixed_widths.clone(),
+                    positional: vec![l.clone(), r.clone()],
+                    ..Default::default()
+                })?;
+                if !out.identical {
+                    all_identical = false;
+                }
+                last_report = out.report.clone();
+                executed_steps += 1;
+                logs.push(format!("line {line_no}: {}", out.summary));
+                Ok(())
             }
             "snapshot" => {
-                let side = tokens
-                    .get(1)
-                    .ok_or_else(|| format!("script line {line_no}: snapshot requires <left|right> <out.cdsnap>"))?;
-                let output = tokens
-                    .get(2)
-                    .ok_or_else(|| format!("script line {line_no}: snapshot requires <out.cdsnap>"))?;
+                let side = tokens.get(1).ok_or_else(|| {
+                    format!("script line {line_no}: snapshot requires <left|right> <out.cdsnap>")
+                })?;
+                let output = tokens.get(2).ok_or_else(|| {
+                    format!("script line {line_no}: snapshot requires <out.cdsnap>")
+                })?;
                 let dir = if side.eq_ignore_ascii_case("right") {
                     right_path.as_ref()
                 } else {
@@ -2956,27 +3370,100 @@ pub fn run_batch_script(
                     ..Default::default()
                 })?;
                 last_report = out.report.clone();
-                executed_ops += 1;
+                executed_steps += 1;
                 logs.push(format!("line {line_no}: {}", out.summary));
+                Ok(())
             }
-            other => {
-                return Err(format!(
-                    "script line {line_no}: unknown script directive '{other}'"
-                ));
-            }
+            other => Err(format!(
+                "script line {line_no}: unknown script directive '{other}'"
+            )),
+        })();
+
+        if let Err(err) = step_res {
+            errors.push(err);
+            break;
         }
     }
 
     if let Some(lp) = log_file {
-        let content = format!("{}\n", logs.join("\n"));
-        atomic_write_bytes(&lp, content.as_bytes())
-            .map_err(|e| format!("failed to write script log {}: {e}", display(&lp)))?;
+        let mut lines = logs.clone();
+        for e in &errors {
+            lines.push(format!("ERROR: {e}"));
+        }
+        let content = format!("{}\n", lines.join("\n"));
+        if let Err(e) = atomic_write_bytes(&lp, content.as_bytes()) {
+            errors.push(format!(
+                "failed to write script log {}: {e}",
+                display(&lp)
+            ));
+        }
     }
 
+    let ok = errors.is_empty();
+    let exit_code = if !ok {
+        EXIT_ERROR
+    } else if all_identical {
+        EXIT_IDENTICAL
+    } else {
+        EXIT_DIFFERENT
+    };
+
+    (
+        BatchScriptRunResult {
+            ok,
+            exit_code,
+            executed_steps,
+            logs,
+            errors,
+        },
+        last_report,
+    )
+}
+
+/// Executes a ClearDiff batch automation script directly from text, capturing every
+/// directive's log and error output safely instead of printing only to stdout/stderr.
+///
+/// Supported directives (one per line, `#` comments, `%1`..`%9` argument substitution):
+/// - `criteria <binary|timestamp|crc32|sha256|rules>`
+/// - `filter "<include/exclude masks separated by ; or ,; prefix - to exclude>"`
+/// - `rules <r1,r2,...>`
+/// - `fixed-widths <w1,w2,...>`
+/// - `ignore-dst <on|off>`
+/// - `tz-offset <hours>`
+/// - `verify-copy <on|off>`
+/// - `load "<left>" "<right>"` or `load "<left>" "<base>" "<right>"`
+/// - `sync <update-lr|update-rl|mirror-lr|mirror-rl|two-way> [dry-run]`
+/// - `merge "<output>" [conflict=<markers|ours|theirs|fail>] [dry-run]`
+/// - `report "<output.(html|patch|csv)>" [kind=<text|folder|table|hex|picture|document|version>] [format=<html|redline|patch|csv|json|junit|sarif>]`
+/// - `redline-report "<out.html>" [locale=<loc>]`
+/// - `sync-report "<out.html>" [preset=<preset>] [locale=<loc>]`
+/// - `table-report "<out.html|out.csv>" [sort]`
+/// - `snapshot <left|right> "<output.cdsnap>"`
+/// - `log "<logfile>"`
+pub fn execute_batch_script_text(
+    script_text: &str,
+    args: &[String],
+    force_dry_run: bool,
+) -> BatchScriptRunResult {
+    execute_batch_script_text_inner(script_text, args, force_dry_run).0
+}
+
+/// Runs a ClearDiff automation batch script (`--script <file>` or `@<file> [args...]`).
+pub fn run_batch_script(
+    script_path: &Path,
+    script_args: &[String],
+    global_dry_run: bool,
+) -> Result<HeadlessOutcome, String> {
+    let raw = read_text(script_path)?;
+    let (res, last_report) = execute_batch_script_text_inner(&raw, script_args, global_dry_run);
+    if !res.ok {
+        return Err(res.errors.join("; "));
+    }
     Ok(HeadlessOutcome {
-        identical: all_identical,
+        identical: res.exit_code == EXIT_IDENTICAL,
         summary: format!(
-            "[script] executed {executed_ops} operation(s) from {}",
+            "[script] executed {} operation(s) from {}",
+            res.executed_steps,
             display(script_path)
         ),
         report: last_report,
@@ -3067,6 +3554,9 @@ fn run_semantic(
         .collect();
     let report = match format {
         None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Redline) => {
+            return Err("--format redline is only supported for text and document comparisons".into());
+        }
         Some(ReportFormat::Html) => Some(simple_html(
             &format!("ClearDiff Semantic Report: {left_label} ⇄ {right_label}"),
             &summary,
@@ -3254,6 +3744,12 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         if opts.linked_html.is_some() && kind != CliKind::Folder {
             return Err("--linked-html is only supported for folder comparisons".into());
         }
+        if format == Some(ReportFormat::Redline) && !matches!(kind, CliKind::Text | CliKind::Document)
+        {
+            return Err(
+                "--format redline is only supported for text and document comparisons".into(),
+            );
+        }
         let out = if kind == CliKind::Folder {
             let left_src = resolve_cli_side_source(left_raw, &ws, portable, &policy)?;
             let right_src = resolve_cli_side_source(right_raw, &ws, portable, &policy)?;
@@ -3305,6 +3801,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                     right_raw,
                     &rules,
                     opts.sort_before_compare,
+                    &opts.fixed_widths,
                     format,
                 )?,
                 CliKind::Hex => {
@@ -3362,6 +3859,12 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
 
         if opts.linked_html.is_some() && kind != CliKind::Folder {
             return Err("--linked-html is only supported for folder comparisons".into());
+        }
+        if format == Some(ReportFormat::Redline) && !matches!(kind, CliKind::Text | CliKind::Document)
+        {
+            return Err(
+                "--format redline is only supported for text and document comparisons".into(),
+            );
         }
 
         if kind == CliKind::Registry {
@@ -3441,6 +3944,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                         &right_disp,
                         &rules,
                         opts.sort_before_compare,
+                        &opts.fixed_widths,
                         format,
                     )?,
                     CliKind::Hex => run_hex(&left, &right, &left_disp, &right_disp, format)?,
@@ -3521,7 +4025,11 @@ Options:
   --alignment-override <L=>R>  folder alignment rewrite pattern (repeatable, e.g. \"*.old=>*.new\")
   --ignore-folder-structure    flatten folder hierarchy and match files by basename
   --compare-xattr         compare file extended attributes / NTFS alternate data streams
+  --ignore-dst            ignore ±1 hour daylight saving time timestamp shifts in folder compare
+  --tz-offset <hours>     apply timezone hour offset (-24..=24) to left folder timestamps
+  --verify-copy           verify post-copy SHA-256 integrity during folder sync
   --sort-before-compare   deterministically sort table rows before diffing
+  --fixed-widths <w1,...> split plain-text table files using fixed character column widths
   --linked-html <out.html>     export linked drill-down folder HTML report bundle
   --rich-doc              include Office headings, styles, merged table spans & embedded media manifest
   --ocr                   enable local offline OCR fallback for scanned PDFs/images (or OCR a single file)
@@ -3529,12 +4037,13 @@ Options:
   --pdf-password <pwd>    password for decrypting encrypted PDF documents
   --rules <r1,r2,...>     ignore-case, ignore-ws, ignore-ws-change, ignore-leading-ws,
                           ignore-trailing-ws, ignore-blank-lines, ignore-comments,
-                          ignore-numbers, strict-eol, patience, histogram, unimportant=<regex>,
+                          ignore-numbers, ignore-strings, ignore-keywords, ignore-identifiers,
+                          strict-eol, patience, histogram, unimportant=<regex>,
                           folder criteria: timestamp|binary|crc32|sha256|rules,
                           table: key=<col>[+<col>], tolerance=<n>; picture: tolerance=<0-255>, ignore-alpha
   --include <globs>       folder compare/sync include masks (comma separated)
   --exclude <globs>       folder compare/sync extra exclude masks (comma separated)
-  --format <html|patch|csv|json|junit|sarif>  report format (writes to stdout if --report is omitted)
+  --format <html|redline|patch|csv|json|junit|sarif>  report format (writes to stdout if --report is omitted)
   --dry-run               simulate sync/merge/patch without modifying files on disk
   --permanent-delete      bypass Recycle Bin during --sync/--merge (blocked if enterprise policy locks it)
   --quiet, -q             print nothing (except output written to '-')
@@ -4539,6 +5048,163 @@ mod tests {
             ..Default::default()
         });
         assert!(conflict_err.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_v111_flags_rules_redline_picture_html_and_batch_script_runner() {
+        // 1. New CLI flags & rules parsing
+        let parsed = parse_args(&s(&[
+            "--format",
+            "redline",
+            "--rules",
+            "ignore-strings,ignore-keywords,ignore-identifiers",
+            "--ignore-dst",
+            "--tz-offset",
+            "-8",
+            "--verify-copy",
+            "--fixed-widths",
+            "6,12,8",
+            "a.txt",
+            "b.txt",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.format.as_deref(), Some("redline"));
+        assert!(parsed.ignore_dst_one_hour);
+        assert_eq!(parsed.timezone_offset_hours, -8);
+        assert!(parsed.verify_after_copy);
+        assert_eq!(parsed.fixed_widths, vec![6, 12, 8]);
+
+        let rules = parse_rules(&parsed.rules).unwrap();
+        assert!(rules.text.ignore_strings);
+        assert!(rules.text.ignore_keywords);
+        assert!(rules.text.ignore_identifiers);
+        assert_eq!(ReportFormat::parse("redline").unwrap(), ReportFormat::Redline);
+
+        assert!(parse_args(&s(&["--tz-offset", "30"])).is_err());
+        assert!(parse_args(&s(&["--fixed-widths", "0,5"])).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_v111_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2. --rules ignore-strings + --format redline end-to-end
+        let code_l = dir.join("code_l.js");
+        let code_r = dir.join("code_r.js");
+        std::fs::write(&code_l, "const msg = \"hello\";\nreturn 1;\n").unwrap();
+        std::fs::write(&code_r, "const msg = \"world\";\nreturn 1;\n").unwrap();
+        let redline_out = dir.join("redline.html");
+        let redline_res = run_compare(&CliOptions {
+            format: Some("redline".into()),
+            report: Some(redline_out.to_string_lossy().into_owned()),
+            rules: vec!["ignore-strings".into()],
+            positional: vec![
+                code_l.to_string_lossy().into_owned(),
+                code_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(redline_res.identical, "{}", redline_res.summary);
+        let redline_html = std::fs::read_to_string(&redline_out).unwrap();
+        assert!(redline_html.contains("ClearDiff Document Redline Report"));
+
+        // 3. --fixed-widths table compare end-to-end
+        let fw_l = dir.join("fw_l.txt");
+        let fw_r = dir.join("fw_r.txt");
+        std::fs::write(&fw_l, "ID  NAME    \n01  Alice   \n").unwrap();
+        std::fs::write(&fw_r, "ID  NAME    \n01  Bob     \n").unwrap();
+        let fw_csv = dir.join("fw.csv");
+        let fw_res = run_compare(&CliOptions {
+            kind: Some("table".into()),
+            fixed_widths: vec![4, 8],
+            report: Some(fw_csv.to_string_lossy().into_owned()),
+            positional: vec![
+                fw_l.to_string_lossy().into_owned(),
+                fw_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!fw_res.identical);
+        assert!(std::fs::read_to_string(&fw_csv).unwrap().contains("Alice"));
+
+        // 4. --kind picture --report out.html uses rich localized image HTML report with SSIM/PSNR
+        let img_l = dir.join("img_l.png");
+        let img_r = dir.join("img_r.png");
+        let mut buf_l = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 60, 255]));
+        let mut buf_r = buf_l.clone();
+        buf_l.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        buf_r.put_pixel(0, 0, image::Rgba([0, 255, 0, 255]));
+        buf_l.save(&img_l).unwrap();
+        buf_r.save(&img_r).unwrap();
+        let pic_html = dir.join("pic.html");
+        let pic_res = run_compare(&CliOptions {
+            kind: Some("picture".into()),
+            report: Some(pic_html.to_string_lossy().into_owned()),
+            positional: vec![
+                img_l.to_string_lossy().into_owned(),
+                img_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!pic_res.identical);
+        let pic_body = std::fs::read_to_string(&pic_html).unwrap();
+        assert!(pic_body.contains("ClearDiff Image Compare Report"), "{pic_body}");
+        assert!(pic_body.contains("SSIM") && pic_body.contains("PSNR"), "{pic_body}");
+
+        // 5. execute_batch_script_text covering ignore-dst, tz-offset, verify-copy,
+        //    sync, sync-report, redline-report, table-report, and error capture
+        let sl = dir.join("script_l");
+        let sr = dir.join("script_r");
+        std::fs::create_dir_all(&sl).unwrap();
+        std::fs::create_dir_all(&sr).unwrap();
+        std::fs::write(sl.join("doc.txt"), "alpha\nbeta\n").unwrap();
+        std::fs::write(sr.join("doc.txt"), "alpha\nBETA\n").unwrap();
+        std::fs::write(sl.join("only_l.txt"), "payload").unwrap();
+
+        let sync_html = dir.join("sync_report.html");
+        let script_redline = dir.join("script_redline.html");
+        let script_table_html = dir.join("script_table.html");
+        let script_txt = format!(
+            "ignore-dst on\n\
+             tz-offset 1\n\
+             verify-copy on\n\
+             load \"{}\" \"{}\"\n\
+             sync update-lr\n\
+             sync-report \"{}\"\n\
+             load \"{}\" \"{}\"\n\
+             redline-report \"{}\"\n\
+             fixed-widths 4,8\n\
+             load \"{}\" \"{}\"\n\
+             table-report \"{}\"\n",
+            sl.display().to_string().replace('\\', "/"),
+            sr.display().to_string().replace('\\', "/"),
+            sync_html.display().to_string().replace('\\', "/"),
+            sl.join("doc.txt").display().to_string().replace('\\', "/"),
+            sr.join("doc.txt").display().to_string().replace('\\', "/"),
+            script_redline.display().to_string().replace('\\', "/"),
+            fw_l.display().to_string().replace('\\', "/"),
+            fw_r.display().to_string().replace('\\', "/"),
+            script_table_html.display().to_string().replace('\\', "/"),
+        );
+        let run_res = execute_batch_script_text(&script_txt, &[], false);
+        assert!(run_res.ok, "errors={:?}, logs={:?}", run_res.errors, run_res.logs);
+        assert_eq!(run_res.executed_steps, 4);
+        assert!(run_res.errors.is_empty());
+        assert!(sr.join("only_l.txt").is_file());
+        assert!(sync_html.is_file());
+        assert!(script_redline.is_file());
+        assert!(script_table_html.is_file());
+        assert!(std::fs::read_to_string(&sync_html).unwrap().contains("SHA-256"));
+
+        // Invalid directive is captured safely into errors without panicking
+        let bad_res = execute_batch_script_text("bogus-directive foo", &[], true);
+        assert!(!bad_res.ok);
+        assert_eq!(bad_res.exit_code, EXIT_ERROR);
+        assert_eq!(bad_res.errors.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

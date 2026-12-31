@@ -1,7 +1,14 @@
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use cleardiff_core::{is_archive_path, resolve_user_path, validate_path, CoreError, CoreResult};
+use cleardiff_core::{
+    is_archive_path, resolve_report_locale, resolve_user_path, split_archive_virtual_path,
+    validate_path, CoreError, CoreResult, ReportLabels,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::compare::{FolderCompareResult, FolderDiffStatus};
 use crate::ops::{
@@ -69,6 +76,10 @@ pub struct SyncOptions {
     /// On Unix platforms, mirror POSIX file permission / executable bits after syncing.
     #[serde(default)]
     pub sync_permissions: bool,
+    /// When `true`, computes SHA-256 of source and destination after each successful file copy
+    /// to verify bit-for-bit integrity.
+    #[serde(default)]
+    pub verify_after_copy: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +91,10 @@ pub struct SyncExecutionReport {
     pub bytes_transferred: u64,
     #[serde(default)]
     pub backed_up_count: usize,
+    #[serde(default)]
+    pub verified_files: usize,
+    #[serde(default)]
+    pub verification_failures: usize,
     pub errors: Vec<String>,
 }
 
@@ -401,14 +416,78 @@ pub fn execute_folder_sync_with_options(
     )
 }
 
+fn compute_sync_file_sha256(path: &Path) -> CoreResult<[u8; 32]> {
+    let raw = path.to_string_lossy();
+    if let Some((arch, inner)) = split_archive_virtual_path(&raw) {
+        let bytes = crate::archive::read_archive_entry_bytes(Path::new(arch), inner)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        return Ok(hasher.finalize().into());
+    }
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CoreError::Io(e)),
+        };
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn sha256_short_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn verify_copied_file_sha256(src: &Path, dst: &Path) -> CoreResult<()> {
+    let dst_meta = std::fs::symlink_metadata(dst)?;
+    if !dst_meta.is_file() {
+        return Ok(());
+    }
+    let src_hash = compute_sync_file_sha256(src)?;
+    let dst_hash = compute_sync_file_sha256(dst)?;
+    if src_hash != dst_hash {
+        return Err(CoreError::Io(std::io::Error::other(format!(
+            "SHA-256 校验不一致 (源 {}… ≠ 目标 {}…) / SHA-256 verification mismatch (src {}… != dst {}…)",
+            sha256_short_hex(&src_hash),
+            sha256_short_hex(&dst_hash),
+            sha256_short_hex(&src_hash),
+            sha256_short_hex(&dst_hash),
+        ))));
+    }
+    Ok(())
+}
+
 /// Executes a folder sync plan with full [`SyncOptions`] including backup-on-overwrite/delete
-/// (`backup_dir`) and Unix POSIX permission mirroring (`sync_permissions`).
+/// (`backup_dir`), Unix POSIX permission mirroring (`sync_permissions`), and optional post-copy
+/// SHA-256 integrity verification (`verify_after_copy`).
 pub fn execute_folder_sync_with_config(
     left_root: &Path,
     right_root: &Path,
     items: &[SyncActionItem],
     options: &SyncOptions,
 ) -> CoreResult<SyncExecutionReport> {
+    execute_folder_sync_inner(left_root, right_root, items, options, verify_copied_file_sha256)
+}
+
+fn execute_folder_sync_inner<V>(
+    left_root: &Path,
+    right_root: &Path,
+    items: &[SyncActionItem],
+    options: &SyncOptions,
+    verifier: V,
+) -> CoreResult<SyncExecutionReport>
+where
+    V: Fn(&Path, &Path) -> CoreResult<()> + Sync,
+{
     validate_path(left_root)?;
     validate_path(right_root)?;
     let backup_session_root = prepare_backup_session_root(options.backup_dir.as_deref())?;
@@ -589,29 +668,67 @@ pub fn execute_folder_sync_with_config(
     // 1. Execute planned file copies (parallelized for multi-file local copies without per-file fsync)
     let any_arch = left_is_arch || right_is_arch;
     let sync_perms = options.sync_permissions;
-    let run_copy = |job: &CopyJob| {
+    let verify_copy = options.verify_after_copy;
+    enum CopyOutcome {
+        Ok { bytes: u64, verified: bool },
+        VerifyFailed { bytes: u64, error: String },
+        CopyFailed(String),
+    }
+
+    let run_copy = |job: &CopyJob| -> CopyOutcome {
         let res = copy_path_bulk(&job.src, &job.dst).and_then(|bytes| {
             if sync_perms && job.can_sync_perm {
                 mirror_posix_permissions(&job.src, &job.dst)?;
             }
             Ok(bytes)
         });
-        (job.dir_lbl, job.rel.clone(), res)
+        match res {
+            Ok(bytes) => {
+                if verify_copy {
+                    match verifier(&job.src, &job.dst) {
+                        Ok(()) => CopyOutcome::Ok {
+                            bytes,
+                            verified: true,
+                        },
+                        Err(e) => CopyOutcome::VerifyFailed {
+                            bytes,
+                            error: format!("{} {}: {e}", job.dir_lbl, job.rel),
+                        },
+                    }
+                } else {
+                    CopyOutcome::Ok {
+                        bytes,
+                        verified: false,
+                    }
+                }
+            }
+            Err(e) => CopyOutcome::CopyFailed(format!("{} {}: {e}", job.dir_lbl, job.rel)),
+        }
     };
 
-    let copy_results: Vec<(&'static str, String, CoreResult<u64>)> =
-        if !any_arch && copy_jobs.len() >= 8 {
-            copy_jobs.par_iter().map(run_copy).collect()
-        } else {
-            copy_jobs.iter().map(run_copy).collect()
-        };
-    for (dir_lbl, rel, res) in copy_results {
-        match res {
-            Ok(n) => {
+    let copy_results: Vec<CopyOutcome> = if !any_arch && copy_jobs.len() >= 8 {
+        copy_jobs.par_iter().map(run_copy).collect()
+    } else {
+        copy_jobs.iter().map(run_copy).collect()
+    };
+    for outcome in copy_results {
+        match outcome {
+            CopyOutcome::Ok { bytes, verified } => {
                 report.copied_files += 1;
-                report.bytes_transferred += n;
+                report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
+                if verified {
+                    report.verified_files += 1;
+                }
             }
-            Err(e) => report.errors.push(format!("{dir_lbl} {rel}: {e}")),
+            CopyOutcome::VerifyFailed { bytes, error } => {
+                report.copied_files += 1;
+                report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
+                report.verification_failures += 1;
+                report.errors.push(error);
+            }
+            CopyOutcome::CopyFailed(error) => {
+                report.errors.push(error);
+            }
         }
     }
 
@@ -651,6 +768,796 @@ pub fn execute_folder_sync_with_config(
     }
 
     Ok(report)
+}
+
+struct SyncReportStrings {
+    title: &'static str,
+    mode_dry_run: &'static str,
+    mode_executed_ok: &'static str,
+    mode_executed_warn: &'static str,
+    preset_lbl: &'static str,
+    preset_update_lr: &'static str,
+    preset_update_rl: &'static str,
+    preset_mirror_lr: &'static str,
+    preset_mirror_rl: &'static str,
+    preset_two_way: &'static str,
+    plan_section: &'static str,
+    exec_section: &'static str,
+    items_section: &'static str,
+    errors_section: &'static str,
+    copy_lr: &'static str,
+    copy_rl: &'static str,
+    del_left: &'static str,
+    del_right: &'static str,
+    conflicts: &'static str,
+    transfer_bytes: &'static str,
+    copied_files: &'static str,
+    deleted_items: &'static str,
+    skipped_items: &'static str,
+    bytes_transferred: &'static str,
+    backed_up: &'static str,
+    verification: &'static str,
+    verify_passed: &'static str,
+    verify_failed: &'static str,
+    verify_off: &'static str,
+    col_action: &'static str,
+    col_enabled: &'static str,
+    col_size: &'static str,
+    col_reason: &'static str,
+    act_copy_lr: &'static str,
+    act_copy_rl: &'static str,
+    act_del_left: &'static str,
+    act_del_right: &'static str,
+    act_conflict: &'static str,
+    act_skip: &'static str,
+    empty_items: &'static str,
+}
+
+fn sync_report_strings(locale: &str) -> SyncReportStrings {
+    match resolve_report_locale(locale) {
+        "zh-CN" => SyncReportStrings {
+            title: "ClearDiff 文件夹同步报告",
+            mode_dry_run: "预览 / 干跑计划",
+            mode_executed_ok: "同步已完成",
+            mode_executed_warn: "同步完成（含异常）",
+            preset_lbl: "同步模式",
+            preset_update_lr: "单向更新（左 → 右）",
+            preset_update_rl: "单向更新（右 → 左）",
+            preset_mirror_lr: "镜像同步（左 → 右）",
+            preset_mirror_rl: "镜像同步（右 → 左）",
+            preset_two_way: "双向同步",
+            plan_section: "同步计划概览",
+            exec_section: "执行结果摘要",
+            items_section: "条目明细",
+            errors_section: "错误与校验告警",
+            copy_lr: "复制到右侧",
+            copy_rl: "复制到左侧",
+            del_left: "删除左侧",
+            del_right: "删除右侧",
+            conflicts: "冲突项",
+            transfer_bytes: "预计传输量",
+            copied_files: "已复制文件",
+            deleted_items: "已删除项",
+            skipped_items: "已跳过项",
+            bytes_transferred: "实际传输量",
+            backed_up: "已备份文件",
+            verification: "SHA-256 校验",
+            verify_passed: "全部校验通过",
+            verify_failed: "校验发现不一致",
+            verify_off: "未启用",
+            col_action: "操作",
+            col_enabled: "启用",
+            col_size: "大小",
+            col_reason: "说明",
+            act_copy_lr: "复制 L → R",
+            act_copy_rl: "复制 R → L",
+            act_del_left: "删除左侧",
+            act_del_right: "删除右侧",
+            act_conflict: "冲突",
+            act_skip: "跳过",
+            empty_items: "两侧已保持一致，无需执行同步操作。",
+        },
+        "zh-TW" => SyncReportStrings {
+            title: "ClearDiff 資料夾同步報告",
+            mode_dry_run: "預覽 / 模擬計畫",
+            mode_executed_ok: "同步已完成",
+            mode_executed_warn: "同步完成（含異常）",
+            preset_lbl: "同步模式",
+            preset_update_lr: "單向更新（左 → 右）",
+            preset_update_rl: "單向更新（右 → 左）",
+            preset_mirror_lr: "鏡像同步（左 → 右）",
+            preset_mirror_rl: "鏡像同步（右 → 左）",
+            preset_two_way: "雙向同步",
+            plan_section: "同步計畫概覽",
+            exec_section: "執行結果摘要",
+            items_section: "項目明細",
+            errors_section: "錯誤與校驗告警",
+            copy_lr: "複製到右側",
+            copy_rl: "複製到左側",
+            del_left: "刪除左側",
+            del_right: "刪除右側",
+            conflicts: "衝突項",
+            transfer_bytes: "預計傳輸量",
+            copied_files: "已複製檔案",
+            deleted_items: "已刪除項",
+            skipped_items: "已略過項",
+            bytes_transferred: "實際傳輸量",
+            backed_up: "已備份檔案",
+            verification: "SHA-256 校驗",
+            verify_passed: "全部校驗通過",
+            verify_failed: "校驗發現不一致",
+            verify_off: "未啟用",
+            col_action: "動作",
+            col_enabled: "啟用",
+            col_size: "大小",
+            col_reason: "說明",
+            act_copy_lr: "複製 L → R",
+            act_copy_rl: "複製 R → L",
+            act_del_left: "刪除左側",
+            act_del_right: "刪除右側",
+            act_conflict: "衝突",
+            act_skip: "略過",
+            empty_items: "兩側已保持一致，無需執行同步操作。",
+        },
+        "ja-JP" => SyncReportStrings {
+            title: "ClearDiff フォルダ同期レポート",
+            mode_dry_run: "プレビュー / ドライラン",
+            mode_executed_ok: "同期完了",
+            mode_executed_warn: "同期完了（エラーあり）",
+            preset_lbl: "同期プリセット",
+            preset_update_lr: "更新（左 → 右）",
+            preset_update_rl: "更新（右 → 左）",
+            preset_mirror_lr: "ミラー（左 → 右）",
+            preset_mirror_rl: "ミラー（右 → 左）",
+            preset_two_way: "双方向同期",
+            plan_section: "同期計画サマリー",
+            exec_section: "実行結果",
+            items_section: "項目一覧",
+            errors_section: "エラー・検証警告",
+            copy_lr: "右へコピー",
+            copy_rl: "左へコピー",
+            del_left: "左を削除",
+            del_right: "右を削除",
+            conflicts: "競合",
+            transfer_bytes: "転送予定サイズ",
+            copied_files: "コピー済み",
+            deleted_items: "削除済み",
+            skipped_items: "スキップ",
+            bytes_transferred: "転送サイズ",
+            backed_up: "バックアップ済み",
+            verification: "SHA-256 検証",
+            verify_passed: "すべて検証済み",
+            verify_failed: "検証失敗あり",
+            verify_off: "無効",
+            col_action: "操作",
+            col_enabled: "有効",
+            col_size: "サイズ",
+            col_reason: "理由",
+            act_copy_lr: "コピー L → R",
+            act_copy_rl: "コピー R → L",
+            act_del_left: "左を削除",
+            act_del_right: "右を削除",
+            act_conflict: "競合",
+            act_skip: "スキップ",
+            empty_items: "同期対象の項目はありません。",
+        },
+        "ko-KR" => SyncReportStrings {
+            title: "ClearDiff 폴더 동기화 보고서",
+            mode_dry_run: "미리보기 / 모의 실행",
+            mode_executed_ok: "동기화 완료",
+            mode_executed_warn: "동기화 완료 (오류 포함)",
+            preset_lbl: "동기화 프리셋",
+            preset_update_lr: "업데이트 (왼쪽 → 오른쪽)",
+            preset_update_rl: "업데이트 (오른쪽 → 왼쪽)",
+            preset_mirror_lr: "미러 (왼쪽 → 오른쪽)",
+            preset_mirror_rl: "미러 (오른쪽 → 왼쪽)",
+            preset_two_way: "양방향 동기화",
+            plan_section: "동기화 계획 요약",
+            exec_section: "실행 결과",
+            items_section: "항목 상세",
+            errors_section: "오류 및 검증 경고",
+            copy_lr: "오른쪽으로 복사",
+            copy_rl: "왼쪽으로 복사",
+            del_left: "왼쪽 삭제",
+            del_right: "오른쪽 삭제",
+            conflicts: "충돌",
+            transfer_bytes: "예상 전송량",
+            copied_files: "복사된 파일",
+            deleted_items: "삭제된 항목",
+            skipped_items: "건너뛴 항목",
+            bytes_transferred: "전송된 크기",
+            backed_up: "백업된 파일",
+            verification: "SHA-256 검증",
+            verify_passed: "모두 검증됨",
+            verify_failed: "검증 불일치",
+            verify_off: "비활성",
+            col_action: "작업",
+            col_enabled: "활성",
+            col_size: "크기",
+            col_reason: "사유",
+            act_copy_lr: "복사 L → R",
+            act_copy_rl: "복사 R → L",
+            act_del_left: "왼쪽 삭제",
+            act_del_right: "오른쪽 삭제",
+            act_conflict: "충돌",
+            act_skip: "건너뜀",
+            empty_items: "동기화할 항목이 없습니다.",
+        },
+        "de-DE" => SyncReportStrings {
+            title: "ClearDiff Ordnersynchronisierungsbericht",
+            mode_dry_run: "Vorschau / Probelauf",
+            mode_executed_ok: "Synchronisierung abgeschlossen",
+            mode_executed_warn: "Abgeschlossen (mit Fehlern)",
+            preset_lbl: "Modus",
+            preset_update_lr: "Aktualisieren (Links → Rechts)",
+            preset_update_rl: "Aktualisieren (Rechts → Links)",
+            preset_mirror_lr: "Spiegeln (Links → Rechts)",
+            preset_mirror_rl: "Spiegeln (Rechts → Links)",
+            preset_two_way: "Zwei-Wege-Synchronisierung",
+            plan_section: "Synchronisierungsplan",
+            exec_section: "Ausführungsergebnis",
+            items_section: "Einträge",
+            errors_section: "Fehler & Prüfwarnungen",
+            copy_lr: "Nach rechts kopieren",
+            copy_rl: "Nach links kopieren",
+            del_left: "Links löschen",
+            del_right: "Rechts löschen",
+            conflicts: "Konflikte",
+            transfer_bytes: "Geplante Datenmenge",
+            copied_files: "Kopierte Dateien",
+            deleted_items: "Gelöschte Einträge",
+            skipped_items: "Übersprungen",
+            bytes_transferred: "Übertragene Daten",
+            backed_up: "Gesicherte Dateien",
+            verification: "SHA-256-Prüfung",
+            verify_passed: "Alle geprüft",
+            verify_failed: "Prüffehler",
+            verify_off: "Deaktiviert",
+            col_action: "Aktion",
+            col_enabled: "Aktiv",
+            col_size: "Größe",
+            col_reason: "Grund",
+            act_copy_lr: "Kopieren L → R",
+            act_copy_rl: "Kopieren R → L",
+            act_del_left: "Links löschen",
+            act_del_right: "Rechts löschen",
+            act_conflict: "Konflikt",
+            act_skip: "Überspringen",
+            empty_items: "Keine Synchronisierungsaktionen erforderlich.",
+        },
+        "fr-FR" => SyncReportStrings {
+            title: "Rapport de synchronisation de dossiers — ClearDiff",
+            mode_dry_run: "Aperçu / Simulation",
+            mode_executed_ok: "Synchronisation terminée",
+            mode_executed_warn: "Terminée (avec erreurs)",
+            preset_lbl: "Mode",
+            preset_update_lr: "Mise à jour (Gauche → Droite)",
+            preset_update_rl: "Mise à jour (Droite → Gauche)",
+            preset_mirror_lr: "Miroir (Gauche → Droite)",
+            preset_mirror_rl: "Miroir (Droite → Gauche)",
+            preset_two_way: "Synchronisation bidirectionnelle",
+            plan_section: "Résumé du plan",
+            exec_section: "Résultats d'exécution",
+            items_section: "Détail des éléments",
+            errors_section: "Erreurs et vérifications",
+            copy_lr: "Copier vers la droite",
+            copy_rl: "Copier vers la gauche",
+            del_left: "Supprimer à gauche",
+            del_right: "Supprimer à droite",
+            conflicts: "Conflits",
+            transfer_bytes: "Volume prévu",
+            copied_files: "Fichiers copiés",
+            deleted_items: "Éléments supprimés",
+            skipped_items: "Ignorés",
+            bytes_transferred: "Données transférées",
+            backed_up: "Sauvegardés",
+            verification: "Vérification SHA-256",
+            verify_passed: "Tous vérifiés",
+            verify_failed: "Échecs de vérification",
+            verify_off: "Désactivée",
+            col_action: "Action",
+            col_enabled: "Actif",
+            col_size: "Taille",
+            col_reason: "Motif",
+            act_copy_lr: "Copier G → D",
+            act_copy_rl: "Copier D → G",
+            act_del_left: "Suppr. gauche",
+            act_del_right: "Suppr. droite",
+            act_conflict: "Conflit",
+            act_skip: "Ignorer",
+            empty_items: "Aucune action de synchronisation requise.",
+        },
+        "es-ES" => SyncReportStrings {
+            title: "Informe de sincronización de carpetas — ClearDiff",
+            mode_dry_run: "Vista previa / Simulación",
+            mode_executed_ok: "Sincronización completada",
+            mode_executed_warn: "Completada (con errores)",
+            preset_lbl: "Modo",
+            preset_update_lr: "Actualizar (Izq. → Der.)",
+            preset_update_rl: "Actualizar (Der. → Izq.)",
+            preset_mirror_lr: "Espejo (Izq. → Der.)",
+            preset_mirror_rl: "Espejo (Der. → Izq.)",
+            preset_two_way: "Sincronización bidireccional",
+            plan_section: "Resumen del plan",
+            exec_section: "Resultados de ejecución",
+            items_section: "Elementos",
+            errors_section: "Errores y verificación",
+            copy_lr: "Copiar a derecha",
+            copy_rl: "Copiar a izquierda",
+            del_left: "Eliminar izquierda",
+            del_right: "Eliminar derecha",
+            conflicts: "Conflictos",
+            transfer_bytes: "Volumen previsto",
+            copied_files: "Archivos copiados",
+            deleted_items: "Eliminados",
+            skipped_items: "Omitidos",
+            bytes_transferred: "Datos transferidos",
+            backed_up: "Respaldados",
+            verification: "Verificación SHA-256",
+            verify_passed: "Todos verificados",
+            verify_failed: "Fallos de verificación",
+            verify_off: "Desactivada",
+            col_action: "Acción",
+            col_enabled: "Activo",
+            col_size: "Tamaño",
+            col_reason: "Motivo",
+            act_copy_lr: "Copiar I → D",
+            act_copy_rl: "Copiar D → I",
+            act_del_left: "Eliminar izq.",
+            act_del_right: "Eliminar der.",
+            act_conflict: "Conflicto",
+            act_skip: "Omitir",
+            empty_items: "No se requieren acciones de sincronización.",
+        },
+        "ar-SA" => SyncReportStrings {
+            title: "تقرير مزامنة المجلدات — ClearDiff",
+            mode_dry_run: "معاينة / خطة تجريبية",
+            mode_executed_ok: "اكتملت المزامنة",
+            mode_executed_warn: "اكتملت مع أخطاء",
+            preset_lbl: "وضع المزامنة",
+            preset_update_lr: "تحديث (يسار ← يمين)",
+            preset_update_rl: "تحديث (يمين ← يسار)",
+            preset_mirror_lr: "مطابقة كاملة (يسار ← يمين)",
+            preset_mirror_rl: "مطابقة كاملة (يمين ← يسار)",
+            preset_two_way: "مزامنة ثنائية الاتجاه",
+            plan_section: "ملخص خطة المزامنة",
+            exec_section: "نتائج التنفيذ",
+            items_section: "تفاصيل العناصر",
+            errors_section: "الأخطاء والتحقق",
+            copy_lr: "نسخ إلى اليمين",
+            copy_rl: "نسخ إلى اليسار",
+            del_left: "حذف من اليسار",
+            del_right: "حذف من اليمين",
+            conflicts: "تعارضات",
+            transfer_bytes: "الحجم المتوقع",
+            copied_files: "ملفات منسوخة",
+            deleted_items: "عناصر محذوفة",
+            skipped_items: "عناصر متخطاة",
+            bytes_transferred: "البيانات المنقولة",
+            backed_up: "نسخ احتياطية",
+            verification: "تحقق SHA-256",
+            verify_passed: "نجح التحقق للكل",
+            verify_failed: "فشل التحقق",
+            verify_off: "غير مفعّل",
+            col_action: "الإجراء",
+            col_enabled: "مفعّل",
+            col_size: "الحجم",
+            col_reason: "السبب",
+            act_copy_lr: "نسخ L → R",
+            act_copy_rl: "نسخ R → L",
+            act_del_left: "حذف يسار",
+            act_del_right: "حذف يمين",
+            act_conflict: "تعارض",
+            act_skip: "تخطي",
+            empty_items: "لا توجد إجراءات مزامنة مطلوبة.",
+        },
+        "ru-RU" => SyncReportStrings {
+            title: "Отчёт синхронизации папок — ClearDiff",
+            mode_dry_run: "Предпросмотр / План",
+            mode_executed_ok: "Синхронизация завершена",
+            mode_executed_warn: "Завершено с ошибками",
+            preset_lbl: "Режим",
+            preset_update_lr: "Обновление (Слева → Справа)",
+            preset_update_rl: "Обновление (Справа → Слева)",
+            preset_mirror_lr: "Зеркало (Слева → Справа)",
+            preset_mirror_rl: "Зеркало (Справа → Слева)",
+            preset_two_way: "Двусторонняя синхронизация",
+            plan_section: "Сводка плана",
+            exec_section: "Результаты выполнения",
+            items_section: "Список элементов",
+            errors_section: "Ошибки и проверки",
+            copy_lr: "Копировать вправо",
+            copy_rl: "Копировать влево",
+            del_left: "Удалить слева",
+            del_right: "Удалить справа",
+            conflicts: "Конфликты",
+            transfer_bytes: "Плановый объём",
+            copied_files: "Скопировано файлов",
+            deleted_items: "Удалено",
+            skipped_items: "Пропущено",
+            bytes_transferred: "Передано данных",
+            backed_up: "Резервных копий",
+            verification: "Проверка SHA-256",
+            verify_passed: "Все проверены",
+            verify_failed: "Ошибки проверки",
+            verify_off: "Отключена",
+            col_action: "Действие",
+            col_enabled: "Вкл.",
+            col_size: "Размер",
+            col_reason: "Причина",
+            act_copy_lr: "Копия L → R",
+            act_copy_rl: "Копия R → L",
+            act_del_left: "Удал. слева",
+            act_del_right: "Удал. справа",
+            act_conflict: "Конфликт",
+            act_skip: "Пропуск",
+            empty_items: "Действия синхронизации не требуются.",
+        },
+        _ => SyncReportStrings {
+            title: "ClearDiff Folder Sync Report",
+            mode_dry_run: "Preview / Dry-Run Plan",
+            mode_executed_ok: "Sync Completed",
+            mode_executed_warn: "Completed with Errors",
+            preset_lbl: "Preset",
+            preset_update_lr: "Update (Left → Right)",
+            preset_update_rl: "Update (Right → Left)",
+            preset_mirror_lr: "Mirror (Left → Right)",
+            preset_mirror_rl: "Mirror (Right → Left)",
+            preset_two_way: "Two-Way Update",
+            plan_section: "Sync Plan Summary",
+            exec_section: "Execution Summary",
+            items_section: "Action Items",
+            errors_section: "Errors & Verification Alerts",
+            copy_lr: "Copy L → R",
+            copy_rl: "Copy R → L",
+            del_left: "Delete Left",
+            del_right: "Delete Right",
+            conflicts: "Conflicts",
+            transfer_bytes: "Planned Transfer",
+            copied_files: "Copied Files",
+            deleted_items: "Deleted Items",
+            skipped_items: "Skipped Items",
+            bytes_transferred: "Bytes Transferred",
+            backed_up: "Backed-Up Files",
+            verification: "SHA-256 Verification",
+            verify_passed: "All Verified",
+            verify_failed: "Verification Failures",
+            verify_off: "Not Enabled",
+            col_action: "Action",
+            col_enabled: "Enabled",
+            col_size: "Size",
+            col_reason: "Reason",
+            act_copy_lr: "Copy L → R",
+            act_copy_rl: "Copy R → L",
+            act_del_left: "Delete Left",
+            act_del_right: "Delete Right",
+            act_conflict: "Conflict",
+            act_skip: "Skip",
+            empty_items: "No synchronization actions required.",
+        },
+    }
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB ({bytes} B)", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB ({bytes} B)", b / MIB)
+    } else if b >= KIB {
+        format!("{:.2} KiB ({bytes} B)", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Exports a self-contained, XSS-escaped, print-friendly HTML report for a [`SyncPlan`]
+/// and optional [`SyncExecutionReport`] using auto-detected OS locale.
+pub fn export_sync_plan_html(plan: &SyncPlan, report: Option<&SyncExecutionReport>) -> String {
+    export_sync_plan_html_localized(plan, report, "auto")
+}
+
+/// Exports a self-contained, XSS-escaped, print-friendly localized HTML report summarizing
+/// a folder synchronization plan (dry-run preview) or completed execution results, including
+/// post-copy SHA-256 verification status and the per-item action table.
+pub fn export_sync_plan_html_localized(
+    plan: &SyncPlan,
+    report: Option<&SyncExecutionReport>,
+    locale: &str,
+) -> String {
+    let base_lbls = ReportLabels::for_locale(locale);
+    let s = sync_report_strings(locale);
+
+    let preset_name = match plan.preset {
+        SyncPreset::UpdateLeftToRight => s.preset_update_lr,
+        SyncPreset::UpdateRightToLeft => s.preset_update_rl,
+        SyncPreset::MirrorLeftToRight => s.preset_mirror_lr,
+        SyncPreset::MirrorRightToLeft => s.preset_mirror_rl,
+        SyncPreset::TwoWayUpdate => s.preset_two_way,
+    };
+
+    let (mode_cls, mode_text) = match report {
+        None => ("badge-preview", s.mode_dry_run),
+        Some(r) if r.errors.is_empty() && r.verification_failures == 0 => {
+            ("badge-ok", s.mode_executed_ok)
+        }
+        Some(_) => ("badge-warn", s.mode_executed_warn),
+    };
+
+    let generated_at = chrono::Utc::now()
+        .format("%Y-%m-%d %H:%M:%S UTC")
+        .to_string();
+
+    let exec_section_html = if let Some(r) = report {
+        let (verify_cls, verify_summary) = if r.verification_failures > 0 {
+            (
+                "st-err",
+                format!(
+                    "{} ({} OK / {} Failed)",
+                    s.verify_failed, r.verified_files, r.verification_failures
+                ),
+            )
+        } else if r.verified_files > 0 {
+            ("st-ok", format!("{} ({})", s.verify_passed, r.verified_files))
+        } else {
+            ("st-muted", s.verify_off.to_string())
+        };
+
+        let errors_html = if r.errors.is_empty() {
+            String::new()
+        } else {
+            let mut list = String::with_capacity(r.errors.len() * 80);
+            for err in &r.errors {
+                let _ = writeln!(list, "<li>{}</li>", html_escape(err));
+            }
+            format!(
+                "<section class=\"panel error-panel\"><h2>{} ({})</h2><ul>{list}</ul></section>",
+                s.errors_section,
+                r.errors.len()
+            )
+        };
+
+        format!(
+            r#"<section class="panel">
+  <h2>{exec_sec}</h2>
+  <div class="cards">
+    <div class="card"><div class="k">{copied_lbl}</div><div class="v">{copied}</div></div>
+    <div class="card"><div class="k">{del_lbl}</div><div class="v">{deleted}</div></div>
+    <div class="card"><div class="k">{skip_lbl}</div><div class="v">{skipped}</div></div>
+    <div class="card"><div class="k">{bytes_lbl}</div><div class="v">{bytes_fmt}</div></div>
+    <div class="card"><div class="k">{bak_lbl}</div><div class="v">{backed_up}</div></div>
+    <div class="card"><div class="k">{ver_lbl}</div><div class="v {verify_cls}">{verify_summary}</div></div>
+  </div>
+</section>
+{errors_html}"#,
+            exec_sec = s.exec_section,
+            copied_lbl = s.copied_files,
+            copied = r.copied_files,
+            del_lbl = s.deleted_items,
+            deleted = r.deleted_items,
+            skip_lbl = s.skipped_items,
+            skipped = r.skipped_items,
+            bytes_lbl = s.bytes_transferred,
+            bytes_fmt = html_escape(&format_human_bytes(r.bytes_transferred)),
+            bak_lbl = s.backed_up,
+            backed_up = r.backed_up_count,
+            ver_lbl = s.verification,
+            verify_cls = verify_cls,
+            verify_summary = html_escape(&verify_summary),
+            errors_html = errors_html,
+        )
+    } else {
+        String::new()
+    };
+
+    let mut rows = String::with_capacity(plan.items.len() * 160 + 128);
+    if plan.items.is_empty() {
+        let _ = writeln!(
+            rows,
+            "<tr><td colspan=\"5\" class=\"empty\">{}</td></tr>",
+            s.empty_items
+        );
+    } else {
+        for item in &plan.items {
+            let icon = if item.is_dir { "📁" } else { "📄" };
+            let (act_cls, act_lbl) = match item.action {
+                SyncActionKind::CopyLeftToRight => ("act-lr", s.act_copy_lr),
+                SyncActionKind::CopyRightToLeft => ("act-rl", s.act_copy_rl),
+                SyncActionKind::DeleteLeft => ("act-del", s.act_del_left),
+                SyncActionKind::DeleteRight => ("act-del", s.act_del_right),
+                SyncActionKind::Conflict => ("act-conf", s.act_conflict),
+                SyncActionKind::Skip => ("act-skip", s.act_skip),
+            };
+            let enabled_mark = if item.enabled { "✓" } else { "—" };
+            let row_cls = if item.enabled { "" } else { " class=\"row-disabled\"" };
+            let size_cell = if item.is_dir {
+                "-".to_string()
+            } else {
+                format_human_bytes(item.size)
+            };
+            let _ = writeln!(
+                rows,
+                "<tr{row_cls}><td>{icon} {path}</td><td><span class=\"pill {act_cls}\">{act_lbl}</span></td><td class=\"ctr\">{enabled_mark}</td><td class=\"num\">{size}</td><td>{reason}</td></tr>",
+                row_cls = row_cls,
+                icon = icon,
+                path = html_escape(&item.rel_path),
+                act_cls = act_cls,
+                act_lbl = act_lbl,
+                enabled_mark = enabled_mark,
+                size = html_escape(&size_cell),
+                reason = html_escape(&item.reason),
+            );
+        }
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="{html_lang}" dir="{html_dir}">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{title}</title>
+<style>
+  :root {{
+    color-scheme: light dark;
+    --bg: #181a1f;
+    --panel: #22252c;
+    --border: #323640;
+    --fg: #e5e7eb;
+    --muted: #9ca3af;
+    --accent: #60a5fa;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--fg); line-height: 1.5; }}
+  .container {{ max-width: 1180px; margin: 0 auto; }}
+  header {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px; margin-bottom: 16px; }}
+  .head-row {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+  h1 {{ margin: 0; font-size: 18px; }}
+  h2 {{ margin: 0 0 12px; font-size: 14px; color: var(--fg); }}
+  .meta {{ margin-top: 10px; font-size: 12px; color: var(--muted); display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 6px 16px; }}
+  .meta strong {{ color: var(--fg); }}
+  .badge {{ display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
+  .badge-preview {{ background: rgba(96, 165, 250, 0.18); color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.4); }}
+  .badge-ok {{ background: rgba(52, 211, 153, 0.18); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.4); }}
+  .badge-warn {{ background: rgba(248, 113, 113, 0.18); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.4); }}
+  .panel {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px; margin-bottom: 16px; break-inside: avoid; }}
+  .error-panel {{ border-color: rgba(248, 113, 113, 0.5); }}
+  .error-panel ul {{ margin: 0; padding-left: 18px; color: var(--err); font-size: 12px; }}
+  .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }}
+  .card {{ background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; break-inside: avoid; }}
+  .card .k {{ font-size: 11px; color: var(--muted); margin-bottom: 4px; }}
+  .card .v {{ font-size: 15px; font-weight: 600; word-break: break-word; }}
+  .st-ok {{ color: var(--ok); }}
+  .st-err {{ color: var(--err); }}
+  .st-muted {{ color: var(--muted); }}
+  .table-wrap {{ overflow-x: auto; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  thead {{ display: table-header-group; }}
+  th {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); color: var(--muted); font-weight: 600; font-size: 12px; }}
+  td {{ padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; word-break: break-word; }}
+  tr {{ break-inside: avoid; }}
+  tr.row-disabled {{ opacity: 0.55; }}
+  td.num {{ white-space: nowrap; font-variant-numeric: tabular-nums; }}
+  td.ctr {{ text-align: center; }}
+  td.empty {{ text-align: center; color: var(--muted); padding: 20px; }}
+  .pill {{ display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; white-space: nowrap; }}
+  .act-lr {{ background: rgba(96, 165, 250, 0.16); color: #93c5fd; }}
+  .act-rl {{ background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }}
+  .act-del {{ background: rgba(248, 113, 113, 0.16); color: #fca5a5; }}
+  .act-conf {{ background: rgba(251, 191, 36, 0.18); color: #fcd34d; }}
+  .act-skip {{ background: rgba(156, 163, 175, 0.16); color: #d1d5db; }}
+  @media print {{
+    body {{ background: #ffffff; color: #111827; padding: 0; }}
+    header, .panel, .card {{ background: #ffffff; border-color: #d1d5db; color: #111827; }}
+    .meta, .card .k, th, .st-muted {{ color: #4b5563; }}
+    .meta strong {{ color: #111827; }}
+    td, th {{ border-color: #e5e7eb; }}
+    .badge-preview, .act-lr {{ background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }}
+    .badge-ok, .act-rl, .st-ok {{ background: #ecfdf5; color: #047857; border-color: #a7f3d0; }}
+    .badge-warn, .act-del, .st-err, .error-panel ul {{ background: #fef2f2; color: #b91c1c; border-color: #fecaca; }}
+    .act-conf {{ background: #fffbeb; color: #b45309; }}
+    .act-skip {{ background: #f3f4f6; color: #374151; }}
+  }}
+</style>
+</head>
+<body>
+<div class="container">
+<header>
+  <div class="head-row">
+    <h1>{title}</h1>
+    <span class="badge {mode_cls}">{mode_text}</span>
+  </div>
+  <div class="meta">
+    <div><strong>{preset_lbl}:</strong> {preset_name}</div>
+    <div><strong>{gen_lbl}:</strong> {generated_at}</div>
+    <div><strong>{left_lbl}:</strong> {left_root}</div>
+    <div><strong>{right_lbl}:</strong> {right_root}</div>
+  </div>
+</header>
+<section class="panel">
+  <h2>{plan_sec}</h2>
+  <div class="cards">
+    <div class="card"><div class="k">{copy_lr_lbl}</div><div class="v">{copy_lr}</div></div>
+    <div class="card"><div class="k">{copy_rl_lbl}</div><div class="v">{copy_rl}</div></div>
+    <div class="card"><div class="k">{del_l_lbl}</div><div class="v">{del_l}</div></div>
+    <div class="card"><div class="k">{del_r_lbl}</div><div class="v">{del_r}</div></div>
+    <div class="card"><div class="k">{conf_lbl}</div><div class="v">{conf}</div></div>
+    <div class="card"><div class="k">{xfer_lbl}</div><div class="v">{xfer_fmt}</div></div>
+  </div>
+</section>
+{exec_section_html}
+<section class="panel">
+  <h2>{items_sec} ({item_count})</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>{col_path}</th>
+          <th>{col_action}</th>
+          <th class="ctr">{col_enabled}</th>
+          <th>{col_size}</th>
+          <th>{col_reason}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows}
+      </tbody>
+    </table>
+  </div>
+</section>
+</div>
+</body>
+</html>"#,
+        html_lang = base_lbls.html_lang,
+        html_dir = base_lbls.html_dir,
+        title = html_escape(s.title),
+        mode_cls = mode_cls,
+        mode_text = html_escape(mode_text),
+        preset_lbl = s.preset_lbl,
+        preset_name = html_escape(preset_name),
+        gen_lbl = base_lbls.generated_at,
+        generated_at = html_escape(&generated_at),
+        left_lbl = base_lbls.left,
+        left_root = html_escape(&plan.left_root),
+        right_lbl = base_lbls.right,
+        right_root = html_escape(&plan.right_root),
+        plan_sec = s.plan_section,
+        copy_lr_lbl = s.copy_lr,
+        copy_lr = plan.copy_to_right_count,
+        copy_rl_lbl = s.copy_rl,
+        copy_rl = plan.copy_to_left_count,
+        del_l_lbl = s.del_left,
+        del_l = plan.delete_left_count,
+        del_r_lbl = s.del_right,
+        del_r = plan.delete_right_count,
+        conf_lbl = s.conflicts,
+        conf = plan.conflict_count,
+        xfer_lbl = s.transfer_bytes,
+        xfer_fmt = html_escape(&format_human_bytes(plan.total_transfer_bytes)),
+        exec_section_html = exec_section_html,
+        items_sec = s.items_section,
+        item_count = plan.items.len(),
+        col_path = base_lbls.col_path,
+        col_action = s.col_action,
+        col_enabled = s.col_enabled,
+        col_size = s.col_size,
+        col_reason = s.col_reason,
+        rows = rows,
+    )
 }
 
 #[cfg(test)]
@@ -815,6 +1722,7 @@ mod tests {
                 permanent_delete: true,
                 backup_dir: Some("../escape_backup".into()),
                 sync_permissions: false,
+                ..Default::default()
             },
         )
         .is_err());
@@ -827,6 +1735,7 @@ mod tests {
                 permanent_delete: true,
                 backup_dir: Some(backup.to_string_lossy().into_owned()),
                 sync_permissions: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -898,6 +1807,7 @@ mod tests {
                 permanent_delete: true,
                 backup_dir: None,
                 sync_permissions: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -910,5 +1820,179 @@ mod tests {
         assert_eq!(mode, 0o755);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_verify_after_copy_counts_verified_and_detects_sha256_mismatch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_sync_verify_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        std::fs::create_dir_all(left.join("bin")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        // Multi-chunk (> 64 KiB) file + small file + empty file
+        let big = vec![0x42u8; 150 * 1024];
+        std::fs::write(left.join("bin/data.bin"), &big).unwrap();
+        std::fs::write(left.join("readme.txt"), b"hello verification").unwrap();
+        std::fs::write(left.join("zero.txt"), b"").unwrap();
+
+        let cmp = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        let plan = plan_folder_sync(&cmp, SyncPreset::UpdateLeftToRight);
+        assert_eq!(plan.copy_to_right_count, 3);
+
+        // 1. Enabled verify_after_copy -> all 3 files pass SHA-256 verification
+        let verified_rep = execute_folder_sync_with_config(
+            &left,
+            &right,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                verify_after_copy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(verified_rep.errors.is_empty(), "errors: {:?}", verified_rep.errors);
+        assert_eq!(verified_rep.copied_files, 3);
+        assert_eq!(verified_rep.verified_files, 3);
+        assert_eq!(verified_rep.verification_failures, 0);
+
+        // 2. Disabled verify_after_copy -> verified_files remains 0
+        let right2 = tmp.join("right2");
+        std::fs::create_dir_all(&right2).unwrap();
+        let unverified_rep = execute_folder_sync_with_config(
+            &left,
+            &right2,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                verify_after_copy: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unverified_rep.copied_files, 3);
+        assert_eq!(unverified_rep.verified_files, 0);
+        assert_eq!(unverified_rep.verification_failures, 0);
+
+        // 3. Simulated destination corruption right before SHA-256 check -> verification_failures == 1
+        let right3 = tmp.join("right3");
+        std::fs::create_dir_all(&right3).unwrap();
+        let corrupted_rep = execute_folder_sync_inner(
+            &left,
+            &right3,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                verify_after_copy: true,
+                ..Default::default()
+            },
+            |src, dst| {
+                if dst.file_name().and_then(|n| n.to_str()) == Some("readme.txt") {
+                    std::fs::write(dst, b"corrupted payload!")?;
+                }
+                verify_copied_file_sha256(src, dst)
+            },
+        )
+        .unwrap();
+        assert_eq!(corrupted_rep.copied_files, 3);
+        assert_eq!(corrupted_rep.verified_files, 2);
+        assert_eq!(corrupted_rep.verification_failures, 1);
+        assert_eq!(corrupted_rep.errors.len(), 1);
+        assert!(corrupted_rep.errors[0].contains("SHA-256"));
+
+        // 4. Legacy serde compatibility
+        let legacy_opts: SyncOptions = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_opts.verify_after_copy);
+        let legacy_rep: SyncExecutionReport = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_rep.verified_files, 0);
+        assert_eq!(legacy_rep.verification_failures, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn export_sync_plan_html_localized_renders_preview_executed_xss_escaped_and_rtl() {
+        let plan = SyncPlan {
+            preset: SyncPreset::MirrorLeftToRight,
+            left_root: r#"C:\proj\<script>alert(1)</script>"#.into(),
+            right_root: r#"D:\mirror\"quoted"&dir"#.into(),
+            items: vec![
+                SyncActionItem {
+                    rel_path: "src/<img onerror=alert(2)>.txt".into(),
+                    is_dir: false,
+                    action: SyncActionKind::CopyLeftToRight,
+                    enabled: true,
+                    size: 2048,
+                    reason: "Update <bold> & sync".into(),
+                },
+                SyncActionItem {
+                    rel_path: "old/extra.tmp".into(),
+                    is_dir: false,
+                    action: SyncActionKind::DeleteRight,
+                    enabled: false,
+                    size: 512,
+                    reason: "Extra file".into(),
+                },
+            ],
+            copy_to_right_count: 1,
+            copy_to_left_count: 0,
+            delete_left_count: 0,
+            delete_right_count: 1,
+            conflict_count: 0,
+            total_transfer_bytes: 2048,
+        };
+
+        // 1. Dry-run preview in zh-CN
+        let preview_zh = export_sync_plan_html_localized(&plan, None, "zh-CN");
+        assert!(preview_zh.contains("lang=\"zh-CN\""));
+        assert!(preview_zh.contains("dir=\"ltr\""));
+        assert!(preview_zh.contains("预览 / 干跑计划"));
+        assert!(preview_zh.contains("镜像同步（左 → 右）"));
+        assert!(preview_zh.contains("@media print"));
+        // Strict XSS escaping
+        assert!(!preview_zh.contains("<script>alert(1)</script>"));
+        assert!(!preview_zh.contains("<img onerror=alert(2)>"));
+        assert!(preview_zh.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(preview_zh.contains("&lt;img onerror=alert(2)&gt;.txt"));
+        assert!(preview_zh.contains("&quot;quoted&quot;&amp;dir"));
+
+        // 2. Executed report with SHA-256 verification failure in en-US
+        let exec_rep = SyncExecutionReport {
+            copied_files: 1,
+            deleted_items: 0,
+            skipped_items: 1,
+            bytes_transferred: 2048,
+            backed_up_count: 1,
+            verified_files: 0,
+            verification_failures: 1,
+            errors: vec!["SHA-256 mismatch on <evil>".into()],
+        };
+        let exec_en = export_sync_plan_html_localized(&plan, Some(&exec_rep), "en-US");
+        assert!(exec_en.contains("lang=\"en\""));
+        assert!(exec_en.contains("Completed with Errors"));
+        assert!(exec_en.contains("Verification Failures"));
+        assert!(exec_en.contains("SHA-256 mismatch on &lt;evil&gt;"));
+        assert!(!exec_en.contains("<evil>"));
+
+        // 3. RTL Arabic report with all verified
+        let ok_rep = SyncExecutionReport {
+            copied_files: 1,
+            deleted_items: 0,
+            skipped_items: 1,
+            bytes_transferred: 2048,
+            backed_up_count: 0,
+            verified_files: 1,
+            verification_failures: 0,
+            errors: Vec::new(),
+        };
+        let rtl_ar = export_sync_plan_html_localized(&plan, Some(&ok_rep), "ar-SA");
+        assert!(rtl_ar.contains("lang=\"ar\""));
+        assert!(rtl_ar.contains("dir=\"rtl\""));
+        assert!(rtl_ar.contains("نجح التحقق للكل"));
     }
 }

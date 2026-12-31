@@ -4,6 +4,8 @@ import Icon from './Icon.vue';
 import FolderRulesPopover from './folder/FolderRulesPopover.vue';
 import FolderOpsQueueBar, { type FolderOpQueueState } from './folder/FolderOpsQueueBar.vue';
 import NestedArchiveModal, { type NestedArchiveModalState } from './folder/NestedArchiveModal.vue';
+import FolderInsightsModal from './folder/FolderInsightsModal.vue';
+import BatchScriptModal from './folder/BatchScriptModal.vue';
 import { localeTag, t, tr } from '../i18n';
 import { usePathAutocomplete } from '../composables/usePathAutocomplete';
 import {
@@ -13,6 +15,7 @@ import {
   compareFileInfo,
   compareFolders,
   copyEntriesToFolder,
+  copyFolderStructureOnly,
   copyPath,
   createDirPath,
   deleteFilterPreset,
@@ -47,6 +50,7 @@ import type {
   ArchiveCompareMode,
   BatchRenameCase,
   BatchRenameReport,
+  BatchScriptRunResult,
   CompareCriteria,
   FileInfoCompare,
   FolderCompareOptions,
@@ -345,6 +349,12 @@ function readBoolOpt(key: string, fallback: boolean): boolean {
   return typeof v === 'boolean' ? v : fallback;
 }
 
+function readIntOpt(key: string, min: number, max: number, fallback: number): number {
+  const v = props.defaultOptions?.[key];
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(v)));
+}
+
 function readCriteriaOpt(): CompareCriteria {
   const v = props.defaultOptions?.['folderCompare.criteria'];
   return CRITERIA_VALUES.includes(v as CompareCriteria) ? (v as CompareCriteria) : 'binary';
@@ -377,11 +387,13 @@ const comparePermissions = ref(readBoolOpt('folderCompare.comparePermissions', f
 const compareSymlinks = ref(readBoolOpt('folderCompare.compareSymlinks', false));
 const archivePassword = ref<string | null>(null);
 
-// Compare Rules, Alignment, Ignore, Extended Attrs & Archive Compare Mode
+// Compare Rules, Alignment, Ignore, Extended Attrs, DST/Timezone & Archive Compare Mode
 const rulesPanelOpen = ref(false);
 const normalizeUnicodeFilenames = ref(readBoolOpt('folderCompare.normalizeUnicodeFilenames', true));
 const ignoreFolderStructure = ref(readBoolOpt('folderCompare.ignoreFolderStructure', false));
 const compareExtendedAttrs = ref(readBoolOpt('folderCompare.compareExtendedAttrs', false));
+const ignoreDstOneHour = ref(readBoolOpt('folderCompare.ignoreDstOneHour', false));
+const timezoneOffsetHours = ref(readIntOpt('folderCompare.timezoneOffsetHours', -24, 24, 0));
 const archiveCompareMode = ref<ArchiveCompareMode>(readArchiveCompareModeOpt());
 const contentIncludeKeyword = ref('');
 const contentExcludeKeyword = ref('');
@@ -391,11 +403,18 @@ const manualAlignments = ref<ManualAlignmentPair[]>([]);
 const alignPickLeftRel = ref<string | null>(null);
 const ignoredRelPaths = ref<string[]>([]);
 
+const insightsModalOpen = ref(false);
+const batchScriptModalOpen = ref(false);
+const structureMenuOpen = ref(false);
+const copyStructureBusy = ref(false);
+
 const activeRuleBadgeCount = computed(() => {
   let count = 0;
   if (!normalizeUnicodeFilenames.value) count++;
   if (ignoreFolderStructure.value) count++;
   if (compareExtendedAttrs.value) count++;
+  if (ignoreDstOneHour.value) count++;
+  if (timezoneOffsetHours.value !== 0) count++;
   if (archiveCompareMode.value !== 'expand') count++;
   if (contentIncludeKeyword.value.trim()) count++;
   if (contentExcludeKeyword.value.trim()) count++;
@@ -812,6 +831,8 @@ function persistOptions() {
     'folderCompare.normalizeUnicodeFilenames': normalizeUnicodeFilenames.value,
     'folderCompare.ignoreFolderStructure': ignoreFolderStructure.value,
     'folderCompare.compareExtendedAttrs': compareExtendedAttrs.value,
+    'folderCompare.ignoreDstOneHour': ignoreDstOneHour.value,
+    'folderCompare.timezoneOffsetHours': timezoneOffsetHours.value,
     'folderCompare.archiveCompareMode': archiveCompareMode.value,
   });
 }
@@ -1069,10 +1090,91 @@ async function refreshPortableDevices() {
 
 function toggleMtpPopover() {
   presetsOpen.value = false;
+  rulesPanelOpen.value = false;
+  structureMenuOpen.value = false;
   ctxMenu.value = null;
   mtpOpen.value = !mtpOpen.value;
   if (mtpOpen.value) {
     void refreshPortableDevices();
+  }
+}
+
+function toggleStructureMenu() {
+  presetsOpen.value = false;
+  rulesPanelOpen.value = false;
+  mtpOpen.value = false;
+  ctxMenu.value = null;
+  structureMenuOpen.value = !structureMenuOpen.value;
+}
+
+async function copyStructureOnly(direction: 'lr' | 'rl') {
+  structureMenuOpen.value = false;
+  if (copyStructureBusy.value) return;
+  const left = leftInput.value.trim();
+  const right = rightInput.value.trim();
+  if (!left || !right) {
+    emit('notify', tr('请先选择左侧和右侧目录', 'Please select both left and right folders first'), 'info');
+    return;
+  }
+  if (direction === 'lr' && result.value?.rightIsArchive) {
+    emit('notify', tr('右侧是只读压缩包，无法复制目录骨架', 'Right side is a read-only archive'), 'error');
+    return;
+  }
+  if (direction === 'rl' && result.value?.leftIsArchive) {
+    emit('notify', tr('左侧是只读压缩包，无法复制目录骨架', 'Left side is a read-only archive'), 'error');
+    return;
+  }
+  const src = direction === 'lr' ? left : right;
+  const dst = direction === 'lr' ? right : left;
+  const dirText =
+    direction === 'lr'
+      ? tr('左侧 → 右侧', 'Left → Right')
+      : tr('右侧 → 左侧', 'Right → Left');
+  const confirmMsg =
+    tr('确定仅复制目录骨架（不会复制任何文件内容）？', 'Copy empty folder structure only (no files will be copied)?')
+    + `\n${dirText}\n`
+    + tr('源目录：', 'Source: ')
+    + src
+    + '\n'
+    + tr('目标目录：', 'Target: ')
+    + dst;
+  const ok = await appConfirm(confirmMsg, {
+    title: tr('仅复制目录骨架', 'Copy Folder Structure Only'),
+  });
+  if (!ok) return;
+
+  copyStructureBusy.value = true;
+  try {
+    const rep = await copyFolderStructureOnly(src, dst);
+    const msg =
+      tr('目录骨架复制完成：新建 ', 'Folder structure copied: created ')
+      + String(rep.createdDirs)
+      + tr(' 个目录，已存在 ', ' dir(s), existing ')
+      + String(rep.existingDirs)
+      + tr(' 个目录', ' dir(s)')
+      + (rep.skippedSymlinks > 0
+        ? tr('，跳过符号链接 ', ', skipped symlinks ') + String(rep.skippedSymlinks)
+        : '');
+    emit('notify', msg, 'success');
+    if (rep.createdDirs > 0 && result.value) {
+      await runCompare({ silent: true });
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    copyStructureBusy.value = false;
+  }
+}
+
+function onInsightsDeleted() {
+  if (result.value) {
+    void runCompare({ silent: true });
+  }
+}
+
+function onBatchScriptExecuted(res: BatchScriptRunResult, wasDryRun: boolean) {
+  if (!wasDryRun && res.ok && res.executedSteps > 0 && result.value) {
+    void runCompare({ silent: true });
   }
 }
 
@@ -1254,6 +1356,8 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
       contentKeywordCaseSensitive: contentKeywordCaseSensitive.value,
       archiveCompareMode: archiveCompareMode.value,
       ignoredRelPaths: ignoredRelPaths.value,
+      ignoreDstOneHour: ignoreDstOneHour.value,
+      timezoneOffsetHours: timezoneOffsetHours.value,
       textRules: {
         ignoreCase: false,
         whitespace: 'exact',
@@ -1421,6 +1525,8 @@ async function saveSideSnapshot(side: 'left' | 'right') {
       comparePermissions: comparePermissions.value,
       compareExtendedAttrs: compareExtendedAttrs.value,
       compareSymlinks: compareSymlinks.value,
+      ignoreDstOneHour: ignoreDstOneHour.value,
+      timezoneOffsetHours: timezoneOffsetHours.value,
       archivePassword: archivePassword.value,
       textRules: {
         ignoreCase: false,
@@ -2743,6 +2849,7 @@ function openContextMenu(entry: ExtFolderEntryNode, ev: MouseEvent) {
   ev.preventDefault();
   presetsOpen.value = false;
   mtpOpen.value = false;
+  structureMenuOpen.value = false;
   if (!selectedRels.value.has(entry.relPath)) {
     selectedRels.value = new Set([entry.relPath]);
     activeRel.value = entry.relPath;
@@ -2788,6 +2895,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     presetsOpen.value = false;
     rulesPanelOpen.value = false;
     mtpOpen.value = false;
+    structureMenuOpen.value = false;
     alignPickLeftRel.value = null;
     if (nestedArchiveModal.value) nestedArchiveModal.value = null;
   } else if (ev.key === 'F7' && result.value) {
@@ -2836,7 +2944,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="session-view" @click="ctxMenu = null; presetsOpen = false; rulesPanelOpen = false; mtpOpen = false">
+  <div ref="rootRef" class="session-view" @click="ctxMenu = null; presetsOpen = false; rulesPanelOpen = false; mtpOpen = false; structureMenuOpen = false">
     <!-- Action Toolbar -->
     <div class="session-toolbar">
       <button class="btn primary" :disabled="loading || !leftInput || !rightInput" @click="runCompare()">
@@ -2892,7 +3000,7 @@ onBeforeUnmount(() => {
           class="btn sm"
           :class="{ active: presetsOpen || hasAttrFilter }"
           :title="tr('筛选预设：加载或保存常用包含/排除掩码', 'Filter presets: load or save include/exclude masks')"
-          @click="presetsOpen = !presetsOpen"
+          @click="presetsOpen = !presetsOpen; rulesPanelOpen = false; mtpOpen = false; structureMenuOpen = false"
         >
           <Icon name="pin" :size="12" />
           {{ tr('预设', 'Presets') }}<span v-if="hasAttrFilter"> •</span>
@@ -3022,6 +3130,8 @@ onBeforeUnmount(() => {
         v-model:normalize-unicode-filenames="normalizeUnicodeFilenames"
         v-model:ignore-folder-structure="ignoreFolderStructure"
         v-model:compare-extended-attrs="compareExtendedAttrs"
+        v-model:ignore-dst-one-hour="ignoreDstOneHour"
+        v-model:timezone-offset-hours="timezoneOffsetHours"
         v-model:archive-compare-mode="archiveCompareMode"
         v-model:content-include-keyword="contentIncludeKeyword"
         v-model:content-exclude-keyword="contentExcludeKeyword"
@@ -3030,7 +3140,7 @@ onBeforeUnmount(() => {
         :manual-alignments="manualAlignments"
         :ignored-rel-paths="ignoredRelPaths"
         :can-compare="Boolean(leftInput && rightInput)"
-        @toggle="rulesPanelOpen = !rulesPanelOpen; presetsOpen = false; mtpOpen = false"
+        @toggle="rulesPanelOpen = !rulesPanelOpen; presetsOpen = false; mtpOpen = false; structureMenuOpen = false"
         @rule-changed="onRulesOptionChanged"
         @add-alignment-override="addAlignmentOverride"
         @toggle-alignment-override="toggleAlignmentOverride"
@@ -3099,6 +3209,52 @@ onBeforeUnmount(() => {
       >
         {{ t('copyRightToLeft') }}
       </button>
+      <div class="fc-tools-group" @click.stop>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-fc-structure-menu"
+          :class="{ active: structureMenuOpen }"
+          :disabled="!leftInput || !rightInput || copyStructureBusy"
+          :aria-expanded="structureMenuOpen"
+          aria-haspopup="menu"
+          :title="tr('仅复制空目录骨架，不复制任何文件', 'Copy folder directory skeleton only without copying files')"
+          @click="toggleStructureMenu"
+        >
+          <Icon name="folder" :size="12" />
+          {{ tr('复制目录骨架', 'Copy Structure') }}
+        </button>
+        <div
+          v-if="structureMenuOpen"
+          class="fc-tools-popover"
+          data-testid="fc-structure-popover"
+          role="menu"
+          @click.stop
+        >
+          <button
+            type="button"
+            role="menuitem"
+            class="fc-ctx-item"
+            data-testid="btn-fc-copy-structure-lr"
+            :disabled="copyStructureBusy || Boolean(result?.rightIsArchive)"
+            @click="copyStructureOnly('lr')"
+          >
+            <Icon name="arrowRight" :size="13" />
+            {{ tr('仅复制目录骨架（左 → 右）', 'Copy Folder Structure (L → R)') }}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="fc-ctx-item"
+            data-testid="btn-fc-copy-structure-rl"
+            :disabled="copyStructureBusy || Boolean(result?.leftIsArchive)"
+            @click="copyStructureOnly('rl')"
+          >
+            <Icon name="arrowLeft" :size="13" />
+            {{ tr('仅复制目录骨架（右 → 左）', 'Copy Folder Structure (R → L)') }}
+          </button>
+        </div>
+      </div>
       <template v-if="rightIsWritableArchive">
         <button
           type="button"
@@ -3223,6 +3379,29 @@ onBeforeUnmount(() => {
       <button class="btn sm" :disabled="flattenView" @click="collapseAll">{{ t('collapseAll') }}</button>
 
       <div style="flex: 1" />
+
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-fc-insights"
+        :disabled="!leftInput || !rightInput"
+        :title="tr('检测重复文件内容、扩展名空间分布与最大目录/文件排行', 'Analyze duplicate files, extension size breakdown, and largest folders/files')"
+        @click="insightsModalOpen = true"
+      >
+        <Icon name="duplicate" :size="12" />
+        {{ tr('空间与重复分析', 'Insights') }}
+      </button>
+
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-fc-batch-script"
+        :title="tr('打开可视化批处理脚本编辑器与运行器，支持演练模式与一键模板', 'Open visual batch script editor & runner with dry-run mode and templates')"
+        @click="batchScriptModalOpen = true"
+      >
+        <Icon name="play" :size="11" />
+        {{ tr('批处理脚本', 'Batch Script') }}
+      </button>
 
       <button
         class="btn sm"
@@ -4254,6 +4433,31 @@ onBeforeUnmount(() => {
       @open-entry="openNestedEntryItem"
     />
 
+    <!-- Duplicate Content Finder & Size Breakdown Insights Modal -->
+    <FolderInsightsModal
+      :open="insightsModalOpen"
+      :left-path="leftInput.trim()"
+      :right-path="rightInput.trim()"
+      :left-read-only="Boolean(result?.leftIsArchive)"
+      :right-read-only="Boolean(result?.rightIsArchive)"
+      :permanent-delete="effectivePermanentDelete"
+      :confirm-before-delete="effectiveConfirmDelete"
+      @close="insightsModalOpen = false"
+      @jump-to="jumpToRel"
+      @deleted="onInsightsDeleted"
+      @notify="(msg, lv) => emit('notify', msg, lv)"
+    />
+
+    <!-- Visual Batch Script Editor & Runner Modal -->
+    <BatchScriptModal
+      :open="batchScriptModalOpen"
+      :left-path="leftInput.trim()"
+      :right-path="rightInput.trim()"
+      @close="batchScriptModalOpen = false"
+      @executed="onBatchScriptExecuted"
+      @notify="(msg, lv) => emit('notify', msg, lv)"
+    />
+
     <!-- Version / Audio Tag Metadata Compare Modal -->
     <div v-if="fileInfoModal" class="fc-modal-overlay" role="dialog" aria-modal="true" @click.self="fileInfoModal = null">
       <div class="fc-modal-card">
@@ -4358,6 +4562,26 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
 }
+.fc-tools-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.fc-tools-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  z-index: 900;
+  min-width: 245px;
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
 .fc-mtp-popover {
   position: absolute;
   top: calc(100% + 5px);
@@ -4440,9 +4664,9 @@ onBeforeUnmount(() => {
 .fc-presets-popover {
   position: absolute;
   top: calc(100% + 5px);
-  left: 0;
+  inset-inline-end: 0;
   z-index: 900;
-  width: 310px;
+  width: min(310px, calc(100vw - 24px));
   max-height: 390px;
   overflow: auto;
   background: var(--bg-toolbar);

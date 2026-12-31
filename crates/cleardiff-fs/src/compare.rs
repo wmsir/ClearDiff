@@ -143,6 +143,13 @@ pub struct FolderCompareOptions {
     /// Relative paths manually ignored in the current folder session (downgraded so Next Diff skips them).
     #[serde(default)]
     pub ignored_rel_paths: Vec<String>,
+    /// Ignore an exact ±1 hour (3600s, within `timestamp_tolerance_secs`) difference caused by DST shifts.
+    #[serde(default)]
+    pub ignore_dst_one_hour: bool,
+    /// Hour offset (`-24..=24`) added to left timestamps before comparing with right timestamps
+    /// (useful for cross-timezone NAS/FTP or Windows/Linux mounts).
+    #[serde(default)]
+    pub timezone_offset_hours: i32,
 }
 
 fn default_ts_tol() -> i64 {
@@ -182,6 +189,8 @@ impl Default for FolderCompareOptions {
             content_keyword_case_sensitive: false,
             archive_compare_mode: ArchiveCompareMode::Expand,
             ignored_rel_paths: Vec::new(),
+            ignore_dst_one_hour: false,
+            timezone_offset_hours: 0,
         }
     }
 }
@@ -913,6 +922,34 @@ fn compare_documents_extracted_cancellable(
     Ok(Some(res))
 }
 
+/// Computes the effective signed timestamp difference (`left - right`) in seconds after applying:
+/// 1. `opts.timezone_offset_hours` clamped to `-24..=24` (added to the left timestamp),
+/// 2. `opts.timestamp_tolerance_secs` (clamped `>= 0`), and
+/// 3. optional ±1 hour DST shift tolerance (`opts.ignore_dst_one_hour`), treating
+///    `|(adjusted_left_secs - right_secs).abs() - 3600| <= timestamp_tolerance_secs` as equal (`0`).
+///
+/// Returns `0` when the timestamps are effectively equal under `opts`, a positive value when
+/// left is newer, and a negative value when right is newer.
+pub fn effective_timestamp_diff_secs(
+    left_ms: i64,
+    right_ms: i64,
+    opts: &FolderCompareOptions,
+) -> i64 {
+    let tz_hours = opts.timezone_offset_hours.clamp(-24, 24);
+    let tz_ms = i128::from(tz_hours) * 3_600_000;
+    let tol_ms = i128::from(opts.timestamp_tolerance_secs.max(0)) * 1_000;
+    let delta_ms = i128::from(left_ms) + tz_ms - i128::from(right_ms);
+    if delta_ms.abs() <= tol_ms {
+        return 0;
+    }
+    if opts.ignore_dst_one_hour && (delta_ms.abs() - 3_600_000).abs() <= tol_ms {
+        return 0;
+    }
+    let abs_secs = (delta_ms.abs() + 999) / 1_000;
+    let signed_secs = if delta_ms < 0 { -abs_secs } else { abs_secs };
+    signed_secs.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 fn compare_file_pair_cancellable(
     left: &ScannedItem,
     right: &ScannedItem,
@@ -922,11 +959,11 @@ fn compare_file_pair_cancellable(
     if is_cancelled(cancel) {
         return Err(CoreError::Cancelled);
     }
-    let tol_ms = opts.timestamp_tolerance_secs.max(0).saturating_mul(1000);
-    let delta_ms = left.meta.modified_ms.saturating_sub(right.meta.modified_ms);
-    let newer_status = if delta_ms > tol_ms {
+    let effective_diff_secs =
+        effective_timestamp_diff_secs(left.meta.modified_ms, right.meta.modified_ms, opts);
+    let newer_status = if effective_diff_secs > 0 {
         FolderDiffStatus::LeftNewer
-    } else if delta_ms < -tol_ms {
+    } else if effective_diff_secs < 0 {
         FolderDiffStatus::RightNewer
     } else {
         FolderDiffStatus::Diff
@@ -944,16 +981,16 @@ fn compare_file_pair_cancellable(
 
     match opts.criteria {
         CompareCriteria::TimestampSize => {
-            if left.meta.size == right.meta.size && delta_ms.abs() <= tol_ms {
+            if left.meta.size == right.meta.size && effective_diff_secs == 0 {
                 Ok((FolderDiffStatus::Same, None))
-            } else if delta_ms > tol_ms {
+            } else if effective_diff_secs > 0 {
                 let msg = if left.meta.size != right.meta.size {
                     "大小不同 · 左侧较新"
                 } else {
                     "左侧较新"
                 };
                 Ok((FolderDiffStatus::LeftNewer, Some(msg.into())))
-            } else if delta_ms < -tol_ms {
+            } else if effective_diff_secs < 0 {
                 let msg = if left.meta.size != right.meta.size {
                     "大小不同 · 右侧较新"
                 } else {
@@ -4253,6 +4290,229 @@ mod tests {
         assert!(legacy.alignment_overrides.is_empty());
         assert!(legacy.manual_alignments.is_empty());
         assert!(legacy.ignored_rel_paths.is_empty());
+        assert!(!legacy.ignore_dst_one_hour);
+        assert_eq!(legacy.timezone_offset_hours, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dst_one_hour_and_timezone_offset_tolerance_work_in_helper_and_folder_compare() {
+        let base_ms: i64 = 1_700_000_000_000;
+        let one_hour_ms: i64 = 3_600_000;
+
+        // 1. Unit-level checks for effective_timestamp_diff_secs
+        let default_opts = FolderCompareOptions::default();
+        assert_eq!(effective_timestamp_diff_secs(base_ms, base_ms, &default_opts), 0);
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + 2_000, base_ms, &default_opts),
+            0,
+            "within default 2s tolerance"
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + one_hour_ms, base_ms, &default_opts),
+            3600,
+            "DST tolerance disabled by default"
+        );
+
+        let dst_opts = FolderCompareOptions {
+            ignore_dst_one_hour: true,
+            timestamp_tolerance_secs: 2,
+            ..Default::default()
+        };
+        // Exact +1h and -1h
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + one_hour_ms, base_ms, &dst_opts),
+            0
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - one_hour_ms, base_ms, &dst_opts),
+            0
+        );
+        // ±1h within ±2s tolerance (3598s and 3602s)
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + one_hour_ms + 2_000, base_ms, &dst_opts),
+            0
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + one_hour_ms - 2_000, base_ms, &dst_opts),
+            0
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - one_hour_ms - 2_000, base_ms, &dst_opts),
+            0
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - one_hour_ms + 2_000, base_ms, &dst_opts),
+            0
+        );
+        // Outside ±1h ± 2s tolerance (3605s -> LeftNewer, -3595s -> RightNewer)
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + one_hour_ms + 5_000, base_ms, &dst_opts),
+            3605
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - one_hour_ms + 5_000, base_ms, &dst_opts),
+            -3595
+        );
+        // 2h diff must NOT be masked by DST ±1h
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + 2 * one_hour_ms, base_ms, &dst_opts),
+            7200
+        );
+
+        // 2. Timezone offset (+8h added to left timestamp, plus clamping to -24..=24)
+        let tz_plus8 = FolderCompareOptions {
+            timezone_offset_hours: 8,
+            timestamp_tolerance_secs: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - 8 * one_hour_ms, base_ms, &tz_plus8),
+            0
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - 7 * one_hour_ms, base_ms, &tz_plus8),
+            3600
+        );
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - 9 * one_hour_ms, base_ms, &tz_plus8),
+            -3600
+        );
+
+        // Clamping beyond ±24 hours
+        let tz_over = FolderCompareOptions {
+            timezone_offset_hours: 99,
+            timestamp_tolerance_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - 24 * one_hour_ms, base_ms, &tz_over),
+            0
+        );
+        let tz_under = FolderCompareOptions {
+            timezone_offset_hours: -99,
+            timestamp_tolerance_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms + 24 * one_hour_ms, base_ms, &tz_under),
+            0
+        );
+
+        // Combined timezone offset (+8h) + DST (±1h): left is 9h behind right -> adjusted -1h -> equal!
+        let combined_opts = FolderCompareOptions {
+            ignore_dst_one_hour: true,
+            timezone_offset_hours: 8,
+            timestamp_tolerance_secs: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_timestamp_diff_secs(base_ms - 9 * one_hour_ms, base_ms, &combined_opts),
+            0
+        );
+
+        // 3. End-to-end folder comparison with real file mtimes (TimestampSize + Binary)
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_dst_tz_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let l = tmp.join("left");
+        let r = tmp.join("right");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+
+        // dst_same.txt: identical size & content, mtime differs by exact +1h
+        let l_dst = l.join("dst_same.txt");
+        let r_dst = r.join("dst_same.txt");
+        std::fs::write(&l_dst, b"payload-1234").unwrap();
+        std::fs::write(&r_dst, b"payload-1234").unwrap();
+        crate::ops::touch_path(&l_dst, Some(base_ms + one_hour_ms)).unwrap();
+        crate::ops::touch_path(&r_dst, Some(base_ms)).unwrap();
+
+        // tz_diff_content.txt: different content, left mtime is 8h behind right
+        let l_tz = l.join("tz_diff_content.txt");
+        let r_tz = r.join("tz_diff_content.txt");
+        std::fs::write(&l_tz, b"left-version-A").unwrap();
+        std::fs::write(&r_tz, b"right-versionB").unwrap();
+        crate::ops::touch_path(&l_tz, Some(base_ms - 8 * one_hour_ms)).unwrap();
+        crate::ops::touch_path(&r_tz, Some(base_ms)).unwrap();
+
+        // Without DST tolerance under TimestampSize -> LeftNewer
+        let strict_ts = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                criteria: CompareCriteria::TimestampSize,
+                ignore_dst_one_hour: false,
+                timezone_offset_hours: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            strict_ts
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "dst_same.txt")
+                .unwrap()
+                .status,
+            FolderDiffStatus::LeftNewer
+        );
+        assert_eq!(
+            strict_ts
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "tz_diff_content.txt")
+                .unwrap()
+                .status,
+            FolderDiffStatus::RightNewer
+        );
+
+        // With DST ±1h under TimestampSize -> dst_same.txt becomes Same!
+        let dst_ts = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                criteria: CompareCriteria::TimestampSize,
+                ignore_dst_one_hour: true,
+                timezone_offset_hours: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            dst_ts
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "dst_same.txt")
+                .unwrap()
+                .status,
+            FolderDiffStatus::Same
+        );
+
+        // With TZ +8h under Binary -> tz_diff_content.txt timestamps match so status is Diff (not RightNewer)!
+        let tz_bin = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                criteria: CompareCriteria::Binary,
+                ignore_dst_one_hour: false,
+                timezone_offset_hours: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tz_bin
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "tz_diff_content.txt")
+                .unwrap()
+                .status,
+            FolderDiffStatus::Diff
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

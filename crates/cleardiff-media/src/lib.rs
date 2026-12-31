@@ -1,5 +1,6 @@
 pub mod file_info;
 mod psd_heif;
+pub mod report;
 
 pub use file_info::{
     build_file_info_compare, compare_file_info, inspect_file_info, inspect_file_info_bytes,
@@ -8,6 +9,7 @@ pub use file_info::{
 pub use psd_heif::{
     decode_psd_bytes, decode_psd_layers_only, detect_heif_avif_format, is_psd_bytes,
 };
+pub use report::{export_image_diff_html, export_image_diff_html_localized};
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Cursor, Read as _};
@@ -88,6 +90,14 @@ pub struct ImageDiffStats {
     /// Number of pixels matched & ignored via `ImageCompareOptions::replaced_colors`.
     #[serde(default)]
     pub ignored_replaced_pixels: u64,
+    /// Mean Structural Similarity Index (`0.0..=1.0`, rounded to 4 decimals) computed over
+    /// overlapping aligned pixels via Rec.709 luminance 8×8 blocks.
+    #[serde(default)]
+    pub ssim: Option<f64>,
+    /// Peak Signal-to-Noise Ratio in dB (`10 * log10(255^2 / MSE)` over overlapping RGB channels,
+    /// rounded to 2 decimals); `None` when MSE == 0 (identical / infinite) or no overlap exists.
+    #[serde(default)]
+    pub psnr_db: Option<f64>,
 }
 
 /// One expected color replacement pair (`left_hex` -> `right_hex` within `tolerance`)
@@ -311,6 +321,9 @@ pub struct ImageMetadataCompare {
     pub rows: Vec<MetadataRow>,
     pub differing_rows: u32,
 }
+
+/// Alias for [`ImageMetadataCompare`] supporting callers using the `*Result` suffix.
+pub type ImageMetadataCompareResult = ImageMetadataCompare;
 
 fn encode_png_data_url(img: &RgbaImage) -> CoreResult<String> {
     let mut raw_png = Vec::with_capacity((img.as_raw().len() / 4).max(1024));
@@ -1277,6 +1290,217 @@ impl BboxAcc {
     }
 }
 
+const SSIM_C1: f64 = 6.5025; // (0.01 * 255)^2
+const SSIM_C2: f64 = 58.5225; // (0.03 * 255)^2
+
+#[derive(Default, Clone, Copy)]
+struct SsimBlockAcc {
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    syy: f64,
+    sxy: f64,
+}
+
+impl SsimBlockAcc {
+    #[inline]
+    fn finish_ssim(&self, n: f64) -> f64 {
+        let mu_x = self.sx / n;
+        let mu_y = self.sy / n;
+        let var_x = (self.sxx / n - mu_x * mu_x).max(0.0);
+        let var_y = (self.syy / n - mu_y * mu_y).max(0.0);
+        let cov_xy = self.sxy / n - mu_x * mu_y;
+        let num = (2.0 * mu_x * mu_y + SSIM_C1) * (2.0 * cov_xy + SSIM_C2);
+        let den = (mu_x * mu_x + mu_y * mu_y + SSIM_C1) * (var_x + var_y + SSIM_C2);
+        if den > 0.0 {
+            num / den
+        } else {
+            1.0
+        }
+    }
+}
+
+#[inline]
+fn rec709_luma(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_band_ssim_psnr(
+    l_raw: &[u8],
+    r_raw: &[u8],
+    lw_u: usize,
+    rw_u: usize,
+    lx0: usize,
+    ly0: usize,
+    rx0: usize,
+    ry0: usize,
+    ov_w: usize,
+    ov_h: usize,
+    by_idx: usize,
+    accs: &mut [SsimBlockAcc],
+) -> (f64, u64) {
+    let by = by_idx * 8;
+    let bh = (ov_h - by).min(8);
+    let num_block_cols = ov_w.div_ceil(8);
+    let mut band_sse_rgb = 0u64;
+
+    for dy in 0..bh {
+        let l_row_base = (ly0 + by + dy) * lw_u + lx0;
+        let r_row_base = (ry0 + by + dy) * rw_u + rx0;
+        for (bx_idx, acc) in accs.iter_mut().enumerate().take(num_block_cols) {
+            let bx = bx_idx * 8;
+            let bw = (ov_w - bx).min(8);
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            let mut sxx = 0.0f64;
+            let mut syy = 0.0f64;
+            let mut sxy = 0.0f64;
+            let l_start = (l_row_base + bx) * 4;
+            let r_start = (r_row_base + bx) * 4;
+            let l_seg = &l_raw[l_start..l_start + bw * 4];
+            let r_seg = &r_raw[r_start..r_start + bw * 4];
+            for (lp, rp) in l_seg.as_chunks::<4>().0.iter().zip(r_seg.as_chunks::<4>().0) {
+                let dr = i32::from(lp[0]) - i32::from(rp[0]);
+                let dg = i32::from(lp[1]) - i32::from(rp[1]);
+                let db = i32::from(lp[2]) - i32::from(rp[2]);
+                band_sse_rgb += (dr * dr + dg * dg + db * db) as u64;
+                let lx = rec709_luma(lp[0], lp[1], lp[2]);
+                let ly = rec709_luma(rp[0], rp[1], rp[2]);
+                sx += lx;
+                sy += ly;
+                sxx += lx * lx;
+                syy += ly * ly;
+                sxy += lx * ly;
+            }
+            if dy == 0 {
+                *acc = SsimBlockAcc {
+                    sx,
+                    sy,
+                    sxx,
+                    syy,
+                    sxy,
+                };
+            } else {
+                acc.sx += sx;
+                acc.sy += sy;
+                acc.sxx += sxx;
+                acc.syy += syy;
+                acc.sxy += sxy;
+            }
+        }
+    }
+
+    let mut band_weighted_ssim = 0.0f64;
+    for (bx_idx, acc) in accs.iter().enumerate().take(num_block_cols) {
+        let bw = (ov_w - bx_idx * 8).min(8);
+        let n = (bw * bh) as f64;
+        band_weighted_ssim += acc.finish_ssim(n) * n;
+    }
+    (band_weighted_ssim, band_sse_rgb)
+}
+
+/// Computes perceptual SSIM (`0.0..=1.0`, rounded to 4 decimals) and RGB PSNR in dB
+/// (rounded to 2 decimals; `None` when MSE == 0) over the aligned overlapping region of two
+/// RGBA images where `right` is shifted by `(offset_x, offset_y)` relative to `left`.
+pub fn compute_image_quality_metrics(
+    left: &RgbaImage,
+    right: &RgbaImage,
+    offset_x: i32,
+    offset_y: i32,
+) -> (Option<f64>, Option<f64>) {
+    let (lw, lh) = left.dimensions();
+    let (rw, rh) = right.dimensions();
+    let ox_i = i64::from(offset_x);
+    let oy_i = i64::from(offset_y);
+    let x_start = ox_i.max(0);
+    let x_end = i64::from(lw).min(i64::from(rw) + ox_i);
+    let y_start = oy_i.max(0);
+    let y_end = i64::from(lh).min(i64::from(rh) + oy_i);
+    if x_end <= x_start || y_end <= y_start {
+        return (None, None);
+    }
+
+    let ov_w = (x_end - x_start) as usize;
+    let ov_h = (y_end - y_start) as usize;
+    let lx0 = x_start as usize;
+    let ly0 = y_start as usize;
+    let rx0 = (x_start - ox_i) as usize;
+    let ry0 = (y_start - oy_i) as usize;
+    let lw_u = lw as usize;
+    let rw_u = rw as usize;
+    let l_raw = left.as_raw();
+    let r_raw = right.as_raw();
+    let total_overlap = (ov_w as u64) * (ov_h as u64);
+
+    let (total_weighted_ssim, total_sse_rgb) = if ov_w < 8 || ov_h < 8 {
+        let mut acc = SsimBlockAcc::default();
+        let mut sse_rgb = 0u64;
+        for dy in 0..ov_h {
+            let l_start = ((ly0 + dy) * lw_u + lx0) * 4;
+            let r_start = ((ry0 + dy) * rw_u + rx0) * 4;
+            let l_seg = &l_raw[l_start..l_start + ov_w * 4];
+            let r_seg = &r_raw[r_start..r_start + ov_w * 4];
+            for (lp, rp) in l_seg.as_chunks::<4>().0.iter().zip(r_seg.as_chunks::<4>().0) {
+                let dr = i32::from(lp[0]) - i32::from(rp[0]);
+                let dg = i32::from(lp[1]) - i32::from(rp[1]);
+                let db = i32::from(lp[2]) - i32::from(rp[2]);
+                sse_rgb += (dr * dr + dg * dg + db * db) as u64;
+                let lx = rec709_luma(lp[0], lp[1], lp[2]);
+                let ly = rec709_luma(rp[0], rp[1], rp[2]);
+                acc.sx += lx;
+                acc.sy += ly;
+                acc.sxx += lx * lx;
+                acc.syy += ly * ly;
+                acc.sxy += lx * ly;
+            }
+        }
+        let n = total_overlap as f64;
+        (acc.finish_ssim(n) * n, sse_rgb)
+    } else {
+        let num_block_rows = ov_h.div_ceil(8);
+        let num_block_cols = ov_w.div_ceil(8);
+        if total_overlap >= 16_384 {
+            (0..num_block_rows)
+                .into_par_iter()
+                .map_init(
+                    || vec![SsimBlockAcc::default(); num_block_cols],
+                    |accs, by_idx| {
+                        compute_band_ssim_psnr(
+                            l_raw, r_raw, lw_u, rw_u, lx0, ly0, rx0, ry0, ov_w, ov_h, by_idx, accs,
+                        )
+                    },
+                )
+                .reduce(|| (0.0f64, 0u64), |(s1, e1), (s2, e2)| (s1 + s2, e1 + e2))
+        } else {
+            let mut accs = vec![SsimBlockAcc::default(); num_block_cols];
+            let mut sum_ssim = 0.0f64;
+            let mut sum_sse = 0u64;
+            for by_idx in 0..num_block_rows {
+                let (bs, be) = compute_band_ssim_psnr(
+                    l_raw, r_raw, lw_u, rw_u, lx0, ly0, rx0, ry0, ov_w, ov_h, by_idx, &mut accs,
+                );
+                sum_ssim += bs;
+                sum_sse += be;
+            }
+            (sum_ssim, sum_sse)
+        }
+    };
+
+    if total_sse_rgb == 0 {
+        return (Some(1.0), None);
+    }
+
+    let raw_ssim = (total_weighted_ssim / (total_overlap as f64)).clamp(0.0, 1.0);
+    let ssim = Some((raw_ssim * 10_000.0).round() / 10_000.0);
+
+    let mse = (total_sse_rgb as f64) / (3.0 * (total_overlap as f64));
+    let raw_psnr = 10.0 * ((255.0_f64 * 255.0_f64) / mse).log10();
+    let psnr_db = Some((raw_psnr.max(0.0) * 100.0).round() / 100.0);
+
+    (ssim, psnr_db)
+}
+
 /// Pixel-diffs two decoded RGBA buffers (top-left aligned) in parallel across rows using raw
 /// `&[u8]` slices with branch-free overlap vs overhang loops.
 pub fn diff_rgba_images(
@@ -1393,6 +1617,7 @@ pub fn diff_rgba_images(
     };
     let same_dimensions = lw == rw && lh == rh;
     let identical = same_dimensions && mismatched_pixels == 0;
+    let (ssim, psnr_db) = compute_image_quality_metrics(left, right, 0, 0);
 
     (
         diff_img,
@@ -1406,6 +1631,8 @@ pub fn diff_rgba_images(
             diff_bbox: bbox.finish(),
             svg_diff_stats: None,
             ignored_replaced_pixels: 0,
+            ssim,
+            psnr_db,
         },
     )
 }
@@ -1641,6 +1868,7 @@ pub fn diff_rgba_images_with_options(
     };
     let same_dimensions = lw == rw && lh == rh && ox == 0 && oy == 0;
     let identical = mismatched_pixels == 0 && lw == rw && lh == rh;
+    let (ssim, psnr_db) = compute_image_quality_metrics(left, right, ox, oy);
 
     (
         diff_img,
@@ -1654,6 +1882,8 @@ pub fn diff_rgba_images_with_options(
             diff_bbox: bbox.finish(),
             svg_diff_stats: None,
             ignored_replaced_pixels,
+            ssim,
+            psnr_db,
         },
     )
 }
@@ -1742,6 +1972,8 @@ pub fn compare_images_with_options(
                     diff_bbox: None,
                     svg_diff_stats: Some(svg_stats),
                     ignored_replaced_pixels: 0,
+                    ssim: None,
+                    psnr_db: None,
                 },
                 left_frame_count: 1,
                 right_frame_count: 1,
@@ -1796,6 +2028,8 @@ pub fn compare_images_with_options(
                     diff_bbox: None,
                     svg_diff_stats: None,
                     ignored_replaced_pixels: 0,
+                    ssim: None,
+                    psnr_db: None,
                 },
                 left_frame_count: left_frames,
                 right_frame_count: right_frames,
@@ -3442,5 +3676,189 @@ mod tests {
         // with a localized error (never panic, and never leak temp files).
         let err = decode_raster_frame(&heic, "stub.heic", 0);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn ssim_and_psnr_identical_images_return_one_and_none() {
+        let mut img = RgbaImage::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgba([((x * 7) % 256) as u8, ((y * 11) % 256) as u8, 120, 255]),
+                );
+            }
+        }
+        let (_, stats) = diff_rgba_images(&img, &img.clone(), 0, false);
+        assert!(stats.identical);
+        assert_eq!(stats.ssim, Some(1.0));
+        assert_eq!(stats.psnr_db, None);
+
+        // Verify camelCase serialization and backward-compatible serde(default) deserialization
+        let json = serde_json::to_string(&stats).unwrap();
+        assert!(json.contains("\"ssim\":1.0"));
+        assert!(json.contains("\"psnrDb\":null"));
+        let legacy_json = r#"{"totalPixels":16,"mismatchedPixels":0,"mismatchPercent":0.0,"maxChannelDelta":0,"identical":true,"sameDimensions":true}"#;
+        let parsed: ImageDiffStats = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.ssim, None);
+        assert_eq!(parsed.psnr_db, None);
+    }
+
+    #[test]
+    fn ssim_and_psnr_slight_change_matches_analytical_values() {
+        // 16x16 textured gradient; add uniform +2 delta to every RGB channel on right.
+        let mut left = RgbaImage::new(16, 16);
+        let mut right = RgbaImage::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                let r = (x * 12 + 20) as u8;
+                let g = (y * 12 + 20) as u8;
+                let b = ((x + y) * 6 + 30) as u8;
+                left.put_pixel(x, y, Rgba([r, g, b, 255]));
+                right.put_pixel(x, y, Rgba([r + 2, g + 2, b + 2, 255]));
+            }
+        }
+        let (_, stats) = diff_rgba_images_with_options(
+            &left,
+            &right,
+            &ImageCompareOptions {
+                tolerance: 0,
+                ..Default::default()
+            },
+        );
+        let ssim = stats.ssim.expect("ssim");
+        assert!(
+            ssim > 0.99 && ssim < 1.0,
+            "expected high SSIM for +2 luminance shift, got {ssim}"
+        );
+        // Exact analytical PSNR for uniform +2 delta per RGB channel:
+        // MSE = 4.0 -> 10 * log10(255^2 / 4) = 42.1102... -> 42.11 dB
+        assert_eq!(stats.psnr_db, Some(42.11));
+    }
+
+    #[test]
+    fn ssim_and_psnr_inverted_images_yield_low_ssim_and_low_psnr() {
+        // 1. Solid black vs solid white -> MSE = 255^2, PSNR = 0.0 dB, SSIM ~= 0.0001
+        let black = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 255]));
+        let white = RgbaImage::from_pixel(16, 16, Rgba([255, 255, 255, 255]));
+        let (_, bw_stats) = diff_rgba_images(&black, &white, 0, false);
+        assert_eq!(bw_stats.psnr_db, Some(0.0));
+        let bw_ssim = bw_stats.ssim.expect("bw ssim");
+        assert!(
+            (0.0..=0.01).contains(&bw_ssim),
+            "expected near-zero SSIM for black vs white, got {bw_ssim}"
+        );
+
+        // 2. Inverted high-contrast pattern -> negative raw covariance clamps cleanly to 0.0..=1.0
+        let mut pat = RgbaImage::new(16, 16);
+        let mut inv = RgbaImage::new(16, 16);
+        for y in 0u32..16 {
+            for x in 0u32..16 {
+                let v = if (x + y).is_multiple_of(2) { 240u8 } else { 15u8 };
+                pat.put_pixel(x, y, Rgba([v, v, v, 255]));
+                inv.put_pixel(x, y, Rgba([255 - v, 255 - v, 255 - v, 255]));
+            }
+        }
+        let (_, inv_stats) = diff_rgba_images(&pat, &inv, 0, false);
+        let inv_ssim = inv_stats.ssim.expect("inv ssim");
+        assert!(
+            (0.0..=0.1).contains(&inv_ssim),
+            "expected low clamped SSIM for inverted checkerboard, got {inv_ssim}"
+        );
+        let inv_psnr = inv_stats.psnr_db.expect("inv psnr");
+        assert!(
+            inv_psnr < 5.0,
+            "expected very low PSNR for inverted pattern, got {inv_psnr}"
+        );
+    }
+
+    #[test]
+    fn ssim_and_psnr_handle_small_under_8x8_and_non_multiple_of_8_edges() {
+        // 4x4 (< 8x8) uses single full-overlap block
+        let a4 = RgbaImage::from_pixel(4, 4, Rgba([80, 120, 160, 255]));
+        let mut b4 = a4.clone();
+        let (_, same4) = diff_rgba_images(&a4, &b4, 0, false);
+        assert_eq!(same4.ssim, Some(1.0));
+        assert_eq!(same4.psnr_db, None);
+
+        b4.put_pixel(2, 2, Rgba([200, 10, 10, 255]));
+        let (_, diff4) = diff_rgba_images(&a4, &b4, 0, false);
+        let s4 = diff4.ssim.expect("4x4 ssim");
+        assert!((0.0..1.0).contains(&s4), "expected 0 <= ssim < 1, got {s4}");
+        assert!(diff4.psnr_db.is_some());
+
+        // 1x1 edge case: never panics or divides by zero
+        let p1 = RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 255]));
+        let p2 = RgbaImage::from_pixel(1, 1, Rgba([200, 210, 220, 255]));
+        let (_, one_same) = diff_rgba_images(&p1, &p1, 0, false);
+        assert_eq!(one_same.ssim, Some(1.0));
+        assert_eq!(one_same.psnr_db, None);
+        let (_, one_diff) = diff_rgba_images(&p1, &p2, 0, false);
+        assert!(one_diff.ssim.is_some_and(|v| (0.0..1.0).contains(&v)));
+        assert!(one_diff.psnr_db.is_some());
+
+        // 10x10 with change ONLY in right/bottom remainder corner (9, 9) must be detected!
+        let a10 = RgbaImage::from_pixel(10, 10, Rgba([100, 100, 100, 255]));
+        let mut b10 = a10.clone();
+        b10.put_pixel(9, 9, Rgba([255, 0, 0, 255]));
+        let (_, edge_diff) = diff_rgba_images(&a10, &b10, 0, false);
+        assert!(edge_diff.ssim.is_some_and(|v| v < 1.0));
+        assert!(edge_diff.psnr_db.is_some());
+    }
+
+    #[test]
+    fn ssim_and_psnr_respect_alignment_offsets_and_parallel_path() {
+        // 160x160 (> 16,384 px) exercises the rayon parallel path as well as offset alignment
+        let mut left = RgbaImage::from_pixel(160, 160, Rgba([15, 25, 35, 255]));
+        let mut right = RgbaImage::from_pixel(160, 160, Rgba([15, 25, 35, 255]));
+        for y in 16..144 {
+            for x in 16..144 {
+                let px = Rgba([
+                    ((x * 3 + y) % 256) as u8,
+                    ((x + y * 5) % 256) as u8,
+                    ((x * 7 + y * 2) % 256) as u8,
+                    255,
+                ]);
+                left.put_pixel(x, y, px);
+                right.put_pixel(x - 4, y - 3, px);
+            }
+        }
+
+        // Unaligned (0, 0): shifted content -> lower SSIM and finite PSNR
+        let (_, unaligned) = diff_rgba_images_with_options(&left, &right, &ImageCompareOptions::default());
+        assert!(unaligned.ssim.is_some_and(|v| v < 0.9));
+        assert!(unaligned.psnr_db.is_some());
+
+        // Aligned (offset_x = 4, offset_y = 3): overlapping content matches identically -> SSIM = 1.0, PSNR = None
+        let (_, aligned) = diff_rgba_images_with_options(
+            &left,
+            &right,
+            &ImageCompareOptions {
+                offset_x: 4,
+                offset_y: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(aligned.ssim, Some(1.0));
+        assert_eq!(aligned.psnr_db, None);
+
+        // Negative offset (-4, -3) with swapped left/right also recovers perfect overlap
+        let (_, rev_aligned) = diff_rgba_images_with_options(
+            &right,
+            &left,
+            &ImageCompareOptions {
+                offset_x: -4,
+                offset_y: -3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rev_aligned.ssim, Some(1.0));
+        assert_eq!(rev_aligned.psnr_db, None);
+
+        // Disjoint offset with zero overlapping pixels returns (None, None) cleanly
+        let (no_ssim, no_psnr) = compute_image_quality_metrics(&left, &right, 500, 0);
+        assert_eq!(no_ssim, None);
+        assert_eq!(no_psnr, None);
     }
 }

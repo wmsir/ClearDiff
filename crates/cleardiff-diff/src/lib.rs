@@ -21,8 +21,8 @@ pub use patch::{
     PatchVisualHunk, PatchVisualPreview, PatchVisualRow, RejectedHunk, UnifiedPatch,
 };
 pub use report::{
-    export_text_diff_html, export_text_diff_html_localized,
-    export_three_way_merge_html_localized, export_unified_patch,
+    export_document_redline_html, export_document_redline_html_localized, export_text_diff_html,
+    export_text_diff_html_localized, export_three_way_merge_html_localized, export_unified_patch,
 };
 pub use semantic::{
     compare_semantic, extract_semantic_symbols, normalize_semantic_language, SemanticChangeKind,
@@ -35,12 +35,12 @@ pub use semantic_merge::{
 };
 pub use text::{
     compute_inline_spans, compute_line_detail_alignment, compute_word_inline_spans, diff_texts,
-    AlignedDiffRow, DelimitedIgnoreRule, DiffAlgorithmKind, DiffHunkSummary, DiffRowKind,
-    InlineSpan, LineDetailAlignment, LineDetailByte, LineDetailChar, MovedBlock, ReplacementRule,
-    TextDiffOptions, TextDiffResult, TextDiffStats, WhitespaceRule,
+    normalize_grammar_elements, AlignedDiffRow, DelimitedIgnoreRule, DiffAlgorithmKind,
+    DiffHunkSummary, DiffRowKind, InlineSpan, LineDetailAlignment, LineDetailByte, LineDetailChar,
+    MovedBlock, ReplacementRule, TextDiffOptions, TextDiffResult, TextDiffStats, WhitespaceRule,
 };
 pub use transform::{
-    format_ini, format_json, format_structured_text, format_toml, format_xml,
+    dedupe_lines, format_ini, format_json, format_structured_text, format_toml, format_xml,
     format_xml_sorted_attrs, format_yaml, remove_blank_lines, reverse_lines, sort_lines,
     trim_trailing_whitespace,
 };

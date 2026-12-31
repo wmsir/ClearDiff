@@ -2,16 +2,18 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { t, tr } from '../i18n';
+import { localeTag, t, tr } from '../i18n';
 import {
   cancelScanJob,
   detectSessionKind,
   executeFolderSync,
+  exportSyncPlanHtml,
   isHarmonyRuntime,
   isTauriRuntime,
   loadSessionStore,
   pickFolder,
   planFolderSync,
+  saveExportReport,
 } from '../api/ipc';
 import type {
   CompareCriteria,
@@ -100,14 +102,21 @@ const syncPermissions = ref(
     ? (props.defaultOptions['folderSync.syncPermissions'] as boolean)
     : false,
 );
+const verifyAfterCopy = ref(
+  typeof props.defaultOptions?.['folderSync.verifyAfterCopy'] === 'boolean'
+    ? (props.defaultOptions['folderSync.verifyAfterCopy'] as boolean)
+    : false,
+);
 const hasRemoteRoot = computed(
   () => leftInput.value.trim().startsWith('remote://') || rightInput.value.trim().startsWith('remote://'),
 );
 const loading = ref(false);
 const activeScanJobId = ref<string | null>(null);
 const executing = ref(false);
+const exportingReport = ref(false);
 const plan = shallowRef<SyncPlan | null>(null);
 const lastReport = shallowRef<SyncExecutionReport | null>(null);
+const lastRunVerified = ref(false);
 
 function makeScanJobId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -156,7 +165,33 @@ function persistOptions() {
     'folderSync.masks': maskInput.value,
     'folderSync.backupDir': backupDirInput.value.trim(),
     'folderSync.syncPermissions': syncPermissions.value,
+    'folderSync.verifyAfterCopy': verifyAfterCopy.value,
   });
+}
+
+async function exportSyncHtmlReport() {
+  if (!plan.value || exportingReport.value) return;
+  exportingReport.value = true;
+  try {
+    const html = await exportSyncPlanHtml(plan.value, lastReport.value, localeTag());
+    const saved = await saveExportReport(
+      `folder-sync-report-${Date.now()}.html`,
+      html,
+      'HTML Report',
+      ['html'],
+    );
+    if (saved) {
+      emit(
+        'notify',
+        tr('已导出同步 HTML 报告：', 'Exported sync HTML report: ') + saved,
+        'success',
+      );
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    exportingReport.value = false;
+  }
 }
 
 async function browseBackupDir() {
@@ -352,11 +387,13 @@ async function runSyncNow() {
   }
 
   executing.value = true;
+  const doVerify = verifyAfterCopy.value;
   try {
     const syncOpts: SyncOptions = {
       permanentDelete: permanent,
       backupDir: backupDirInput.value.trim() || null,
       syncPermissions: syncPermissions.value,
+      verifyAfterCopy: doVerify,
     };
     const report = await executeFolderSync(
       plan.value.leftRoot,
@@ -365,22 +402,32 @@ async function runSyncNow() {
       syncOpts,
     );
     lastReport.value = report;
-    emit(
-      'notify',
-      report.errors.length
-        ? t('msg.sync.doneWithErrors', {
-            copied: report.copiedFiles,
-            bytes: formatBytes(report.bytesTransferred),
-            deleted: report.deletedItems,
-            errors: report.errors.length,
-          })
-        : t('msg.sync.done', {
-            copied: report.copiedFiles,
-            bytes: formatBytes(report.bytesTransferred),
-            deleted: report.deletedItems,
-          }),
-      report.errors.length ? 'error' : 'success',
-    );
+    lastRunVerified.value = doVerify;
+    const verifyFail = report.verificationFailures ?? 0;
+    const verifiedCount = report.verifiedFiles ?? 0;
+    const totalErrCount = report.errors.length + verifyFail;
+    const baseNotify = totalErrCount > 0
+      ? t('msg.sync.doneWithErrors', {
+          copied: report.copiedFiles,
+          bytes: formatBytes(report.bytesTransferred),
+          deleted: report.deletedItems,
+          errors: totalErrCount,
+        })
+      : t('msg.sync.done', {
+          copied: report.copiedFiles,
+          bytes: formatBytes(report.bytesTransferred),
+          deleted: report.deletedItems,
+        });
+    const verifySuffix =
+      doVerify || verifiedCount > 0 || verifyFail > 0
+        ? ' · '
+          + tr('已校验 ', 'Verified ')
+          + String(verifiedCount)
+          + (verifyFail > 0
+            ? ' / ' + tr('校验失败 ', 'Verify Failed ') + String(verifyFail)
+            : '')
+        : '';
+    emit('notify', baseNotify + verifySuffix, totalErrCount > 0 ? 'error' : 'success');
     // Preserve lastReport (and any errors) while refreshing the preview list!
     await previewSync({ preserveReport: true });
   } catch (err) {
@@ -624,6 +671,17 @@ onMounted(() => {
       </label>
 
       <div style="flex: 1" />
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-sync-export-html"
+        :disabled="!plan || exportingReport"
+        :title="tr('导出当前同步计划与执行结果为独立 HTML 报告', 'Export current sync plan and execution summary as an HTML report')"
+        @click="exportSyncHtmlReport"
+      >
+        <Icon name="download" :size="13" />
+        {{ tr('导出同步报告 (HTML)', 'Export Sync Report') }}
+      </button>
       <button class="btn sm" :disabled="!leftInput || !rightInput" @click="emit('save-session', leftInput, rightInput)">
         <Icon name="save" :size="13" />
         {{ t('saveSession') }}
@@ -700,6 +758,18 @@ onMounted(() => {
         />
         {{ t('folder.adv.comparePermissions') }}
       </label>
+      <label
+        class="sync-del-mode"
+        :title="tr('每次复制文件完成后重新核验源与目标的 SHA-256 哈希，确保零损传输', 'Re-compute and compare SHA-256 hashes after each file copy to guarantee integrity')"
+      >
+        <input
+          v-model="verifyAfterCopy"
+          type="checkbox"
+          data-testid="chk-sync-verify-copy"
+          @change="persistOptions"
+        />
+        {{ tr('复制后校验 SHA-256', 'Verify SHA-256 after copy') }}
+      </label>
       <span v-if="hasRemoteRoot" class="stat-pill blue" data-testid="sync-remote-badge">
         <Icon name="globe" :size="11" />
         {{ t('folder.adv.remoteSync') }}
@@ -746,7 +816,8 @@ onMounted(() => {
       <span
         v-if="lastReport"
         class="stat-pill"
-        :class="lastReport.errors.length ? 'red' : 'green'"
+        data-testid="sync-last-report-pill"
+        :class="lastReport.errors.length || (lastReport.verificationFailures ?? 0) > 0 ? 'red' : 'green'"
         style="margin-left: auto"
       >
         {{ tr('上次执行', 'Last run') }}:
@@ -755,21 +826,43 @@ onMounted(() => {
         <template v-if="lastReport.backedUpCount">
           / {{ t('folder.adv.backupDir') }} {{ lastReport.backedUpCount }}
         </template>
+        <template
+          v-if="
+            lastRunVerified ||
+            (lastReport.verifiedFiles ?? 0) > 0 ||
+            (lastReport.verificationFailures ?? 0) > 0
+          "
+        >
+          / {{ tr('SHA-256 已校验', 'Verified') }} {{ lastReport.verifiedFiles ?? 0 }}
+          <template v-if="(lastReport.verificationFailures ?? 0) > 0">
+            / {{ tr('校验失败', 'Verify Failed') }} {{ lastReport.verificationFailures }}
+          </template>
+        </template>
         / {{ tr('错误', 'Errors') }} {{ lastReport.errors.length }}
       </span>
     </div>
 
     <!-- Visible Error Drawer from Last Sync Execution -->
-    <div v-if="lastReport && lastReport.errors.length > 0" class="sync-errors-box">
+    <div
+      v-if="lastReport && (lastReport.errors.length > 0 || (lastReport.verificationFailures ?? 0) > 0)"
+      class="sync-errors-box"
+    >
       <div class="sync-errors-head">
         <span>
-          {{ t('msg.sync.lastErrorsHeader', { count: lastReport.errors.length }) }}
+          {{
+            t('msg.sync.lastErrorsHeader', {
+              count: lastReport.errors.length + (lastReport.verificationFailures ?? 0),
+            })
+          }}
         </span>
         <button class="btn sm ghost" :title="tr('关闭错误面板', 'Dismiss errors')" :aria-label="tr('关闭错误面板', 'Dismiss errors')" @click="lastReport = null">
           <Icon name="close" :size="11" />
         </button>
       </div>
       <div class="sync-errors-list">
+        <div v-if="(lastReport.verificationFailures ?? 0) > 0" class="sync-error-line mono">
+          {{ tr('SHA-256 校验失败文件数：', 'Post-copy SHA-256 verification failures: ') }}{{ lastReport.verificationFailures }}
+        </div>
         <div v-for="(err, idx) in lastReport.errors" :key="idx" class="sync-error-line mono">{{ err }}</div>
       </div>
     </div>

@@ -1439,6 +1439,8 @@ mod tests {
             author: String::new(),
             date: date.to_string(),
             subject: String::new(),
+            parents: Vec::new(),
+            refs: Vec::new(),
         };
         let merged = merge_by_date(
             vec![mk("a", "2026-12-03 10:00"), mk("c", "2026-12-01 10:00")],

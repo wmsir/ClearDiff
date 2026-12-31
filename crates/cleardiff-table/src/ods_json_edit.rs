@@ -1702,6 +1702,20 @@ fn write_xlsx_workbook_bytes(sheets: &[(String, Vec<Vec<String>>)]) -> CoreResul
     Ok(cursor.into_inner())
 }
 
+/// Writes a 2D cell grid directly to a single-sheet `.xlsx` file atomically.
+pub(crate) fn export_grid_as_xlsx(
+    output_xlsx_path: &Path,
+    sheet_name: Option<&str>,
+    rows: &[Vec<String>],
+) -> CoreResult<usize> {
+    validate_path(output_xlsx_path)?;
+    let sname = sanitize_xlsx_sheet_name(sheet_name.unwrap_or("Sheet1"), 1);
+    let sheets_data = vec![(sname, rows.to_vec())];
+    let xlsx_bytes = write_xlsx_workbook_bytes(&sheets_data)?;
+    atomic_write_bytes(output_xlsx_path, &xlsx_bytes)?;
+    Ok(rows.len())
+}
+
 /// Loads any supported table (including legacy binary `.xls` / `.xlsb`, multi-sheet workbooks,
 /// `.ods`, `.html`, `.csv`, `.tsv`, `.json`), applies `edits` to the target sheet, and writes
 /// a clean `.xlsx` workbook atomically to `output_xlsx_path`.
@@ -1828,6 +1842,70 @@ pub fn export_table_as_xlsx(
         };
         let sname = sanitize_xlsx_sheet_name(sheet_name.unwrap_or("Sheet1"), 1);
         sheets_data.push((sname, rows));
+        target_idx = 0;
+    } else if crate::sqlite_reader::is_sqlite_ext(&ext) {
+        let raw = read_table_file_bounded(source_path, "导出")?;
+        let db = crate::sqlite_reader::SqliteDatabase::parse(raw)?;
+        let names = db.table_names();
+        if names.is_empty() {
+            sheets_data.push(("Sheet1".to_string(), Vec::new()));
+            target_idx = 0;
+        } else {
+            target_idx = match sheet_name {
+                Some(wanted) => names
+                    .iter()
+                    .position(|n| n == wanted)
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "SQLite 数据库中不存在表 {wanted} / SQLite table not found: {wanted}"
+                        ))
+                    })?,
+                None => 0,
+            };
+            for (idx, name) in names.iter().enumerate() {
+                let tbl = db.load_table(Some(name))?;
+                let mut grid = Vec::with_capacity(tbl.rows.len() + usize::from(!tbl.headers.is_empty()));
+                if !tbl.headers.is_empty() {
+                    grid.push(tbl.headers);
+                }
+                grid.extend(tbl.rows);
+                sheets_data.push((sanitize_xlsx_sheet_name(name, idx + 1), grid));
+            }
+        }
+    } else if crate::extra_formats::is_markdown_ext(&ext) {
+        let raw = read_table_file_bounded(source_path, "导出")?;
+        let (text, _, _, _) = decode_bytes(&raw, None);
+        let parsed = crate::extra_formats::parse_markdown_tables(&text)?;
+        if parsed.is_empty() {
+            sheets_data.push(("Sheet1".to_string(), Vec::new()));
+            target_idx = 0;
+        } else {
+            target_idx = match sheet_name {
+                Some(wanted) => parsed
+                    .iter()
+                    .position(|t| t.name == wanted)
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "Markdown 文档中不存在表格 {wanted} / Markdown table not found: {wanted}"
+                        ))
+                    })?,
+                None => 0,
+            };
+            for (idx, tbl) in parsed.into_iter().enumerate() {
+                sheets_data.push((sanitize_xlsx_sheet_name(&tbl.name, idx + 1), tbl.rows));
+            }
+        }
+    } else if crate::extra_formats::is_jsonl_ext(&ext) {
+        let raw = read_table_file_bounded(source_path, "导出")?;
+        let (text, _, _, _) = decode_bytes(&raw, None);
+        let loaded = crate::extra_formats::load_jsonl_table_from_text(&text)?;
+        let mut grid = Vec::with_capacity(loaded.rows.len() + usize::from(!loaded.headers.is_empty()));
+        if !loaded.headers.is_empty() {
+            grid.push(loaded.headers);
+        }
+        grid.extend(loaded.rows);
+        let sname = sanitize_xlsx_sheet_name(sheet_name.unwrap_or("Sheet1"), 1);
+        sheets_data.push((sname, grid));
         target_idx = 0;
     } else {
         let loaded = load_table_file_with_options(source_path, sheet_name, None, false, false)?;

@@ -97,6 +97,12 @@ pub struct TextDiffOptions {
     #[serde(default)]
     pub ignore_numbers: bool,
     #[serde(default)]
+    pub ignore_strings: bool,
+    #[serde(default)]
+    pub ignore_keywords: bool,
+    #[serde(default)]
+    pub ignore_identifiers: bool,
+    #[serde(default)]
     pub detect_moved: bool,
     #[serde(default = "default_moved_min_lines")]
     pub moved_min_lines: usize,
@@ -136,6 +142,9 @@ impl Default for TextDiffOptions {
             compute_inline: true,
             word_level_inline: false,
             ignore_numbers: false,
+            ignore_strings: false,
+            ignore_keywords: false,
+            ignore_identifiers: false,
             detect_moved: false,
             moved_min_lines: default_moved_min_lines(),
             ignore_columns: Vec::new(),
@@ -419,6 +428,380 @@ fn normalize_numbers(line: &str) -> String {
     out
 }
 
+/// Upper byte bound for single-line lexical grammar normalization to guarantee bounded CPU/memory.
+const MAX_GRAMMAR_NORM_LINE_BYTES: usize = 262_144;
+
+fn find_closing_quote_utf8(line: &str, start: usize, quote: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut j = start;
+    while j < len {
+        let b = bytes[j];
+        if b == b'\\' {
+            j += 1;
+            if j < len {
+                if bytes[j] < 0x80 {
+                    j += 1;
+                } else if let Some(ch) = line[j..].chars().next() {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == quote {
+            return Some(j);
+        }
+        if b < 0x80 {
+            j += 1;
+        } else if let Some(ch) = line[j..].chars().next() {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn is_programming_keyword(token: &str) -> bool {
+    matches!(
+        token,
+        // Core programming keywords across C/C++/Java/C#/Go/JS/TS/Python/Swift/Kotlin/etc.
+        "fn"
+            | "func"
+            | "function"
+            | "def"
+            | "pub"
+            | "public"
+            | "private"
+            | "protected"
+            | "internal"
+            | "let"
+            | "const"
+            | "var"
+            | "mut"
+            | "val"
+            | "static"
+            | "extern"
+            | "readonly"
+            | "final"
+            | "volatile"
+            | "inline"
+            | "auto"
+            | "class"
+            | "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "interface"
+            | "impl"
+            | "type"
+            | "typedef"
+            | "record"
+            | "abstract"
+            | "virtual"
+            | "override"
+            | "sealed"
+            | "extends"
+            | "implements"
+            | "if"
+            | "else"
+            | "elif"
+            | "for"
+            | "while"
+            | "loop"
+            | "do"
+            | "match"
+            | "switch"
+            | "case"
+            | "default"
+            | "break"
+            | "continue"
+            | "return"
+            | "yield"
+            | "goto"
+            | "try"
+            | "catch"
+            | "except"
+            | "finally"
+            | "throw"
+            | "throws"
+            | "raise"
+            | "import"
+            | "export"
+            | "from"
+            | "as"
+            | "use"
+            | "using"
+            | "mod"
+            | "module"
+            | "package"
+            | "namespace"
+            | "crate"
+            | "async"
+            | "await"
+            | "defer"
+            | "go"
+            | "chan"
+            | "select"
+            | "new"
+            | "delete"
+            | "typeof"
+            | "instanceof"
+            | "sizeof"
+            | "in"
+            | "of"
+            | "is"
+            | "and"
+            | "or"
+            | "not"
+            | "where"
+            | "move"
+            | "ref"
+            | "dyn"
+            | "unsafe"
+            | "super"
+            | "self"
+            | "this"
+            | "lambda"
+            | "pass"
+            | "with"
+            | "global"
+            | "nonlocal"
+            | "del"
+            | "assert"
+            | "void"
+            // Unambiguous lowercase SQL DDL/DML keywords
+            | "create"
+            | "table"
+            | "join"
+            | "insert"
+            | "into"
+            | "update"
+            | "drop"
+            | "alter"
+            | "having"
+            | "distinct"
+            | "inner"
+            | "outer"
+            // Uppercase SQL keywords
+            | "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "OUTER"
+            | "FULL"
+            | "CROSS"
+            | "ON"
+            | "CREATE"
+            | "TABLE"
+            | "ALTER"
+            | "DROP"
+            | "INSERT"
+            | "INTO"
+            | "VALUES"
+            | "UPDATE"
+            | "SET"
+            | "DELETE"
+            | "INDEX"
+            | "VIEW"
+            | "DATABASE"
+            | "SCHEMA"
+            | "PRIMARY"
+            | "FOREIGN"
+            | "KEY"
+            | "REFERENCES"
+            | "CONSTRAINT"
+            | "UNIQUE"
+            | "CHECK"
+            | "DEFAULT"
+            | "GROUP"
+            | "ORDER"
+            | "BY"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "DISTINCT"
+            | "UNION"
+            | "ALL"
+            | "AS"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "IN"
+            | "IS"
+            | "LIKE"
+            | "ILIKE"
+            | "BETWEEN"
+            | "EXISTS"
+            | "CASE"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "IF"
+            | "WITH"
+            | "RETURNING"
+            | "ASC"
+            | "DESC"
+            | "BEGIN"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "TRANSACTION"
+            | "GRANT"
+            | "REVOKE"
+            | "TRUNCATE"
+            | "REPLACE"
+            | "EXPLAIN"
+            | "CASCADE"
+            | "RESTRICT"
+            | "TEMPORARY"
+            | "TEMP"
+            | "TRIGGER"
+            | "PROCEDURE"
+            | "FUNCTION"
+    )
+}
+
+fn is_literal_word(token: &str) -> bool {
+    matches!(
+        token,
+        "true" | "false" | "True" | "False" | "null" | "NULL" | "nil" | "None" | "undefined" | "NaN" | "Infinity"
+    )
+}
+
+/// Fast, bounded, single-pass UTF-8-safe lexical normalizer for grammar-element importance rules:
+/// - `ignore_strings`: replaces single-line `"..."`, `'...'`, and `` `...` `` string literals
+///   (respecting backslash escapes) with `<STR>`.
+/// - `ignore_keywords`: removes recognized whole-word programming/SQL keywords along with
+///   redundant separator whitespace so modifier/keyword-only edits become unimportant.
+/// - `ignore_identifiers`: replaces non-keyword, non-literal identifier tokens with `<ID>`
+///   so structural, numeric, boolean, and operator changes stand out.
+pub fn normalize_grammar_elements(
+    line: &str,
+    ignore_strings: bool,
+    ignore_keywords: bool,
+    ignore_identifiers: bool,
+) -> String {
+    if (!ignore_strings && !ignore_keywords && !ignore_identifiers)
+        || line.is_empty()
+        || line.len() > MAX_GRAMMAR_NORM_LINE_BYTES
+    {
+        return line.to_string();
+    }
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut no_more_dquote = false;
+    let mut no_more_squote = false;
+    let mut no_more_bquote = false;
+
+    while i < len {
+        let b = bytes[i];
+
+        // 1. String literals (`"..."`, `'...'`, `` `...` ``), always lexed so inner tokens are not
+        //    misclassified as keywords or identifiers when `ignore_strings` is false.
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let no_more = match b {
+                b'"' => &mut no_more_dquote,
+                b'\'' => &mut no_more_squote,
+                _ => &mut no_more_bquote,
+            };
+            if !*no_more {
+                if let Some(close_pos) = find_closing_quote_utf8(line, i + 1, b) {
+                    if ignore_strings {
+                        out.push_str("<STR>");
+                    } else {
+                        out.push_str(&line[i..=close_pos]);
+                    }
+                    i = close_pos + 1;
+                    continue;
+                }
+                *no_more = true;
+            }
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        // 2. Numeric literals (including hex/binary/octal prefixes and type suffixes like `0xFF`, `42u64`)
+        //    emitted verbatim so suffixes/hex digits are never misclassified as identifiers.
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+
+        // 3. Whole-word identifier / keyword tokens (ASCII or Unicode alphabetic + `_`).
+        let is_ident_start = if b < 0x80 {
+            b.is_ascii_alphabetic() || b == b'_'
+        } else {
+            line[i..].chars().next().is_some_and(char::is_alphabetic)
+        };
+        if is_ident_start {
+            let start = i;
+            let mut end = start;
+            for (rel, ch) in line[start..].char_indices() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    end = start + rel + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let token = &line[start..end];
+            i = end;
+
+            if is_programming_keyword(token) {
+                if ignore_keywords {
+                    let ws_start = i;
+                    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                        i += 1;
+                    }
+                    // If the keyword sat at end-of-line after separating spaces, trim those spaces
+                    // while preserving pure leading indentation.
+                    if i == len && i == ws_start && out.bytes().any(|c| c != b' ' && c != b'\t') {
+                        while out.ends_with(' ') || out.ends_with('\t') {
+                            out.pop();
+                        }
+                    }
+                } else {
+                    out.push_str(token);
+                }
+            } else if is_literal_word(token) {
+                out.push_str(token);
+            } else if ignore_identifiers {
+                out.push_str("<ID>");
+            } else {
+                out.push_str(token);
+            }
+            continue;
+        }
+
+        // 4. Operators, whitespace, punctuation, and non-alphabetic Unicode characters verbatim.
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
 /// Normalizes and merges 1-based inclusive character column ranges `(start, end)` into
 /// sorted, non-overlapping ranges.
 fn merge_column_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
@@ -659,6 +1042,9 @@ fn normalize_line_for_compare<'a>(
     // Zero-allocation fast path when no text normalization rules are active (the default).
     if !opts.ignore_comments
         && !opts.ignore_numbers
+        && !opts.ignore_strings
+        && !opts.ignore_keywords
+        && !opts.ignore_identifiers
         && ctx.regexes.is_empty()
         && ctx.column_ranges.is_empty()
         && ctx.delimited_rules.is_empty()
@@ -686,6 +1072,15 @@ fn normalize_line_for_compare<'a>(
 
     if opts.ignore_comments {
         s = strip_simple_comments_stateful(&s, &mut state.in_block_comment);
+    }
+
+    if opts.ignore_strings || opts.ignore_keywords || opts.ignore_identifiers {
+        s = normalize_grammar_elements(
+            &s,
+            opts.ignore_strings,
+            opts.ignore_keywords,
+            opts.ignore_identifiers,
+        );
     }
 
     if opts.ignore_numbers {
@@ -3552,5 +3947,215 @@ row3 = keep";
             .invisible_warnings
             .iter()
             .any(|w| w.contains("Tab count differs")));
+    }
+
+    #[test]
+    fn grammar_ignore_strings_handles_double_single_backtick_and_escapes() {
+        let left = concat!(
+            "let a = \"hello \\\"world\\\"\";\n",
+            "let b = 'single \\'quoted\\'';\n",
+            "let c = `template \\`str\\``;\n",
+            "let d = \"path\\\\\";\n",
+            "let same = \"exact\";\n",
+            "let num = 100;\n",
+            "// don't swallow apostrophe: x = 1"
+        );
+        let right = concat!(
+            "let a = \"goodbye\";\n",
+            "let b = \"switched quote kind\";\n",
+            "let c = 'another string';\n",
+            "let d = \"other\\\\\";\n",
+            "let same = \"exact\";\n",
+            "let num = 200;\n",
+            "// don't swallow apostrophe: x = 2"
+        );
+
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_strings: true,
+                ..Default::default()
+            },
+        );
+
+        // Lines 1..=4 differ only in string literals -> Unimportant
+        assert_eq!(res.rows[0].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[1].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[2].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[3].kind, DiffRowKind::Unimportant);
+        // Line 5 is exact equal -> Equal
+        assert_eq!(res.rows[4].kind, DiffRowKind::Equal);
+        // Line 6 differs in number & line 7 has unclosed apostrophe + differing number -> Changed
+        assert_eq!(res.rows[5].kind, DiffRowKind::Changed);
+        assert_eq!(res.rows[6].kind, DiffRowKind::Changed);
+        assert_eq!(res.stats.unimportant_lines, 4);
+        assert_eq!(res.stats.same_lines, 1);
+        assert_eq!(res.stats.changed_lines, 2);
+    }
+
+    #[test]
+    fn grammar_ignore_keywords_matches_whole_words_across_languages_and_sql() {
+        let left = concat!(
+            "let count = 10;\n",
+            "  pub async fn process(x: i32) -> i32\n",
+            "SELECT id, name FROM users INNER JOIN orders ON id = user_id WHERE active = 1\n",
+            "CREATE TABLE items (id INT)\n",
+            "fn_name(1);\n",
+            "value return\n",
+            "  let indented = 1;"
+        );
+        let right = concat!(
+            "const count = 10;\n",
+            "  fn process(x: i32) -> i32\n",
+            "select id, name from users LEFT JOIN orders ON id = user_id where active = 1\n",
+            "ALTER TABLE items (id INT)\n",
+            "func_name(1);\n",
+            "value\n",
+            "    const indented = 1;"
+        );
+
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_keywords: true,
+                ..Default::default()
+            },
+        );
+
+        // Lines 1..=4 differ only in keywords -> Unimportant
+        assert_eq!(res.rows[0].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[1].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[2].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[3].kind, DiffRowKind::Unimportant);
+        // Line 5: `fn_name` vs `func_name` are whole-word identifiers, NOT keywords -> Changed
+        assert_eq!(res.rows[4].kind, DiffRowKind::Changed);
+        // Line 6: trailing keyword `return` stripped cleanly -> Unimportant
+        assert_eq!(res.rows[5].kind, DiffRowKind::Unimportant);
+        // Line 7: leading indentation preserved under WhitespaceRule::Exact -> Changed
+        assert_eq!(res.rows[6].kind, DiffRowKind::Changed);
+        assert_eq!(res.stats.unimportant_lines, 5);
+        assert_eq!(res.stats.changed_lines, 2);
+    }
+
+    #[test]
+    fn grammar_ignore_identifiers_highlights_structural_numeric_and_operator_changes() {
+        let left = concat!(
+            "let total_amount = unit_price * 100;\n",
+            "let mask = 0xFF;\n",
+            "let enabled = true;\n",
+            "let flag = true;\n",
+            "let msg = \"alpha\";\n",
+            "if lhs < rhs { compute(a, b); }\n",
+            "if lhs < rhs { compute(a, b); }\n",
+            "let x = 1;"
+        );
+        let right = concat!(
+            "let grand_sum = item_cost * 100;\n",
+            "let mask = 0x0A;\n",
+            "let active = true;\n",
+            "let ready = false;\n",
+            "let label = \"beta\";\n",
+            "if left > right { compute(a, b); }\n",
+            "if left < right { run(p, q, r); }\n",
+            "const y = 1;"
+        );
+
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_identifiers: true,
+                ..Default::default()
+            },
+        );
+
+        // Line 1: only identifiers renamed (`total_amount`/`unit_price` -> `grand_sum`/`item_cost`) -> Unimportant
+        assert_eq!(res.rows[0].kind, DiffRowKind::Unimportant);
+        // Line 2: hex numeric literal changed (`0xFF` -> `0x0A`) -> Changed
+        assert_eq!(res.rows[1].kind, DiffRowKind::Changed);
+        // Line 3: identifier renamed, boolean literal `true` unchanged -> Unimportant
+        assert_eq!(res.rows[2].kind, DiffRowKind::Unimportant);
+        // Line 4: boolean literal flipped (`true` -> `false`) -> Changed
+        assert_eq!(res.rows[3].kind, DiffRowKind::Changed);
+        // Line 5: string literal changed while `ignore_strings` is false -> Changed
+        assert_eq!(res.rows[4].kind, DiffRowKind::Changed);
+        // Line 6: operator changed (`<` -> `>`) -> Changed
+        assert_eq!(res.rows[5].kind, DiffRowKind::Changed);
+        // Line 7: structural arity changed (2 args -> 3 args) -> Changed
+        assert_eq!(res.rows[6].kind, DiffRowKind::Changed);
+        // Line 8: keyword changed (`let` -> `const`) while `ignore_keywords` is false -> Changed
+        assert_eq!(res.rows[7].kind, DiffRowKind::Changed);
+        assert_eq!(res.stats.unimportant_lines, 2);
+        assert_eq!(res.stats.changed_lines, 6);
+    }
+
+    #[test]
+    fn grammar_importance_combinations_unicode_safety_and_serde_compat() {
+        // Combined strings + keywords + identifiers + numbers
+        let left = "pub fn greet(用户名称: &str) { log(\"你好\\\"世界\\\" 🚀\", 10); }";
+        let right = "async def welcome(café_用户: &str) { print('こんにちは', 20); }";
+
+        let combined_no_num = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_strings: true,
+                ignore_keywords: true,
+                ignore_identifiers: true,
+                ..Default::default()
+            },
+        );
+        // Only number `10` vs `20` remains different
+        assert_eq!(combined_no_num.stats.changed_lines, 1);
+
+        let combined_with_num = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_strings: true,
+                ignore_keywords: true,
+                ignore_identifiers: true,
+                ignore_numbers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined_with_num.stats.changed_lines, 0);
+        assert_eq!(combined_with_num.stats.unimportant_lines, 1);
+
+        // Non-ASCII & malformed escape safety (must NEVER panic on multi-byte char after `\`)
+        let tricky_utf8 = "\"测试\\中文\" + '日本語\\🚀 + `未闭合\\α` + 变量_1";
+        let normalized = normalize_grammar_elements(tricky_utf8, true, true, true);
+        assert!(normalized.contains("<STR>"));
+        assert!(normalized.contains("<ID>"));
+
+        // Pathological repeated & unclosed quote inputs stay linear and bounded
+        let repeated_empty = "'".repeat(20_000);
+        let started = Instant::now();
+        let out_empty = normalize_grammar_elements(&repeated_empty, true, true, true);
+        assert_eq!(out_empty.len(), 10_000 * "<STR>".len());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let unclosed_escaped = format!("'{}", "\\'".repeat(10_000));
+        let started_unclosed = Instant::now();
+        let out_unclosed = normalize_grammar_elements(&unclosed_escaped, true, true, true);
+        assert_eq!(out_unclosed.len(), unclosed_escaped.len());
+        assert!(started_unclosed.elapsed() < Duration::from_secs(1));
+
+        // Serde backward compatibility & camelCase round-trip
+        let legacy: TextDiffOptions =
+            serde_json::from_str(r#"{"ignoreCase":true}"#).expect("legacy options");
+        assert!(!legacy.ignore_strings);
+        assert!(!legacy.ignore_keywords);
+        assert!(!legacy.ignore_identifiers);
+
+        let modern: TextDiffOptions = serde_json::from_str(
+            r#"{"ignoreStrings":true,"ignoreKeywords":true,"ignoreIdentifiers":true}"#,
+        )
+        .expect("modern options");
+        assert!(modern.ignore_strings);
+        assert!(modern.ignore_keywords);
+        assert!(modern.ignore_identifiers);
     }
 }

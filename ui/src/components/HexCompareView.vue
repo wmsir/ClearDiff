@@ -2,11 +2,13 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
+import HexAnalysisDrawer from './hex/HexAnalysisDrawer.vue';
 import { t, tr } from '../i18n';
 import {
   applyHexEdits,
   compareFileInfo,
   computeFileChecksums,
+  decodeHexBytesAsText,
   exportHexDiffHtml,
   findAndReplaceHex,
   findHexPattern,
@@ -37,6 +39,7 @@ import type {
   HexScanSummary,
   HexSearchMode,
   HexSegmentKind,
+  HexTextEncoding,
   SessionKind,
 } from '../api/types';
 import { formatBytes } from '../utils/format';
@@ -97,6 +100,11 @@ const initBpr = d.bytesPerRow === 8 || d.bytesPerRow === 16 || d.bytesPerRow ===
 const initResync = typeof d.resyncEnabled === 'boolean' ? d.resyncEnabled : false;
 const initResyncWindow = typeof d.resyncWindow === 'number' && d.resyncWindow >= 64 ? d.resyncWindow : 1024;
 const initLittleEndian = typeof d.littleEndian === 'boolean' ? d.littleEndian : true;
+const VALID_HEX_TEXT_ENCODINGS: readonly HexTextEncoding[] = ['ascii', 'utf8', 'utf16le', 'gbk', 'ebcdic'];
+const initTextEncoding: HexTextEncoding =
+  typeof d.textEncoding === 'string' && (VALID_HEX_TEXT_ENCODINGS as readonly string[]).includes(d.textEncoding)
+    ? (d.textEncoding as HexTextEncoding)
+    : 'ascii';
 
 const ROWS_PER_PAGE = 128;
 
@@ -109,6 +117,7 @@ const loadedRightPath = ref('');
 // Options
 const bytesPerRow = ref<8 | 16 | 32>(initBpr);
 const byteGroupSize = ref<1 | 2 | 4 | 8>(8);
+const textEncoding = ref<HexTextEncoding>(initTextEncoding);
 const resyncEnabled = ref(initResync);
 const resyncWindow = ref(initResyncWindow);
 const resyncMinMatch = ref(8);
@@ -117,12 +126,25 @@ const fileInfoModal = shallowRef<FileInfoCompare | null>(null);
 const fileInfoLoading = ref(false);
 const pageSize = computed(() => ROWS_PER_PAGE * bytesPerRow.value);
 
-watch([bytesPerRow, resyncEnabled, resyncWindow, littleEndian], () => {
+const TEXT_ENCODING_LABELS: Record<HexTextEncoding, string> = {
+  ascii: 'ASCII',
+  utf8: 'UTF-8',
+  utf16le: 'UTF-16LE',
+  gbk: 'GBK',
+  ebcdic: 'EBCDIC',
+};
+const textEncodingLabel = computed(() => TEXT_ENCODING_LABELS[textEncoding.value] ?? 'ASCII');
+const isSingleByteTextEncoding = computed(
+  () => textEncoding.value === 'ascii' || textEncoding.value === 'ebcdic',
+);
+
+watch([bytesPerRow, resyncEnabled, resyncWindow, littleEndian, textEncoding], () => {
   emit('update-default-options', {
     bytesPerRow: bytesPerRow.value,
     resyncEnabled: resyncEnabled.value,
     resyncWindow: resyncWindow.value,
     littleEndian: littleEndian.value,
+    textEncoding: textEncoding.value,
   });
 });
 
@@ -145,6 +167,7 @@ const hexEditBusy = ref(false);
 
 // Binary Structure Template Drawer state
 const showStructDrawer = ref(false);
+const showAnalysisDrawer = ref(false);
 const structSide = ref<'left' | 'right'>('left');
 const structLoading = ref(false);
 const structReport = shallowRef<BinaryStructureReport | null>(null);
@@ -188,6 +211,29 @@ const selRange = computed(() => {
   const end = Math.max(selAnchor.value, selFocus.value);
   return { start, end, length: end - start + 1 };
 });
+
+const analysisSelectionOffsets = computed(() => {
+  const mapped = mapVisualSlot(selRange.value.start);
+  const active =
+    selSide.value === 'left'
+      ? (mapped.leftOff ?? mapped.rightOff ?? selRange.value.start)
+      : (mapped.rightOff ?? mapped.leftOff ?? selRange.value.start);
+  return {
+    activeOffset: active,
+    leftOffset: mapped.leftOff,
+    rightOffset: mapped.rightOff,
+  };
+});
+
+async function jumpFromAnalysisDrawer(offset: number, side: 'left' | 'right' = 'left', length = 1) {
+  if (!hasLoadedData.value) return;
+  if (diffRowsOnly.value) {
+    diffRowsOnly.value = false;
+  }
+  const vis = resyncEnabled.value ? fileOffsetToVisual(side, offset) : offset;
+  selSide.value = side;
+  await navigateToVisualRange(vis, Math.min(Math.max(1, length), 64));
+}
 
 // Pending patches (keyed by REAL file offset per side)
 const pendingLeftPatches = shallowRef<Map<number, number>>(new Map());
@@ -800,6 +846,56 @@ interface HexRow {
   rightOff: number | null;
   cells: HexCell[];
   hasBookmark: boolean;
+  hasDiff: boolean;
+  leftChars: string[];
+  rightChars: string[];
+  leftDecodedText: string;
+  rightDecodedText: string;
+}
+
+function sanitizeDecodedDisplay(raw: string): string {
+  return raw.replace(/[\x00-\x1f\x7f]/g, '.');
+}
+
+function decodeCellsSingleByte(cells: HexCell[], side: 'left' | 'right', enc: HexTextEncoding): string[] {
+  const bytes: number[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    const b = side === 'left' ? cells[i].lb : cells[i].rb;
+    if (b != null) bytes.push(b);
+  }
+  if (bytes.length === 0) return cells.map(() => ' ');
+  const decoded = sanitizeDecodedDisplay(decodeHexBytesAsText(bytes, enc));
+  const out: string[] = new Array(cells.length);
+  let k = 0;
+  for (let i = 0; i < cells.length; i++) {
+    const b = side === 'left' ? cells[i].lb : cells[i].rb;
+    out[i] = b == null ? ' ' : (decoded[k++] ?? '.');
+  }
+  return out;
+}
+
+function decodeCellsMultiByte(cells: HexCell[], side: 'left' | 'right', enc: HexTextEncoding): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    const b = side === 'left' ? cells[i].lb : cells[i].rb;
+    if (b != null) bytes.push(b);
+  }
+  if (bytes.length === 0) return '';
+  return sanitizeDecodedDisplay(decodeHexBytesAsText(bytes, enc));
+}
+
+function decodeDiffOnlySideChars(bytes: number[], bpr: number): string[] {
+  const decoded = bytes.length > 0 ? sanitizeDecodedDisplay(decodeHexBytesAsText(bytes, textEncoding.value)) : '';
+  const out: string[] = new Array(bpr);
+  for (let i = 0; i < bpr; i++) {
+    out[i] = i < bytes.length ? (decoded[i] ?? '.') : ' ';
+  }
+  return out;
+}
+
+function decodeDiffOnlySideText(bytes: number[]): string {
+  if (bytes.length === 0) return '';
+  return sanitizeDecodedDisplay(decodeHexBytesAsText(bytes, textEncoding.value));
 }
 
 const hasLoadedData = computed(() => Boolean(page.value || dualSlice.value));
@@ -809,6 +905,8 @@ const headerCols = computed(() => Array.from({ length: bytesPerRow.value }, (_, 
 const rows = computed<HexRow[]>(() => {
   if (!hasLoadedData.value) return [];
   const bpr = bytesPerRow.value;
+  const enc = textEncoding.value;
+  const singleByte = enc === 'ascii' || enc === 'ebcdic';
   const visStart = currentVisualOffset.value;
   const avail = Math.max(0, Math.min(pageSize.value, totalVisualSize.value - visStart));
   const rowCount = Math.ceil(avail / bpr);
@@ -821,6 +919,7 @@ const rows = computed<HexRow[]>(() => {
     let firstLeft: number | null = null;
     let firstRight: number | null = null;
     let hasBm = false;
+    let rowDiff = false;
     for (let c = 0; c < bpr; c++) {
       const vis = rowVis + c;
       if (vis >= totalVisualSize.value) {
@@ -839,6 +938,7 @@ const rows = computed<HexRow[]>(() => {
         hasBm = true;
       }
       const diff = resyncEnabled.value ? mapped.kind !== 'equal' || lb !== rb : lb !== rb;
+      if (diff) rowDiff = true;
       cells.push({
         vis,
         leftOff: mapped.leftOff,
@@ -849,7 +949,22 @@ const rows = computed<HexRow[]>(() => {
         kind: mapped.kind,
       });
     }
-    out.push({ visStart: rowVis, leftOff: firstLeft, rightOff: firstRight, cells, hasBookmark: hasBm });
+    const leftChars = singleByte ? decodeCellsSingleByte(cells, 'left', enc) : [];
+    const rightChars = singleByte ? decodeCellsSingleByte(cells, 'right', enc) : [];
+    const leftDecodedText = singleByte ? '' : decodeCellsMultiByte(cells, 'left', enc);
+    const rightDecodedText = singleByte ? '' : decodeCellsMultiByte(cells, 'right', enc);
+    out.push({
+      visStart: rowVis,
+      leftOff: firstLeft,
+      rightOff: firstRight,
+      cells,
+      hasBookmark: hasBm,
+      hasDiff: rowDiff,
+      leftChars,
+      rightChars,
+      leftDecodedText,
+      rightDecodedText,
+    });
   }
   return out;
 });
@@ -857,11 +972,6 @@ const rows = computed<HexRow[]>(() => {
 function toHex(b: number | null, isGap = false): string {
   if (b == null) return isGap ? '··' : '  ';
   return b.toString(16).toUpperCase().padStart(2, '0');
-}
-
-function toAscii(b: number | null): string {
-  if (b == null) return ' ';
-  return b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
 }
 
 function toOffsetHex(n: number | null): string {
@@ -2029,6 +2139,20 @@ onUnmounted(() => {
           <option :value="8">{{ t('hexGroup8') }}</option>
         </select>
       </label>
+      <label class="hx-opt" :title="tr('右侧文本预览列编码格式', 'Text preview column encoding')">
+        <select
+          v-model="textEncoding"
+          class="select sm-select"
+          data-testid="select-hex-text-encoding"
+          :aria-label="tr('文本预览列编码', 'Text column encoding')"
+        >
+          <option value="ascii">ASCII</option>
+          <option value="utf8">UTF-8</option>
+          <option value="utf16le">UTF-16LE</option>
+          <option value="gbk">GBK</option>
+          <option value="ebcdic">EBCDIC</option>
+        </select>
+      </label>
       <label class="hx-opt" :title="tr('对存在小段插入/删除的文件启用对齐重同步', 'Align files with small insertions or deletions using bounded resync')">
         <input v-model="resyncEnabled" type="checkbox" @change="onToggleResync" /> {{ tr('插入/删除重同步', 'Resync (Ins/Del)') }}
       </label>
@@ -2130,6 +2254,17 @@ onUnmounted(() => {
         {{ tr('下一页', 'Next') }}
       </button>
       <div class="toolbar-sep" />
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: showAnalysisDrawer }"
+        :disabled="!hasLoadedData"
+        data-testid="btn-hex-analysis-drawer"
+        :title="tr('打开或收起二进制分析面板（多算法哈希校验、信息熵分布、可读字符串）', 'Toggle Binary Analysis drawer (Checksums, Entropy Profile, Readable Strings)')"
+        @click="showAnalysisDrawer = !showAnalysisDrawer"
+      >
+        <Icon name="sliders" :size="12" /> {{ tr('二进制分析', 'Binary Analysis') }}
+      </button>
       <button
         class="btn sm"
         :class="{ active: showStructDrawer }"
@@ -2374,13 +2509,13 @@ onUnmounted(() => {
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
-        <div class="hx-ascii">{{ tr('ASCII (左)', 'ASCII (L)') }}</div>
+        <div class="hx-ascii">{{ textEncodingLabel }} ({{ tr('左', 'L') }})</div>
         <div class="hx-div" />
         <div v-if="!diffRowsOnly && resyncEnabled" class="hx-off">{{ tr('右偏移', 'R Offset') }}</div>
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
-        <div class="hx-ascii">{{ tr('ASCII (右)', 'ASCII (R)') }}</div>
+        <div class="hx-ascii">{{ textEncodingLabel }} ({{ tr('右', 'R') }})</div>
       </div>
 
       <!-- Diff Rows Only Fold View (B13) -->
@@ -2417,12 +2552,20 @@ onUnmounted(() => {
                   @dblclick="editByte('left', idx - 1 < drow.leftBytes.length ? drow.offset + idx - 1 : null)"
                 >{{ toHex(idx - 1 < drow.leftBytes.length ? drow.leftBytes[idx - 1] : null) }}</span>
               </div>
-              <div class="hx-ascii">
+              <div class="hx-ascii" :class="{ 'hx-text-multibyte': !isSingleByteTextEncoding }">
+                <template v-if="isSingleByteTextEncoding">
+                  <span
+                    v-for="(ch, idx) in decodeDiffOnlySideChars(drow.leftBytes, bytesPerRow)"
+                    :key="`dla-${idx}`"
+                    :class="{ diff: (drow.leftBytes[idx] ?? null) !== (drow.rightBytes[idx] ?? null) }"
+                  >{{ ch }}</span>
+                </template>
                 <span
-                  v-for="idx in bytesPerRow"
-                  :key="`dla-${idx}`"
-                  :class="{ diff: (drow.leftBytes[idx - 1] ?? null) !== (drow.rightBytes[idx - 1] ?? null) }"
-                >{{ toAscii(idx - 1 < drow.leftBytes.length ? drow.leftBytes[idx - 1] : null) }}</span>
+                  v-else
+                  class="hx-decoded-span"
+                  :class="{ diff: drow.hasDiff }"
+                  :title="decodeDiffOnlySideText(drow.leftBytes)"
+                >{{ decodeDiffOnlySideText(drow.leftBytes) }}</span>
               </div>
               <div class="hx-div" />
               <div class="hx-bytes">
@@ -2437,12 +2580,20 @@ onUnmounted(() => {
                   @dblclick="editByte('right', idx - 1 < drow.rightBytes.length ? drow.offset + idx - 1 : null)"
                 >{{ toHex(idx - 1 < drow.rightBytes.length ? drow.rightBytes[idx - 1] : null) }}</span>
               </div>
-              <div class="hx-ascii">
+              <div class="hx-ascii" :class="{ 'hx-text-multibyte': !isSingleByteTextEncoding }">
+                <template v-if="isSingleByteTextEncoding">
+                  <span
+                    v-for="(ch, idx) in decodeDiffOnlySideChars(drow.rightBytes, bytesPerRow)"
+                    :key="`dra-${idx}`"
+                    :class="{ diff: (drow.leftBytes[idx] ?? null) !== (drow.rightBytes[idx] ?? null) }"
+                  >{{ ch }}</span>
+                </template>
                 <span
-                  v-for="idx in bytesPerRow"
-                  :key="`dra-${idx}`"
-                  :class="{ diff: (drow.leftBytes[idx - 1] ?? null) !== (drow.rightBytes[idx - 1] ?? null) }"
-                >{{ toAscii(idx - 1 < drow.rightBytes.length ? drow.rightBytes[idx - 1] : null) }}</span>
+                  v-else
+                  class="hx-decoded-span"
+                  :class="{ diff: drow.hasDiff }"
+                  :title="decodeDiffOnlySideText(drow.rightBytes)"
+                >{{ decodeDiffOnlySideText(drow.rightBytes) }}</span>
               </div>
             </div>
           </template>
@@ -2491,19 +2642,28 @@ onUnmounted(() => {
           >{{ toHex(c.lb, resyncEnabled && c.leftOff == null && c.vis < totalVisualSize) }}</span>
         </div>
 
-        <!-- Left ASCII -->
-        <div class="hx-ascii">
+        <!-- Left Decoded Text Preview -->
+        <div class="hx-ascii" :class="{ 'hx-text-multibyte': !isSingleByteTextEncoding }">
+          <template v-if="isSingleByteTextEncoding">
+            <span
+              v-for="(c, idx) in row.cells"
+              :key="idx"
+              :class="{
+                diff: c.diff && c.kind !== 'insert',
+                del: resyncEnabled && c.kind === 'delete',
+                sel: isInSelection(c.vis),
+              }"
+              @mousedown="onCellMouseDown($event, 'left', c.vis)"
+              @mouseenter="onCellMouseEnter(c.vis)"
+            >{{ row.leftChars[idx] ?? ' ' }}</span>
+          </template>
           <span
-            v-for="(c, idx) in row.cells"
-            :key="idx"
-            :class="{
-              diff: c.diff && c.kind !== 'insert',
-              del: resyncEnabled && c.kind === 'delete',
-              sel: isInSelection(c.vis),
-            }"
-            @mousedown="onCellMouseDown($event, 'left', c.vis)"
-            @mouseenter="onCellMouseEnter(c.vis)"
-          >{{ toAscii(c.lb) }}</span>
+            v-else
+            class="hx-decoded-span"
+            :class="{ diff: row.hasDiff }"
+            :title="row.leftDecodedText"
+            @mousedown="onCellMouseDown($event, 'left', row.visStart)"
+          >{{ row.leftDecodedText }}</span>
         </div>
 
         <div class="hx-div" />
@@ -2534,19 +2694,28 @@ onUnmounted(() => {
           >{{ toHex(c.rb, resyncEnabled && c.rightOff == null && c.vis < totalVisualSize) }}</span>
         </div>
 
-        <!-- Right ASCII -->
-        <div class="hx-ascii">
+        <!-- Right Decoded Text Preview -->
+        <div class="hx-ascii" :class="{ 'hx-text-multibyte': !isSingleByteTextEncoding }">
+          <template v-if="isSingleByteTextEncoding">
+            <span
+              v-for="(c, idx) in row.cells"
+              :key="idx"
+              :class="{
+                diff: c.diff && c.kind !== 'delete',
+                ins: resyncEnabled && c.kind === 'insert',
+                sel: isInSelection(c.vis),
+              }"
+              @mousedown="onCellMouseDown($event, 'right', c.vis)"
+              @mouseenter="onCellMouseEnter(c.vis)"
+            >{{ row.rightChars[idx] ?? ' ' }}</span>
+          </template>
           <span
-            v-for="(c, idx) in row.cells"
-            :key="idx"
-            :class="{
-              diff: c.diff && c.kind !== 'delete',
-              ins: resyncEnabled && c.kind === 'insert',
-              sel: isInSelection(c.vis),
-            }"
-            @mousedown="onCellMouseDown($event, 'right', c.vis)"
-            @mouseenter="onCellMouseEnter(c.vis)"
-          >{{ toAscii(c.rb) }}</span>
+            v-else
+            class="hx-decoded-span"
+            :class="{ diff: row.hasDiff }"
+            :title="row.rightDecodedText"
+            @mousedown="onCellMouseDown($event, 'right', row.visStart)"
+          >{{ row.rightDecodedText }}</span>
         </div>
       </div>
       </template>
@@ -2632,6 +2801,21 @@ onUnmounted(() => {
       <div style="font-size: 14px; font-weight: 600">{{ t('hexCompare') }}</div>
       <div>{{ tr('选择任意二进制文件进行分页字节对比：支持拖选/Shift选区复制、书签、8/16/32列宽、插入/删除重同步及原地编辑', 'Compare binary files page by page: range select & copy (Hex/C/Base64), bookmarks, 8/16/32 bytes/row, ins/del resync, and inline byte editing') }}</div>
     </div>
+
+    <!-- Collapsible Binary Analysis Drawer (Checksums / Entropy / Strings) -->
+    <HexAnalysisDrawer
+      v-if="hasLoadedData && showAnalysisDrawer"
+      :left-path="loadedLeftPath"
+      :right-path="loadedRightPath"
+      :selection-offset="analysisSelectionOffsets.activeOffset"
+      :selection-length="selRange.length"
+      :selection-side="selSide"
+      :selection-left-offset="analysisSelectionOffsets.leftOffset"
+      :selection-right-offset="analysisSelectionOffsets.rightOffset"
+      @close="showAnalysisDrawer = false"
+      @jump-offset="jumpFromAnalysisDrawer"
+      @notify="(msg, lv) => emit('notify', msg, lv)"
+    />
 
     <!-- Bottom Multi-Type Data Inspector -->
     <div v-if="hasLoadedData" class="hex-inspector">
@@ -3019,6 +3203,21 @@ onUnmounted(() => {
   padding-left: 10px;
   letter-spacing: 0.5px;
   color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hx-ascii.hx-text-multibyte {
+  letter-spacing: 0;
+}
+.hx-decoded-span {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  cursor: pointer;
+  border-radius: 2px;
+  padding: 0 2px;
 }
 .hx-div {
   height: 100%;

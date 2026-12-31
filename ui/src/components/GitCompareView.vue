@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import GitBranchSyncBar from './git/GitBranchSyncBar.vue';
+import GitCommitGraph from './git/GitCommitGraph.vue';
 import { t, tr } from '../i18n';
 import {
   checkoutGitFile,
@@ -261,6 +262,42 @@ const fileHistoryLoading = ref(false);
 const fileHistoryError = ref<string | null>(null);
 const historySnapshot = ref<GitCommitInfo | null>(null);
 let historyLoadSeq = 0;
+
+// Interactive Multi-Lane Commit Topology Graph State
+const showCommitGraph = ref(false);
+const commitGraphExpanded = ref(false);
+const graphCommits = computed<GitCommitInfo[]>(() => repoInfo.value?.commits ?? []);
+
+function toggleCommitGraph() {
+  showCommitGraph.value = !showCommitGraph.value;
+  if (!showCommitGraph.value) {
+    commitGraphExpanded.value = false;
+  }
+}
+
+async function handleCommitGraphSelect(commit: GitCommitInfo) {
+  await inspectSingleCommit(commit);
+}
+
+async function handleCommitGraphComparePair(baseHash: string, targetHash: string) {
+  if (!baseHash || !targetHash || baseHash === targetHash) return;
+  const baseCommit = graphCommits.value.find((c) => c.hash === baseHash);
+  const targetCommit = graphCommits.value.find((c) => c.hash === targetHash);
+  const baseRef = baseCommit?.shortHash || baseHash;
+  const targetRef = targetCommit?.shortHash || targetHash;
+  if (commitGraphExpanded.value) {
+    commitGraphExpanded.value = false;
+  }
+  sidebarTab.value = 'files';
+  const ok = await runCompare({ left: baseRef, right: targetRef, threeDot: false });
+  if (ok) {
+    emit(
+      'notify',
+      `${tr('已对比提交', 'Comparing commits')} ${baseRef} ⇄ ${targetRef}`,
+      'info',
+    );
+  }
+}
 
 // File Revision Viewer Modal ("Open file at any revision")
 interface RevisionViewerState {
@@ -2828,6 +2865,18 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="btn-git-commit-graph"
+          :class="{ active: showCommitGraph }"
+          :title="tr('展开或收起交互式分支提交拓扑图', 'Toggle interactive Commit Topology Graph')"
+          @click="toggleCommitGraph"
+        >
+          <Icon name="gitBranch" :size="12" />
+          {{ tr('提交拓扑图', 'Commit Graph') }}
+        </button>
+
+        <button
           v-if="result?.mergeBase"
           class="git-merge-base-pill"
           :title="`${gt('gitMergeBaseCopyHint')}: ${result.mergeBase} (${result.requestedLeftRef || leftRef}...${result.rightRef})`"
@@ -3608,6 +3657,13 @@ onBeforeUnmount(() => {
               >
                 {{ gt('gitSearchFullRepo') }} →
               </button>
+              <button
+                type="button"
+                class="git-scb-link"
+                @click="toggleCommitGraph"
+              >
+                {{ showCommitGraph ? tr('隐藏拓扑图', 'Hide Graph') : tr('拓扑图', 'Graph') }}
+              </button>
               <span v-if="commitSearchLoading" class="git-search-status">
                 {{ gt('gitSearchingCommits') }}
               </span>
@@ -3691,8 +3747,23 @@ onBeforeUnmount(() => {
         @dblclick="resetSidebarWidth"
       />
 
-      <!-- RIGHT MAIN STAGE: Embedded IdeaDiffPane + Binary/Image Card + Per-File History Drawer -->
+      <!-- RIGHT MAIN STAGE: Commit Graph + Embedded Diff Pane + Binary/Image Card + Per-File History Drawer -->
       <section class="git-right-stage">
+        <!-- Interactive Multi-Lane Commit Topology Graph Panel -->
+        <GitCommitGraph
+          v-if="showCommitGraph"
+          :commits="graphCommits"
+          :selected-base="result.requestedLeftRef || result.leftRef"
+          :selected-target="result.rightRef"
+          :active-commit-hash="activeCommit?.hash"
+          :expanded="commitGraphExpanded"
+          @select-commit="handleCommitGraphSelect"
+          @compare-pair="handleCommitGraphComparePair"
+          @toggle-expand="commitGraphExpanded = !commitGraphExpanded"
+          @close="showCommitGraph = false; commitGraphExpanded = false"
+        />
+
+        <template v-if="!showCommitGraph || !commitGraphExpanded">
         <!-- Historical File Snapshot Strip (when clicking a commit inside Per-File History) -->
         <div v-if="historySnapshot && activeFile" class="git-snapshot-bar">
           <div class="git-snapshot-info">
@@ -4078,6 +4149,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+        </template>
       </section>
     </div>
 

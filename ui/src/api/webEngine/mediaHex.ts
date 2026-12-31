@@ -16,6 +16,7 @@ import type {
   MetadataRow,
 } from '../types';
 import { tr as trWeb } from '../../i18n';
+import { computeCrc32Web } from './archiveXlsx';
 import {
   assertFullReadableWeb,
   base64ToBytes,
@@ -37,9 +38,18 @@ import {
   openByteSourceWeb,
   readRawBytesWeb,
   sha256BytesWeb,
+  StreamingSha256,
   writeRawBytesWeb,
   type ByteSourceWeb,
 } from './encodingBinary';
+import {
+  escapeHtmlWeb,
+  formatBytesCompactWeb,
+  pickLocaleStrings,
+  resolveReportLocaleWeb,
+  sanitizeImageDataUrlWeb,
+  type ReportLocaleCode,
+} from './reportHtmlUtil';
 
 // ---------- Hex Compare Engine (Full Multi-Page Streaming Scan & Aligned Resync) ----------
 
@@ -1018,6 +1028,8 @@ export interface RgbaDiffBufferResultWeb {
   identical: boolean;
   sameDimensions: boolean;
   diffBbox: DiffBoundingBox | null;
+  ssim: number;
+  psnrDb: number | null;
 }
 
 /** Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` (with or without leading `#`) into `[r, g, b]`. */
@@ -1187,6 +1199,31 @@ export function compareRgbaBuffersWeb(
       ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1, pixelCount: mismatched }
       : null;
 
+  const overlapW = Math.min(leftW, rightW);
+  const overlapH = Math.min(leftH, rightH);
+  let ssim = 0;
+  let psnrDb: number | null = null;
+  if (overlapW > 0 && overlapH > 0) {
+    if (leftW === overlapW && rightW === overlapW && leftH === overlapH && rightH === overlapH) {
+      const q = computeImageSsimPsnrWeb(leftRgba, rightRgba, overlapW, overlapH);
+      ssim = q.ssim;
+      psnrDb = q.psnrDb;
+    } else {
+      const lSub = new Uint8ClampedArray(overlapW * overlapH * 4);
+      const rSub = new Uint8ClampedArray(overlapW * overlapH * 4);
+      for (let y = 0; y < overlapH; y++) {
+        const dstRow = y * overlapW * 4;
+        const lRow = y * leftW * 4;
+        const rRow = y * rightW * 4;
+        lSub.set(leftRgba.subarray(lRow, lRow + overlapW * 4), dstRow);
+        rSub.set(rightRgba.subarray(rRow, rRow + overlapW * 4), dstRow);
+      }
+      const q = computeImageSsimPsnrWeb(lSub, rSub, overlapW, overlapH);
+      ssim = q.ssim;
+      psnrDb = q.psnrDb;
+    }
+  }
+
   return {
     width: outW,
     height: outH,
@@ -1199,6 +1236,8 @@ export function compareRgbaBuffersWeb(
     identical: sameDimensions && mismatched === 0,
     sameDimensions,
     diffBbox,
+    ssim,
+    psnrDb,
   };
 }
 
@@ -1428,7 +1467,15 @@ export async function compareImagesWeb(
   tolerance: number,
   ignoreAlpha: boolean,
   extraOptions?: ColorReplacementPairWeb[] | ImageCompareExtraOptionsWeb,
-): Promise<ImageCompareResult & { stats: ImageCompareResult['stats'] & { ignoredReplacedPixels?: number } }> {
+): Promise<
+  ImageCompareResult & {
+    stats: ImageCompareResult['stats'] & {
+      ignoredReplacedPixels?: number;
+      ssim?: number;
+      psnrDb?: number | null;
+    };
+  }
+> {
   const [lInfo, rInfo] = await Promise.all([
     loadImageForCompareWeb(leftPath, 'left'),
     loadImageForCompareWeb(rightPath, 'right'),
@@ -1510,6 +1557,8 @@ export async function compareImagesWeb(
       sameDimensions: diffRes.sameDimensions,
       diffBbox: diffRes.diffBbox,
       ignoredReplacedPixels: diffRes.ignoredReplacedPixels,
+      ssim: diffRes.ssim,
+      psnrDb: diffRes.psnrDb,
     },
   };
 }
@@ -3035,4 +3084,1208 @@ export async function inspectBinaryStructureWeb(path: string): Promise<BinaryStr
   const bytes = readLen > 0 ? await src.read(0, readLen) : new Uint8Array();
   return inspectBinaryStructureBytesWeb(bytes, src.size);
 }
+
+// ============================================================================
+// Pure-TS Hex Analysis: Checksums (CRC32/MD5/SHA-1/SHA-256), Entropy, Strings,
+// Multi-Encoding Decoder (ASCII/UTF-8/UTF-16LE/GBK/EBCDIC CP037)
+// ============================================================================
+
+export interface HexChecksumReportWeb {
+  path: string;
+  startOffset: number;
+  byteLen: number;
+  crc32: string;
+  md5: string;
+  sha1: string;
+  sha256: string;
+}
+
+export interface HexEntropyBinWeb {
+  index: number;
+  startOffset: number;
+  length: number;
+  leftEntropy: number | null;
+  rightEntropy: number | null;
+}
+
+export interface HexEntropyProfileWeb {
+  leftSize: number;
+  rightSize: number;
+  leftOverallEntropy: number;
+  rightOverallEntropy: number;
+  bins: HexEntropyBinWeb[];
+}
+
+export type HexStringStatusWeb = 'equal' | 'leftOnly' | 'rightOnly';
+
+export interface HexExtractedStringWeb {
+  value: string;
+  encoding: string;
+  status: HexStringStatusWeb;
+  leftOffset: number | null;
+  rightOffset: number | null;
+  leftCount: number;
+  rightCount: number;
+}
+
+export interface HexStringsCompareResultWeb {
+  totalLeft: number;
+  totalRight: number;
+  equalCount: number;
+  leftOnlyCount: number;
+  rightOnlyCount: number;
+  truncated: boolean;
+  items: HexExtractedStringWeb[];
+}
+
+export type HexTextEncodingWeb = 'ascii' | 'utf8' | 'utf16le' | 'gbk' | 'ebcdic';
+
+// --- Pure-TS Synchronous RFC 1321 MD5 ---
+
+const MD5_SHIFTS = new Uint8Array([
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]);
+
+const MD5_K = (() => {
+  const k = new Uint32Array(64);
+  for (let i = 0; i < 64; i++) {
+    k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+  }
+  return k;
+})();
+
+function wordToLeHex(w: number): string {
+  const b0 = w & 0xff;
+  const b1 = (w >>> 8) & 0xff;
+  const b2 = (w >>> 16) & 0xff;
+  const b3 = (w >>> 24) & 0xff;
+  return (
+    b0.toString(16).padStart(2, '0') +
+    b1.toString(16).padStart(2, '0') +
+    b2.toString(16).padStart(2, '0') +
+    b3.toString(16).padStart(2, '0')
+  );
+}
+
+function computeMd5HexSync(bytes: Uint8Array): string {
+  const len = bytes.length;
+  const paddedLen = ((len + 8) >>> 6) * 64 + 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes, 0);
+  buf[len] = 0x80;
+
+  const bitLenLo = ((len & 0x1fffffff) * 8) >>> 0;
+  const bitLenHi = Math.floor(len / 0x20000000) >>> 0;
+  const tail = paddedLen - 8;
+  buf[tail] = bitLenLo & 0xff;
+  buf[tail + 1] = (bitLenLo >>> 8) & 0xff;
+  buf[tail + 2] = (bitLenLo >>> 16) & 0xff;
+  buf[tail + 3] = (bitLenLo >>> 24) & 0xff;
+  buf[tail + 4] = bitLenHi & 0xff;
+  buf[tail + 5] = (bitLenHi >>> 8) & 0xff;
+  buf[tail + 6] = (bitLenHi >>> 16) & 0xff;
+  buf[tail + 7] = (bitLenHi >>> 24) & 0xff;
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const m = new Uint32Array(16);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let j = 0; j < 16; j++) {
+      const p = off + j * 4;
+      m[j] = (buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24)) >>> 0;
+    }
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let i = 0; i < 64; i++) {
+      let f: number;
+      let g: number;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) & 15;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) & 15;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) & 15;
+      }
+      const sum = (a + f + MD5_K[i] + m[g]) >>> 0;
+      const s = MD5_SHIFTS[i];
+      const rot = ((sum << s) | (sum >>> (32 - s))) >>> 0;
+      a = d;
+      d = c;
+      c = b;
+      b = (b + rot) >>> 0;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+
+  return wordToLeHex(a0) + wordToLeHex(b0) + wordToLeHex(c0) + wordToLeHex(d0);
+}
+
+// --- Pure-TS Synchronous FIPS 180-4 SHA-1 ---
+
+function computeSha1HexSync(bytes: Uint8Array): string {
+  const len = bytes.length;
+  const paddedLen = ((len + 8) >>> 6) * 64 + 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes, 0);
+  buf[len] = 0x80;
+
+  const bitLenHi = Math.floor(len / 0x20000000) >>> 0;
+  const bitLenLo = ((len & 0x1fffffff) * 8) >>> 0;
+  const tail = paddedLen - 8;
+  buf[tail] = (bitLenHi >>> 24) & 0xff;
+  buf[tail + 1] = (bitLenHi >>> 16) & 0xff;
+  buf[tail + 2] = (bitLenHi >>> 8) & 0xff;
+  buf[tail + 3] = bitLenHi & 0xff;
+  buf[tail + 4] = (bitLenLo >>> 24) & 0xff;
+  buf[tail + 5] = (bitLenLo >>> 16) & 0xff;
+  buf[tail + 6] = (bitLenLo >>> 8) & 0xff;
+  buf[tail + 7] = bitLenLo & 0xff;
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const w = new Uint32Array(80);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const p = off + i * 4;
+      w[i] = ((buf[p] << 24) | (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3]) >>> 0;
+    }
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = ((x << 1) | (x >>> 31)) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f: number;
+      let k: number;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      const rotA = ((a << 5) | (a >>> 27)) >>> 0;
+      const temp = (rotA + f + e + k + w[i]) >>> 0;
+      e = d;
+      d = c;
+      c = ((b << 30) | (b >>> 2)) >>> 0;
+      b = a;
+      a = temp;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4].map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+/**
+ * Pure-TS synchronous checksum calculator (CRC32, MD5, SHA-1, SHA-256) with zero
+ * platform-specific runtime dependencies.
+ */
+export function computeHexChecksumsWeb(
+  bytes: Uint8Array,
+  startOffset = 0,
+  length?: number | null,
+  pathLabel = '',
+): HexChecksumReportWeb {
+  const safeStart = Math.max(0, Math.min(bytes.length, Math.floor(Number(startOffset) || 0)));
+  const safeEnd =
+    length != null
+      ? Math.min(bytes.length, safeStart + Math.max(0, Math.floor(Number(length) || 0)))
+      : bytes.length;
+  const slice = bytes.subarray(safeStart, safeEnd);
+
+  const crc32 = (computeCrc32Web(slice) >>> 0).toString(16).padStart(8, '0');
+  const md5 = computeMd5HexSync(slice);
+  const sha1 = computeSha1HexSync(slice);
+  const sha256Hasher = new StreamingSha256();
+  sha256Hasher.update(slice);
+  const sha256 = sha256Hasher.digestHex();
+
+  return {
+    path: pathLabel,
+    startOffset: safeStart,
+    byteLen: slice.length,
+    crc32,
+    md5,
+    sha1,
+    sha256,
+  };
+}
+
+function shannonEntropyBytes(slice: Uint8Array): number {
+  const n = slice.length;
+  if (n === 0) return 0;
+  const counts = new Uint32Array(256);
+  for (let i = 0; i < n; i++) counts[slice[i]]++;
+  let entropy = 0;
+  for (let b = 0; b < 256; b++) {
+    const c = counts[b];
+    if (c === 0) continue;
+    const p = c / n;
+    entropy -= p * Math.log2(p);
+  }
+  const clamped = Math.max(0, Math.min(8, entropy));
+  return Math.round(clamped * 10_000) / 10_000;
+}
+
+/**
+ * Computes block-wise and overall Shannon entropy (`0.0..=8.0`) across two byte buffers.
+ */
+export function computeHexEntropyProfileWeb(
+  leftBytes: Uint8Array,
+  rightBytes: Uint8Array,
+  numBins = 64,
+): HexEntropyProfileWeb {
+  const clampedBins = Math.max(8, Math.min(256, Math.floor(Number(numBins) || 64)));
+  const leftOverallEntropy = shannonEntropyBytes(leftBytes);
+  const rightOverallEntropy = shannonEntropyBytes(rightBytes);
+  const maxSize = Math.max(leftBytes.length, rightBytes.length);
+
+  if (maxSize === 0) {
+    return {
+      leftSize: 0,
+      rightSize: 0,
+      leftOverallEntropy: 0,
+      rightOverallEntropy: 0,
+      bins: [],
+    };
+  }
+
+  const binSize = Math.max(1, Math.ceil(maxSize / clampedBins));
+  const bins: HexEntropyBinWeb[] = [];
+  for (let idx = 0; idx < clampedBins; idx++) {
+    const startOffset = idx * binSize;
+    if (startOffset >= maxSize) break;
+    const endOffset = Math.min(maxSize, startOffset + binSize);
+    const leftEntropy =
+      startOffset < leftBytes.length
+        ? shannonEntropyBytes(leftBytes.subarray(startOffset, Math.min(leftBytes.length, endOffset)))
+        : null;
+    const rightEntropy =
+      startOffset < rightBytes.length
+        ? shannonEntropyBytes(rightBytes.subarray(startOffset, Math.min(rightBytes.length, endOffset)))
+        : null;
+    bins.push({
+      index: idx,
+      startOffset,
+      length: endOffset - startOffset,
+      leftEntropy,
+      rightEntropy,
+    });
+  }
+
+  return {
+    leftSize: leftBytes.length,
+    rightSize: rightBytes.length,
+    leftOverallEntropy,
+    rightOverallEntropy,
+    bins,
+  };
+}
+
+interface ExtractedSideMapEntry {
+  encoding: string;
+  firstOffset: number;
+  count: number;
+}
+
+function extractReadableStringsFromBytes(
+  bytes: Uint8Array,
+  minLen: number,
+  includeUtf16le: boolean,
+): { map: Map<string, ExtractedSideMapEntry>; total: number } {
+  const map = new Map<string, ExtractedSideMapEntry>();
+  let total = 0;
+  const maxScan = Math.min(bytes.length, 32 * 1024 * 1024);
+
+  const record = (val: string, encoding: string, offset: number) => {
+    total++;
+    const existing = map.get(val);
+    if (existing) {
+      existing.count++;
+      if (offset < existing.firstOffset) existing.firstOffset = offset;
+    } else {
+      map.set(val, { encoding, firstOffset: offset, count: 1 });
+    }
+  };
+
+  // Printable ASCII scan (0x20..=0x7E)
+  let runStart = -1;
+  for (let i = 0; i <= maxScan; i++) {
+    const printable = i < maxScan && bytes[i] >= 0x20 && bytes[i] <= 0x7e;
+    if (printable) {
+      if (runStart < 0) runStart = i;
+    } else if (runStart >= 0) {
+      const len = i - runStart;
+      if (len >= minLen) {
+        const capped = Math.min(len, 1024);
+        let s = '';
+        for (let k = 0; k < capped; k++) s += String.fromCharCode(bytes[runStart + k]);
+        record(s, 'ascii', runStart);
+      }
+      runStart = -1;
+    }
+  }
+
+  // Optional UTF-16LE printable ASCII scan (check even & odd alignments cleanly)
+  if (includeUtf16le && maxScan >= minLen * 2) {
+    for (let parity = 0; parity < 2; parity++) {
+      let start = -1;
+      let chars = '';
+      for (let i = parity; i + 1 < maxScan; i += 2) {
+        const lo = bytes[i];
+        const hi = bytes[i + 1];
+        if (hi === 0x00 && lo >= 0x20 && lo <= 0x7e) {
+          if (start < 0) {
+            start = i;
+            chars = '';
+          }
+          if (chars.length < 1024) chars += String.fromCharCode(lo);
+        } else {
+          if (start >= 0 && chars.length >= minLen) {
+            record(chars, 'utf16le', start);
+          }
+          start = -1;
+          chars = '';
+        }
+      }
+      if (start >= 0 && chars.length >= minLen) {
+        record(chars, 'utf16le', start);
+      }
+    }
+  }
+
+  return { map, total };
+}
+
+/**
+ * Extracts printable ASCII and optional UTF-16LE strings from both byte buffers,
+ * groups by value, and classifies `equal`, `leftOnly`, and `rightOnly`.
+ */
+export function extractAndCompareStringsWeb(
+  leftBytes: Uint8Array,
+  rightBytes: Uint8Array,
+  minLen = 4,
+  includeUtf16le = true,
+  maxItems = 2000,
+): HexStringsCompareResultWeb {
+  const clampedMin = Math.max(3, Math.min(64, Math.floor(Number(minLen) || 4)));
+  const clampedMax = Math.max(1, Math.min(50_000, Math.floor(Number(maxItems) || 2000)));
+
+  const leftEx = extractReadableStringsFromBytes(leftBytes, clampedMin, includeUtf16le);
+  const rightEx = extractReadableStringsFromBytes(rightBytes, clampedMin, includeUtf16le);
+
+  const allValues = new Set<string>([...leftEx.map.keys(), ...rightEx.map.keys()]);
+  const allItems: HexExtractedStringWeb[] = [];
+  let equalCount = 0;
+  let leftOnlyCount = 0;
+  let rightOnlyCount = 0;
+
+  for (const val of allValues) {
+    const l = leftEx.map.get(val);
+    const r = rightEx.map.get(val);
+    if (l && r) {
+      equalCount++;
+      allItems.push({
+        value: val,
+        encoding: l.encoding === r.encoding ? l.encoding : l.encoding,
+        status: 'equal',
+        leftOffset: l.firstOffset,
+        rightOffset: r.firstOffset,
+        leftCount: l.count,
+        rightCount: r.count,
+      });
+    } else if (l) {
+      leftOnlyCount++;
+      allItems.push({
+        value: val,
+        encoding: l.encoding,
+        status: 'leftOnly',
+        leftOffset: l.firstOffset,
+        rightOffset: null,
+        leftCount: l.count,
+        rightCount: 0,
+      });
+    } else if (r) {
+      rightOnlyCount++;
+      allItems.push({
+        value: val,
+        encoding: r.encoding,
+        status: 'rightOnly',
+        leftOffset: null,
+        rightOffset: r.firstOffset,
+        leftCount: 0,
+        rightCount: r.count,
+      });
+    }
+  }
+
+  allItems.sort((a, b) => {
+    const oa = a.leftOffset ?? a.rightOffset ?? 0;
+    const ob = b.leftOffset ?? b.rightOffset ?? 0;
+    return oa - ob || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0);
+  });
+
+  const truncated = allItems.length > clampedMax;
+  return {
+    totalLeft: leftEx.total,
+    totalRight: rightEx.total,
+    equalCount,
+    leftOnlyCount,
+    rightOnlyCount,
+    truncated,
+    items: truncated ? allItems.slice(0, clampedMax) : allItems,
+  };
+}
+
+// Complete standard IBM EBCDIC CP037 (USA/Canada) 256-byte lookup table
+// Control codes (0x00..0x3F, 0xFF) render as '.' for clean hex/text inspection.
+const EBCDIC_CP037_TABLE: readonly string[] = [
+  // 0x00..0x0F
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  // 0x10..0x1F
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  // 0x20..0x2F
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  // 0x30..0x3F
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  // 0x40..0x4F
+  ' ', '\u00A0', 'â', 'ä', 'à', 'á', 'ã', 'å', 'ç', 'ñ', '¢', '.', '<', '(', '+', '|',
+  // 0x50..0x5F
+  '&', 'é', 'ê', 'ë', 'è', 'í', 'î', 'ï', 'ì', 'ß', '!', '$', '*', ')', ';', '¬',
+  // 0x60..0x6F
+  '-', '/', 'Â', 'Ä', 'À', 'Á', 'Ã', 'Å', 'Ç', 'Ñ', '¦', ',', '%', '_', '>', '?',
+  // 0x70..0x7F
+  'ø', 'É', 'Ê', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', '`', ':', '#', '@', "'", '=', '"',
+  // 0x80..0x8F
+  'Ø', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', '«', '»', 'ð', 'ý', 'þ', '±',
+  // 0x90..0x9F
+  '°', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 'ª', 'º', 'æ', '¸', 'Æ', '¤',
+  // 0xA0..0xAF
+  'µ', '~', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '¡', '¿', 'Ð', 'Ý', 'Þ', '®',
+  // 0xB0..0xBF
+  '^', '£', '¥', '·', '©', '§', '¶', '¼', '½', '¾', '[', ']', '¯', '¨', '´', '×',
+  // 0xC0..0xCF
+  '{', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', '\u00AD', 'ô', 'ö', 'ò', 'ó', 'õ',
+  // 0xD0..0xDF
+  '}', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', '¹', 'û', 'ü', 'ù', 'ú', 'ÿ',
+  // 0xE0..0xEF
+  '\\', '÷', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '²', 'Ô', 'Ö', 'Ò', 'Ó', 'Õ',
+  // 0xF0..0xFF
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '³', 'Û', 'Ü', 'Ù', 'Ú', '.',
+];
+
+/**
+ * Decodes raw bytes using ASCII, UTF-8, UTF-16LE, GBK/GB18030, or IBM EBCDIC CP037.
+ */
+export function decodeHexBytesAsTextWeb(
+  bytes: Uint8Array,
+  encoding: HexTextEncodingWeb,
+): string {
+  if (!bytes || bytes.length === 0) return '';
+  if (encoding === 'ascii') {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      out += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+    }
+    return out;
+  }
+  if (encoding === 'ebcdic') {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      out += EBCDIC_CP037_TABLE[bytes[i]] ?? '.';
+    }
+    return out;
+  }
+  if (encoding === 'utf16le') {
+    const evenLen = bytes.length & ~1;
+    if (evenLen === 0) return '';
+    try {
+      return new TextDecoder('utf-16le', { fatal: false }).decode(bytes.subarray(0, evenLen));
+    } catch {
+      let out = '';
+      for (let i = 0; i + 1 < evenLen; i += 2) {
+        out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+      }
+      return out;
+    }
+  }
+  if (encoding === 'gbk') {
+    for (const label of ['gbk', 'gb18030']) {
+      try {
+        return new TextDecoder(label, { fatal: false }).decode(bytes);
+      } catch {
+        // try next fallback label
+      }
+    }
+    return decUtf8(bytes);
+  }
+  // default: utf8
+  try {
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    return decUtf8(bytes);
+  }
+}
+
+// ============================================================================
+// Pure-TS Perceptual Image SSIM & PSNR + Self-Contained Image Diff HTML Report
+// ============================================================================
+
+export interface ImageSsimPsnrWeb {
+  ssim: number;
+  psnrDb: number | null;
+}
+
+/**
+ * Computes Mean Structural Similarity Index (SSIM, `0.0..=1.0`, 4 decimals) using
+ * 8x8 non-overlapping Rec.709 luminance blocks and Peak Signal-to-Noise Ratio (PSNR,
+ * dB rounded to 2 decimals, `null` when identical / MSE == 0).
+ */
+export function computeImageSsimPsnrWeb(
+  leftRgba: Uint8ClampedArray | Uint8Array,
+  rightRgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+): ImageSsimPsnrWeb {
+  const w = Math.floor(Number(width) || 0);
+  const h = Math.floor(Number(height) || 0);
+  if (w <= 0 || h <= 0) {
+    return { ssim: 1.0, psnrDb: null };
+  }
+  const pixelCount = w * h;
+  if (leftRgba.length < pixelCount * 4 || rightRgba.length < pixelCount * 4) {
+    return { ssim: 0, psnrDb: 0 };
+  }
+
+  // Pass 1: RGB MSE for PSNR
+  let sumSq = 0;
+  for (let i = 0; i < pixelCount * 4; i += 4) {
+    const dr = leftRgba[i] - rightRgba[i];
+    const dg = leftRgba[i + 1] - rightRgba[i + 1];
+    const db = leftRgba[i + 2] - rightRgba[i + 2];
+    sumSq += dr * dr + dg * dg + db * db;
+  }
+
+  if (sumSq === 0) {
+    return { ssim: 1.0, psnrDb: null };
+  }
+
+  const mse = sumSq / (pixelCount * 3);
+  const psnrRaw = 10 * Math.log10((255 * 255) / mse);
+  const psnrDb = Math.round(psnrRaw * 100) / 100;
+
+  // Pass 2: 8x8 non-overlapping Rec.709 luma block SSIM
+  const C1 = 6.5025; // (0.01 * 255)^2
+  const C2 = 58.5225; // (0.03 * 255)^2
+  const blockSize = 8;
+  let ssimSum = 0;
+  let blockCount = 0;
+
+  for (let by = 0; by < h; by += blockSize) {
+    const yEnd = Math.min(h, by + blockSize);
+    for (let bx = 0; bx < w; bx += blockSize) {
+      const xEnd = Math.min(w, bx + blockSize);
+      const n = (xEnd - bx) * (yEnd - by);
+      let sumX = 0;
+      let sumY = 0;
+      let sumXX = 0;
+      let sumYY = 0;
+      let sumXY = 0;
+
+      for (let y = by; y < yEnd; y++) {
+        let idx = (y * w + bx) * 4;
+        for (let x = bx; x < xEnd; x++) {
+          const lx =
+            0.2126 * leftRgba[idx] + 0.7152 * leftRgba[idx + 1] + 0.0722 * leftRgba[idx + 2];
+          const ry =
+            0.2126 * rightRgba[idx] + 0.7152 * rightRgba[idx + 1] + 0.0722 * rightRgba[idx + 2];
+          sumX += lx;
+          sumY += ry;
+          sumXX += lx * lx;
+          sumYY += ry * ry;
+          sumXY += lx * ry;
+          idx += 4;
+        }
+      }
+
+      const muX = sumX / n;
+      const muY = sumY / n;
+      const varX = Math.max(0, sumXX / n - muX * muX);
+      const varY = Math.max(0, sumYY / n - muY * muY);
+      const covXY = sumXY / n - muX * muY;
+
+      const num = (2 * muX * muY + C1) * (2 * covXY + C2);
+      const den = (muX * muX + muY * muY + C1) * (varX + varY + C2);
+      ssimSum += den > 0 ? num / den : 1.0;
+      blockCount++;
+    }
+  }
+
+  const meanSsim = blockCount > 0 ? ssimSum / blockCount : 1.0;
+  const clamped = Math.max(0, Math.min(1, meanSsim));
+  const ssim = Math.round(clamped * 10_000) / 10_000;
+
+  return { ssim, psnrDb };
+}
+
+interface ImageReportLabels {
+  title: string;
+  identical: string;
+  different: string;
+  dimensions: string;
+  mismatchedPixels: string;
+  ssim: string;
+  psnr: string;
+  maxDelta: string;
+  diffBbox: string;
+  ignoredColors: string;
+  leftImage: string;
+  rightImage: string;
+  diffOverlay: string;
+  metadataHeading: string;
+  colField: string;
+  colLeft: string;
+  colRight: string;
+  noneLabel: string;
+}
+
+const IMAGE_REPORT_LABELS: Partial<Record<ReportLocaleCode, Partial<ImageReportLabels>>> & {
+  en: ImageReportLabels;
+} = {
+  en: {
+    title: 'ClearDiff Image Comparison Report',
+    identical: 'Identical',
+    different: 'Different',
+    dimensions: 'Dimensions',
+    mismatchedPixels: 'Mismatched Pixels',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Max Channel Delta',
+    diffBbox: 'Diff Bounding Box',
+    ignoredColors: 'Ignored Replaced Colors',
+    leftImage: 'Left Image',
+    rightImage: 'Right Image',
+    diffOverlay: 'Diff Overlay',
+    metadataHeading: 'Metadata & EXIF Comparison',
+    colField: 'Field',
+    colLeft: 'Left',
+    colRight: 'Right',
+    noneLabel: 'None',
+  },
+  'zh-CN': {
+    title: 'ClearDiff 图片对比报告',
+    identical: '完全一致',
+    different: '存在差异',
+    dimensions: '图像尺寸',
+    mismatchedPixels: '差异像素',
+    ssim: '结构相似度 (SSIM)',
+    psnr: '峰值信噪比 (PSNR)',
+    maxDelta: '最大通道差值',
+    diffBbox: '差异包围盒',
+    ignoredColors: '忽略替换色像素',
+    leftImage: '左侧图片',
+    rightImage: '右侧图片',
+    diffOverlay: '差异叠加图',
+    metadataHeading: '元数据与 EXIF 对比',
+    colField: '属性',
+    colLeft: '左侧',
+    colRight: '右侧',
+    noneLabel: '无',
+  },
+  'zh-TW': {
+    title: 'ClearDiff 圖片比對報告',
+    identical: '完全一致',
+    different: '存在差異',
+    dimensions: '影像尺寸',
+    mismatchedPixels: '差異像素',
+    ssim: '結構相似度 (SSIM)',
+    psnr: '峰值信噪比 (PSNR)',
+    maxDelta: '最大色版差值',
+    diffBbox: '差異邊界框',
+    ignoredColors: '忽略替換色像素',
+    leftImage: '左側圖片',
+    rightImage: '右側圖片',
+    diffOverlay: '差異疊加圖',
+    metadataHeading: '中繼資料與 EXIF 比對',
+    colField: '欄位',
+    colLeft: '左側',
+    colRight: '右側',
+    noneLabel: '無',
+  },
+  ja: {
+    title: 'ClearDiff 画像比較レポート',
+    identical: '一致',
+    different: '差分あり',
+    dimensions: '解像度',
+    mismatchedPixels: '差分ピクセル',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: '最大チャネル差',
+    diffBbox: '差分領域',
+    ignoredColors: '無視された置換色',
+    leftImage: '左画像',
+    rightImage: '右画像',
+    diffOverlay: '差分オーバーレイ',
+    metadataHeading: 'メタデータ・EXIF 比較',
+    colField: '項目',
+    colLeft: '左',
+    colRight: '右',
+    noneLabel: 'なし',
+  },
+  ko: {
+    title: 'ClearDiff 이미지 비교 보고서',
+    identical: '동일함',
+    different: '차이 있음',
+    dimensions: '해상도',
+    mismatchedPixels: '불일치 픽셀',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: '최대 채널 차이',
+    diffBbox: '차이 영역',
+    ignoredColors: '무시된 치환 색상',
+    leftImage: '왼쪽 이미지',
+    rightImage: '오른쪽 이미지',
+    diffOverlay: '차이 오버레이',
+    metadataHeading: '메타데이터 및 EXIF 비교',
+    colField: '항목',
+    colLeft: '왼쪽',
+    colRight: '오른쪽',
+    noneLabel: '없음',
+  },
+  de: {
+    title: 'ClearDiff Bildvergleichsbericht',
+    identical: 'Identisch',
+    different: 'Unterschiedlich',
+    dimensions: 'Abmessungen',
+    mismatchedPixels: 'Abweichende Pixel',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Max. Kanaldifferenz',
+    diffBbox: 'Differenzbereich',
+    ignoredColors: 'Ignorierte Ersatzfarben',
+    leftImage: 'Linkes Bild',
+    rightImage: 'Rechtes Bild',
+    diffOverlay: 'Differenzansicht',
+    metadataHeading: 'Metadaten- & EXIF-Vergleich',
+    colField: 'Feld',
+    colLeft: 'Links',
+    colRight: 'Rechts',
+    noneLabel: 'Keine',
+  },
+  fr: {
+    title: 'Rapport de comparaison d’images ClearDiff',
+    identical: 'Identiques',
+    different: 'Différentes',
+    dimensions: 'Dimensions',
+    mismatchedPixels: 'Pixels différents',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Écart maximal',
+    diffBbox: 'Zone de différence',
+    ignoredColors: 'Couleurs remplacées ignorées',
+    leftImage: 'Image gauche',
+    rightImage: 'Image droite',
+    diffOverlay: 'Superposition des différences',
+    metadataHeading: 'Comparaison métadonnées et EXIF',
+    colField: 'Champ',
+    colLeft: 'Gauche',
+    colRight: 'Droite',
+    noneLabel: 'Aucun',
+  },
+  es: {
+    title: 'Informe de comparación de imágenes ClearDiff',
+    identical: 'Idénticas',
+    different: 'Diferentes',
+    dimensions: 'Dimensiones',
+    mismatchedPixels: 'Píxeles distintos',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Delta máx. de canal',
+    diffBbox: 'Área de diferencia',
+    ignoredColors: 'Colores reemplazados ignorados',
+    leftImage: 'Imagen izquierda',
+    rightImage: 'Imagen derecha',
+    diffOverlay: 'Superposición de diferencias',
+    metadataHeading: 'Comparación de metadatos y EXIF',
+    colField: 'Campo',
+    colLeft: 'Izquierda',
+    colRight: 'Derecha',
+    noneLabel: 'Ninguno',
+  },
+  pt: {
+    title: 'Relatório de Comparação de Imagens ClearDiff',
+    identical: 'Idênticas',
+    different: 'Diferentes',
+    dimensions: 'Dimensões',
+    mismatchedPixels: 'Pixels divergentes',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Delta máx. de canal',
+    diffBbox: 'Caixa delimitadora',
+    ignoredColors: 'Cores substituídas ignoradas',
+    leftImage: 'Imagem esquerda',
+    rightImage: 'Imagem direita',
+    diffOverlay: 'Sobreposição de diferenças',
+    metadataHeading: 'Comparação de Metadados e EXIF',
+    colField: 'Campo',
+    colLeft: 'Esquerda',
+    colRight: 'Direita',
+    noneLabel: 'Nenhum',
+  },
+  ru: {
+    title: 'Отчёт сравнения изображений ClearDiff',
+    identical: 'Идентичны',
+    different: 'Различаются',
+    dimensions: 'Размеры',
+    mismatchedPixels: 'Различающиеся пиксели',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Макс. разница канала',
+    diffBbox: 'Область различий',
+    ignoredColors: 'Пропущенные замены цветов',
+    leftImage: 'Левое изображение',
+    rightImage: 'Правое изображение',
+    diffOverlay: 'Карта различий',
+    metadataHeading: 'Сравнение метаданных и EXIF',
+    colField: 'Поле',
+    colLeft: 'Слева',
+    colRight: 'Справа',
+    noneLabel: 'Нет',
+  },
+  it: {
+    title: 'Report confronto immagini ClearDiff',
+    identical: 'Identiche',
+    different: 'Diverse',
+    dimensions: 'Dimensioni',
+    mismatchedPixels: 'Pixel diversi',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Delta max canale',
+    diffBbox: 'Area differenze',
+    ignoredColors: 'Colori sostituiti ignorati',
+    leftImage: 'Immagine sinistra',
+    rightImage: 'Immagine destra',
+    diffOverlay: 'Mappa differenze',
+    metadataHeading: 'Confronto metadati ed EXIF',
+    colField: 'Campo',
+    colLeft: 'Sinistra',
+    colRight: 'Destra',
+    noneLabel: 'Nessuno',
+  },
+  nl: {
+    title: 'ClearDiff Afbeeldingsvergelijkingsrapport',
+    identical: 'Identiek',
+    different: 'Verschillend',
+    dimensions: 'Afmetingen',
+    mismatchedPixels: 'Afwijkende pixels',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Max. kanaalverschil',
+    diffBbox: 'Verschilgebied',
+    ignoredColors: 'Genegeerde vervangingskleuren',
+    leftImage: 'Linkerafbeelding',
+    rightImage: 'Rechterafbeelding',
+    diffOverlay: 'Verschiloverlay',
+    metadataHeading: 'Metadata & EXIF vergelijking',
+    colField: 'Veld',
+    colLeft: 'Links',
+    colRight: 'Rechts',
+    noneLabel: 'Geen',
+  },
+  tr: {
+    title: 'ClearDiff Görsel Karşılaştırma Raporu',
+    identical: 'Aynı',
+    different: 'Farklı',
+    dimensions: 'Boyutlar',
+    mismatchedPixels: 'Farklı Pikseller',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Maks. Kanal Farkı',
+    diffBbox: 'Fark Alanı',
+    ignoredColors: 'Yoksayılan Değiştirilmiş Renkler',
+    leftImage: 'Sol Görsel',
+    rightImage: 'Sağ Görsel',
+    diffOverlay: 'Fark Katmanı',
+    metadataHeading: 'Meta Veri ve EXIF Karşılaştırması',
+    colField: 'Alan',
+    colLeft: 'Sol',
+    colRight: 'Sağ',
+    noneLabel: 'Yok',
+  },
+  id: {
+    title: 'Laporan Perbandingan Gambar ClearDiff',
+    identical: 'Identik',
+    different: 'Berbeda',
+    dimensions: 'Dimensi',
+    mismatchedPixels: 'Piksel Berbeda',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Delta Kanal Maks.',
+    diffBbox: 'Area Perbedaan',
+    ignoredColors: 'Warna Pengganti Diabaikan',
+    leftImage: 'Gambar Kiri',
+    rightImage: 'Gambar Kanan',
+    diffOverlay: 'Overlay Perbedaan',
+    metadataHeading: 'Perbandingan Metadata & EXIF',
+    colField: 'Bidang',
+    colLeft: 'Kiri',
+    colRight: 'Kanan',
+    noneLabel: 'Tidak ada',
+  },
+  vi: {
+    title: 'Báo cáo so sánh hình ảnh ClearDiff',
+    identical: 'Giống hệt',
+    different: 'Có khác biệt',
+    dimensions: 'Kích thước',
+    mismatchedPixels: 'Điểm ảnh khác biệt',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'Độ lệch kênh tối đa',
+    diffBbox: 'Vùng khác biệt',
+    ignoredColors: 'Màu thay thế bỏ qua',
+    leftImage: 'Ảnh trái',
+    rightImage: 'Ảnh phải',
+    diffOverlay: 'Lớp phủ khác biệt',
+    metadataHeading: 'So sánh siêu dữ liệu & EXIF',
+    colField: 'Trường',
+    colLeft: 'Trái',
+    colRight: 'Phải',
+    noneLabel: 'Không',
+  },
+  ar: {
+    title: 'تقرير مقارنة الصور ClearDiff',
+    identical: 'متطابقتان',
+    different: 'مختلفتان',
+    dimensions: 'الأبعاد',
+    mismatchedPixels: 'البكسلات المختلفة',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'أقصى فرق قناة',
+    diffBbox: 'نطاق الاختلاف',
+    ignoredColors: 'الألوان المستبدلة المتجاهلة',
+    leftImage: 'الصورة اليسرى',
+    rightImage: 'الصورة اليمنى',
+    diffOverlay: 'طبقة الاختلاف',
+    metadataHeading: 'مقارنة البيانات الوصفية و EXIF',
+    colField: 'الحقل',
+    colLeft: 'اليسار',
+    colRight: 'اليمين',
+    noneLabel: 'لا يوجد',
+  },
+  hi: {
+    title: 'ClearDiff छवि तुलना रिपोर्ट',
+    identical: 'समान',
+    different: 'भिन्न',
+    dimensions: 'आयाम',
+    mismatchedPixels: 'असंगत पिक्सेल',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'अधिकतम चैनल अंतर',
+    diffBbox: 'अंतर सीमा बॉक्स',
+    ignoredColors: 'अनदेखे प्रतिस्थापित रंग',
+    leftImage: 'बाईं छवि',
+    rightImage: 'दाईं छवि',
+    diffOverlay: 'अंतर ओवरले',
+    metadataHeading: 'मेटाडेटा और EXIF तुलना',
+    colField: 'फ़ील्ड',
+    colLeft: 'बायाँ',
+    colRight: 'दायाँ',
+    noneLabel: 'कोई नहीं',
+  },
+  bn: {
+    title: 'ClearDiff ইমেজ তুলনা রিপোর্ট',
+    identical: 'অভিন্ন',
+    different: 'ভিন্ন',
+    dimensions: 'মাত্রা',
+    mismatchedPixels: 'অমিল পিক্সেল',
+    ssim: 'SSIM',
+    psnr: 'PSNR',
+    maxDelta: 'সর্বোচ্চ চ্যানেল পার্থক্য',
+    diffBbox: 'পার্থক্য অঞ্চল',
+    ignoredColors: 'উপেক্ষিত প্রতিস্থাপিত রঙ',
+    leftImage: 'বাম ছবি',
+    rightImage: 'ডান ছবি',
+    diffOverlay: 'পার্থক্য ওভারলে',
+    metadataHeading: 'মেটাডেটা এবং EXIF তুলনা',
+    colField: 'ক্ষেত্র',
+    colLeft: 'বাম',
+    colRight: 'ডান',
+    noneLabel: 'নেই',
+  },
+};
+
+export interface ImageCompareResultForReportWeb extends ImageCompareResult {
+  stats: ImageCompareResult['stats'] & {
+    ssim?: number | null;
+    psnrDb?: number | null;
+  };
+}
+
+/**
+ * Generates a self-contained, print-friendly, XSS-safe single-file HTML Image Diff report
+ * embedding metrics (SSIM, PSNR, mismatched pixels, bounding box), 3-up image cards,
+ * and optional side-by-side Metadata/EXIF table.
+ */
+export function exportImageDiffHtmlWeb(
+  result: ImageCompareResultForReportWeb,
+  metadata?: ImageMetadataCompare | null,
+  locale?: string,
+): string {
+  const resolved = resolveReportLocaleWeb(locale);
+  const lbl = pickLocaleStrings(IMAGE_REPORT_LABELS, resolved.code);
+  const stats = result.stats;
+  const badgeClass = stats.identical ? 'badge-same' : 'badge-diff';
+  const badgeText = stats.identical ? lbl.identical : lbl.different;
+
+  const leftDims = `${result.left.width} × ${result.left.height}`;
+  const rightDims = `${result.right.width} × ${result.right.height}`;
+  const dimsText = stats.sameDimensions ? leftDims : `${leftDims} / ${rightDims}`;
+  const mismatchText = `${stats.mismatchedPixels.toLocaleString('en-US')} (${stats.mismatchPercent.toFixed(2)}%)`;
+  const ssimText =
+    typeof stats.ssim === 'number' && Number.isFinite(stats.ssim)
+      ? `${(stats.ssim * 100).toFixed(2)}% (${stats.ssim.toFixed(4)})`
+      : '—';
+  const psnrText =
+    stats.psnrDb == null
+      ? stats.identical
+        ? '∞ dB'
+        : '—'
+      : `${Number(stats.psnrDb).toFixed(2)} dB`;
+  const bboxText = stats.diffBbox
+    ? `(${stats.diffBbox.x}, ${stats.diffBbox.y}) ${stats.diffBbox.width}×${stats.diffBbox.height}`
+    : lbl.noneLabel;
+  const ignoredText = String(stats.ignoredReplacedPixels ?? 0);
+
+  const safeLeftUrl = sanitizeImageDataUrlWeb(result.left.dataUrl);
+  const safeRightUrl = sanitizeImageDataUrlWeb(result.right.dataUrl);
+  const safeDiffUrl = sanitizeImageDataUrlWeb(result.diffDataUrl);
+
+  const renderImgCard = (heading: string, sub: string, url: string) => {
+    const imgTag = url
+      ? `<img src="${escapeHtmlWeb(url)}" alt="${escapeHtmlWeb(heading)}">`
+      : `<div class="img-empty">${escapeHtmlWeb(lbl.noneLabel)}</div>`;
+    return `<figure class="img-card"><figcaption><strong>${escapeHtmlWeb(heading)}</strong><span class="img-sub">${escapeHtmlWeb(sub)}</span></figcaption><div class="img-stage">${imgTag}</div></figure>`;
+  };
+
+  let metaSection = '';
+  if (metadata && Array.isArray(metadata.rows) && metadata.rows.length > 0) {
+    const rowsHtml = metadata.rows
+      .map(
+        (row) =>
+          `<tr class="${row.differs ? 'meta-diff' : ''}"><td>${escapeHtmlWeb(row.label)}</td><td>${escapeHtmlWeb(row.left ?? '')}</td><td>${escapeHtmlWeb(row.right ?? '')}</td></tr>`,
+      )
+      .join('\n');
+    metaSection = `<section class="meta-sec"><h2>${escapeHtmlWeb(lbl.metadataHeading)}</h2><table><thead><tr><th>${escapeHtmlWeb(lbl.colField)}</th><th>${escapeHtmlWeb(lbl.colLeft)}</th><th>${escapeHtmlWeb(lbl.colRight)}</th></tr></thead><tbody>${rowsHtml}</tbody></table></section>`;
+  }
+
+  return `<!DOCTYPE html>
+<html lang="${resolved.htmlLang}" dir="${resolved.htmlDir}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtmlWeb(lbl.title)}</title>
+<style>
+:root{--bg:#f8fafc;--card:#ffffff;--ink:#0f172a;--muted:#64748b;--border:#e2e8f0;--same-bg:#dcfce7;--same-ink:#166534;--diff-bg:#fee2e2;--diff-ink:#991b1b;--meta-diff:#fff7ed}
+@media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#181b22;--ink:#e2e8f0;--muted:#94a3b8;--border:#2b3040;--same-bg:rgba(34,197,94,.2);--same-ink:#86efac;--diff-bg:rgba(239,68,68,.2);--diff-ink:#fca5a5;--meta-diff:rgba(245,158,11,.14)}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.5}
+.wrap{max-width:1200px;margin:0 auto}
+header{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:20px 24px;margin-bottom:16px}
+.head-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+h1{margin:0;font-size:20px}
+.badge{padding:4px 12px;border-radius:999px;font-size:12.5px;font-weight:700}
+.badge-same{background:var(--same-bg);color:var(--same-ink)}
+.badge-diff{background:var(--diff-bg);color:var(--diff-ink)}
+.paths{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px 16px;font-size:13px;color:var(--muted);margin-bottom:14px}
+.paths strong{color:var(--ink)}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.metric{padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)}
+.metric-val{font-size:15px;font-weight:700;word-break:break-word}
+.metric-lbl{font-size:12px;color:var(--muted)}
+.img-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:16px}
+.img-card{margin:0;background:var(--card);border:1px solid var(--border);border-radius:10px;overflow:hidden;break-inside:avoid}
+.img-card figcaption{padding:10px 14px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:2px;font-size:13px}
+.img-sub{font-size:11.5px;color:var(--muted);word-break:break-all}
+.img-stage{padding:12px;display:flex;align-items:center;justify-content:center;min-height:180px;background:repeating-conic-gradient(rgba(148,163,184,.14) 0% 25%,transparent 0% 50%) 50%/16px 16px}
+.img-stage img{max-width:100%;max-height:420px;object-fit:contain;border-radius:4px}
+.img-empty{color:var(--muted);font-size:13px}
+.meta-sec{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px 20px;break-inside:avoid}
+.meta-sec h2{margin:0 0 12px 0;font-size:16px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{border:1px solid var(--border);padding:6px 10px;text-align:left;vertical-align:top;word-break:break-word}
+th{background:var(--bg)}
+tr.meta-diff td{background:var(--meta-diff);font-weight:600}
+@media print{body{background:#fff;color:#000;padding:0}header,.img-card,.meta-sec{border-color:#cbd5e1}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="head-top">
+      <h1>${escapeHtmlWeb(lbl.title)}</h1>
+      <span class="badge ${badgeClass}">${escapeHtmlWeb(badgeText)}</span>
+    </div>
+    <div class="paths">
+      <div><strong>${escapeHtmlWeb(lbl.leftImage)}:</strong> ${escapeHtmlWeb(result.left.path)} (${escapeHtmlWeb(result.left.format)}, ${escapeHtmlWeb(formatBytesCompactWeb(result.left.fileSize))})</div>
+      <div><strong>${escapeHtmlWeb(lbl.rightImage)}:</strong> ${escapeHtmlWeb(result.right.path)} (${escapeHtmlWeb(result.right.format)}, ${escapeHtmlWeb(formatBytesCompactWeb(result.right.fileSize))})</div>
+    </div>
+    <div class="metrics">
+      <div class="metric"><div class="metric-val">${escapeHtmlWeb(dimsText)}</div><div class="metric-lbl">${escapeHtmlWeb(lbl.dimensions)}</div></div>
+      <div class="metric"><div class="metric-val">${escapeHtmlWeb(mismatchText)}</div><div class="metric-lbl">${escapeHtmlWeb(lbl.mismatchedPixels)}</div></div>
+      <div class="metric"><div class="metric-val">${escapeHtmlWeb(ssimText)}</div><div class="metric-lbl">${escapeHtmlWeb(lbl.ssim)}</div></div>
+      <div class="metric"><div class="metric-val">${escapeHtmlWeb(psnrText)}</div><div class="metric-lbl">${escapeHtmlWeb(lbl.psnr)}</div></div>
+      <div class="metric"><div class="metric-val">${stats.maxChannelDelta}</div><div class="metric-lbl">${escapeHtmlWeb(lbl.maxDelta)}</div></div>
+      <div class="metric"><div class="metric-val">${escapeHtmlWeb(bboxText)}</div><div class="metric-lbl">${escapeHtmlWeb(lbl.diffBbox)}</div></div>
+      <div class="metric"><div class="metric-val">${escapeHtmlWeb(ignoredText)}</div><div class="metric-lbl">${escapeHtmlWeb(lbl.ignoredColors)}</div></div>
+    </div>
+  </header>
+  <section class="img-grid">
+    ${renderImgCard(lbl.leftImage, `${leftDims} · ${result.left.format}`, safeLeftUrl)}
+    ${renderImgCard(lbl.rightImage, `${rightDims} · ${result.right.format}`, safeRightUrl)}
+    ${renderImgCard(lbl.diffOverlay, mismatchText, safeDiffUrl)}
+  </section>
+  ${metaSection}
+</div>
+</body>
+</html>`;
+}
+
 

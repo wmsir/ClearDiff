@@ -592,6 +592,9 @@ export interface TextDiffOptions {
   ignoreDelimited?: DelimitedIgnoreRule[];
   ignoredLeftLines?: number[];
   ignoredRightLines?: number[];
+  ignoreStrings?: boolean;
+  ignoreKeywords?: boolean;
+  ignoreIdentifiers?: boolean;
 }
 
 export type DiffRowKind = 'equal' | 'unimportant' | 'changed' | 'leftOnly' | 'rightOnly';
@@ -954,6 +957,8 @@ export interface FolderCompareOptions {
   contentKeywordCaseSensitive?: boolean;
   archiveCompareMode?: ArchiveCompareMode;
   ignoredRelPaths?: string[];
+  ignoreDstOneHour?: boolean;
+  timezoneOffsetHours?: number;
 }
 
 export interface CopyToFolderReport {
@@ -1303,6 +1308,7 @@ export interface SyncOptions {
   permanentDelete?: boolean;
   backupDir?: string | null;
   syncPermissions?: boolean;
+  verifyAfterCopy?: boolean;
 }
 
 export interface SyncExecutionReport {
@@ -1311,6 +1317,8 @@ export interface SyncExecutionReport {
   skippedItems: number;
   bytesTransferred: number;
   backedUpCount?: number;
+  verifiedFiles?: number;
+  verificationFailures?: number;
   errors: string[];
 }
 
@@ -1341,6 +1349,7 @@ export interface TableCompareOptions {
   columnOrder?: number[];
   compareFormulas?: boolean;
   sortBeforeCompare?: boolean;
+  fixedWidths?: number[];
 }
 
 export interface TableColumnInfo {
@@ -1411,6 +1420,24 @@ export interface TableCompareStats {
   diffCells: number;
 }
 
+export interface TableColumnSummary {
+  colIndex: number;
+  name: string;
+  leftNonEmpty: number;
+  rightNonEmpty: number;
+  leftNumericCount: number;
+  rightNumericCount: number;
+  leftSum: number | null;
+  rightSum: number | null;
+  sumDelta: number | null;
+  leftAvg: number | null;
+  rightAvg: number | null;
+  leftMin: number | null;
+  rightMin: number | null;
+  leftMax: number | null;
+  rightMax: number | null;
+}
+
 export interface TableCompareResult {
   headers: string[];
   leftSheets: string[];
@@ -1421,6 +1448,67 @@ export interface TableCompareResult {
   stats: TableCompareStats;
   columns?: TableColumnInfo[];
   alignedByHeader?: boolean;
+  columnSummaries?: TableColumnSummary[];
+}
+
+export type TableMergeRowKind =
+  | 'equal'
+  | 'autoLeft'
+  | 'autoRight'
+  | 'autoBothSame'
+  | 'conflict'
+  | 'addedLeft'
+  | 'addedRight'
+  | 'deletedLeft'
+  | 'deletedRight';
+
+export interface TableMergeCell {
+  base: string | null;
+  left: string | null;
+  right: string | null;
+  merged: string;
+  status: TableMergeRowKind;
+  conflict: boolean;
+}
+
+export interface TableMergeRow {
+  rowIndex: number;
+  baseRowNo: number | null;
+  leftRowNo: number | null;
+  rightRowNo: number | null;
+  keyLabel: string | null;
+  kind: TableMergeRowKind;
+  conflictCount: number;
+  includeInOutput: boolean;
+  cells: TableMergeCell[];
+}
+
+export interface TableMergeSummary {
+  totalRows: number;
+  equalRows: number;
+  autoLeftRows: number;
+  autoRightRows: number;
+  autoBothSameRows: number;
+  addedLeftRows: number;
+  addedRightRows: number;
+  deletedLeftRows: number;
+  deletedRightRows: number;
+  conflictRows: number;
+  conflictCells: number;
+  outputRows: number;
+}
+
+export interface TableMergeResult {
+  headers: string[];
+  rows: TableMergeRow[];
+  mergedRows: string[][];
+  summary: TableMergeSummary;
+  baseSheets: string[];
+  leftSheets: string[];
+  rightSheets: string[];
+  activeBaseSheet?: string | null;
+  activeLeftSheet?: string | null;
+  activeRightSheet?: string | null;
 }
 
 export interface HexDiffRange {
@@ -1605,6 +1693,8 @@ export interface ImageMetadataCompare {
   differingRows: number;
 }
 
+export type ImageMetadataCompareResult = ImageMetadataCompare;
+
 export interface SvgDiffStats {
   leftElements: number;
   rightElements: number;
@@ -1637,6 +1727,8 @@ export interface ImageDiffStats {
   diffBbox?: DiffBoundingBox | null;
   svgDiffStats?: SvgDiffStats | null;
   ignoredReplacedPixels?: number;
+  ssim?: number | null;
+  psnrDb?: number | null;
 }
 
 export type ImageDiffMode = 'highlight' | 'heatmap' | 'grayscale';
@@ -1697,6 +1789,119 @@ export interface DuplicateGroup {
   paths: string[];
 }
 
+export interface DuplicateFileEntry {
+  side: 'left' | 'right';
+  relPath: string;
+  fullPath: string;
+  modifiedMs: number;
+}
+
+export interface DuplicateFileGroup {
+  sha256: string;
+  sizeBytes: number;
+  wastedBytes: number;
+  entries: DuplicateFileEntry[];
+}
+
+export interface ExtensionSizeStat {
+  extension: string;
+  fileCount: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface LargestFileEntry {
+  side: 'left' | 'right';
+  relPath: string;
+  fullPath: string;
+  sizeBytes: number;
+}
+
+export interface LargestDirEntry {
+  side: 'left' | 'right';
+  relPath: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface FolderInsightsReport {
+  totalFiles: number;
+  totalBytes: number;
+  leftBytes: number;
+  rightBytes: number;
+  duplicateGroups: DuplicateFileGroup[];
+  totalDuplicateFiles: number;
+  totalWastedBytes: number;
+  extensionBreakdown: ExtensionSizeStat[];
+  largestFiles: LargestFileEntry[];
+  largestDirs: LargestDirEntry[];
+  truncated?: boolean;
+}
+
+export interface CopyStructureReport {
+  createdDirs: number;
+  existingDirs: number;
+  skippedSymlinks: number;
+}
+
+export interface BatchScriptRunResult {
+  ok: boolean;
+  exitCode: number;
+  executedSteps: number;
+  logs: string[];
+  errors: string[];
+}
+
+export interface HexChecksumReport {
+  path: string;
+  startOffset: number;
+  byteLen: number;
+  crc32: string;
+  md5: string;
+  sha1: string;
+  sha256: string;
+}
+
+export interface HexEntropyBin {
+  index: number;
+  startOffset: number;
+  length: number;
+  leftEntropy: number | null;
+  rightEntropy: number | null;
+}
+
+export interface HexEntropyProfile {
+  leftSize: number;
+  rightSize: number;
+  leftOverallEntropy: number;
+  rightOverallEntropy: number;
+  bins: HexEntropyBin[];
+}
+
+export type HexStringStatus = 'equal' | 'leftOnly' | 'rightOnly';
+
+export interface HexExtractedString {
+  value: string;
+  encoding: string;
+  status: HexStringStatus;
+  leftOffset: number | null;
+  rightOffset: number | null;
+  leftCount: number;
+  rightCount: number;
+}
+
+export interface HexStringsCompareResult {
+  totalLeft: number;
+  totalRight: number;
+  equalCount: number;
+  leftOnlyCount: number;
+  rightOnlyCount: number;
+  truncated: boolean;
+  items: HexExtractedString[];
+}
+
+export type HexTextEncoding = 'ascii' | 'utf8' | 'utf16le' | 'gbk' | 'ebcdic';
+
 export type GitFileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'typeChanged';
 
 export interface GitCommitInfo {
@@ -1705,6 +1910,8 @@ export interface GitCommitInfo {
   author: string;
   date: string;
   subject: string;
+  parents?: string[];
+  refs?: string[];
 }
 
 export interface GitStashInfo {

@@ -568,6 +568,28 @@ function installDesktopTauriShimScript() {
             ok: true,
             disabled: Boolean(args?.disabled),
           };
+        case 'analyze_folder_insights_cmd':
+          return {
+            totalFiles: 4,
+            totalBytes: 8192,
+            leftBytes: 4096,
+            rightBytes: 4096,
+            duplicateGroups: [],
+            totalDuplicateFiles: 0,
+            totalWastedBytes: 0,
+            extensionBreakdown: [{ extension: '.ts', fileCount: 4, totalBytes: 8192, percent: 100 }],
+            largestFiles: [],
+            largestDirs: [],
+            truncated: false,
+          };
+        case 'run_batch_script_cmd':
+          return {
+            ok: true,
+            exitCode: 0,
+            executedSteps: 2,
+            logs: ['[DRY-RUN] completed'],
+            errors: [],
+          };
         case 'list_portable_devices_cmd':
           return [];
         case 'watch_active_paths_cmd':
@@ -645,6 +667,91 @@ export async function assertNoHeaderButtonClipping(page, label) {
 }
 
 /**
+ * Asserts zero bounding-box clipping of visible modals and primary action buttons
+ * at the active viewport width/height (verified at both 1280x800 and 900x700).
+ */
+export async function assertNoPrimaryButtonOrModalClipping(page, label) {
+  const issues = await page.evaluate(() => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const found = [];
+
+    const isActuallyVisible = (el) => {
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    // 1. Check all visible modal dialog cards fit within viewport without horizontal clipping
+    const dialogs = document.querySelectorAll(
+      '[role="dialog"], .modal-card, .fi-card, .bs-card, .cd-rem-card, .modal-prefs',
+    );
+    for (const dlg of dialogs) {
+      const card =
+        dlg.matches('.modal-card, .fi-card, .bs-card, .cd-rem-card, .modal-prefs')
+          ? dlg
+          : dlg.querySelector('.modal-card, .fi-card, .bs-card, .cd-rem-card, .fc-modal-card') || dlg;
+      if (!isActuallyVisible(card)) continue;
+      const r = card.getBoundingClientRect();
+      if (r.left < -2 || r.right > vw + 2 || r.top < -2 || r.bottom > vh + 2) {
+        found.push({
+          kind: 'modal',
+          cls: card.className,
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          top: Math.round(r.top),
+          bottom: Math.round(r.bottom),
+          vw,
+          vh,
+        });
+      }
+      if (card.scrollWidth > card.clientWidth + 2) {
+        found.push({
+          kind: 'modal-overflow-x',
+          cls: card.className,
+          scrollWidth: card.scrollWidth,
+          clientWidth: card.clientWidth,
+        });
+      }
+    }
+
+    // 2. Check visible primary buttons inside active session toolbar & open modals are not clipped by viewport
+    const primaryBtns = document.querySelectorAll(
+      '.session-view .session-toolbar button.btn.primary, [role="dialog"] button.btn.primary, .fi-card button.btn.primary, .bs-card button.btn.primary',
+    );
+    for (const btn of primaryBtns) {
+      if (!isActuallyVisible(btn)) continue;
+      const r = btn.getBoundingClientRect();
+      // Skip buttons scrolled out of view vertically inside a scrollable modal body (only enforce horizontal + viewport fit when in toolbar)
+      const inToolbar = Boolean(btn.closest('.session-toolbar'));
+      if (
+        r.left < -2 ||
+        r.right > vw + 2 ||
+        (inToolbar && (r.top < -2 || r.bottom > vh + 2))
+      ) {
+        found.push({
+          kind: 'primary-button',
+          text: (btn.textContent || btn.getAttribute('aria-label') || '').trim().slice(0, 40),
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          top: Math.round(r.top),
+          bottom: Math.round(r.bottom),
+          vw,
+          vh,
+        });
+      }
+    }
+
+    return found;
+  });
+
+  if (issues.length > 0) {
+    throw new Error(`Modal / primary button clipping detected at "${label}": ${JSON.stringify(issues)}`);
+  }
+}
+
+/**
  * Opens an isolated Playwright context & page with strict console/pageerror collection
  * and deterministic stubbing of external update endpoints.
  */
@@ -699,8 +806,8 @@ export async function createCleanPage(browser, baseUrl, viewport, options = {}) 
     pageErrors.push(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
   });
 
-  await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
-  await page.locator('.wb-shell').waitFor({ state: 'visible' });
+  await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page.locator('.wb-shell').waitFor({ state: 'visible', timeout: 30000 });
   await page.locator('.home-layout').waitFor({ state: 'visible' });
 
   return {
@@ -711,6 +818,7 @@ export async function createCleanPage(browser, baseUrl, viewport, options = {}) 
     async assertHealthy(label) {
       await assertNoHorizontalOverflow(page, label);
       await assertNoHeaderButtonClipping(page, label);
+      await assertNoPrimaryButtonOrModalClipping(page, label);
       if (pageErrors.length > 0) {
         throw new Error(`Uncaught pageerror(s) at "${label}":\n  - ${pageErrors.join('\n  - ')}`);
       }

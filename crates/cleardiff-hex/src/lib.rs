@@ -1,3 +1,13 @@
+pub mod analysis;
+
+pub use analysis::{
+    compute_hex_checksums, compute_hex_entropy_profile, extract_and_compare_strings,
+    HexChecksumReport, HexEntropyBin, HexEntropyProfile, HexExtractedString, HexStringStatus,
+    HexStringsCompareResult, DEFAULT_HEX_ENTROPY_BINS, DEFAULT_HEX_STRINGS_MAX_ITEMS,
+    HARD_MAX_HEX_STRINGS_ITEMS, MAX_HEX_ENTROPY_BINS, MAX_HEX_ENTROPY_SCAN_BYTES,
+    MAX_HEX_STRINGS_SCAN_BYTES, MAX_HEX_STRING_LEN_PARAM, MIN_HEX_ENTROPY_BINS, MIN_HEX_STRING_LEN,
+};
+
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;

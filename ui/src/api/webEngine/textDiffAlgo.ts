@@ -27,6 +27,12 @@ import {
   MSG_CANNOT_READ_FILE,
   statFileWeb,
 } from './bridgeDemo';
+import {
+  escapeHtmlWeb,
+  pickLocaleStrings,
+  resolveReportLocaleWeb,
+  type ReportLocaleCode,
+} from './reportHtmlUtil';
 
 export type DiffAlgorithmKindWeb = TextDiffOptions['algorithm'] | 'histogram';
 
@@ -51,6 +57,9 @@ export type TextDiffOptionsWeb = Omit<TextDiffOptions, 'algorithm'> & {
   ignoreDelimited?: DelimitedIgnoreRuleWeb[];
   ignoredLeftLines?: number[];
   ignoredRightLines?: number[];
+  ignoreStrings?: boolean;
+  ignoreKeywords?: boolean;
+  ignoreIdentifiers?: boolean;
 };
 
 export interface AlignedDiffRowWeb extends AlignedDiffRow {
@@ -194,6 +203,173 @@ function applyDelimitedIgnoreLines(lines: string[], rules?: DelimitedIgnoreRuleW
   return cur;
 }
 
+// ---------- Grammar Element Importance Normalizer ----------
+
+const MAX_GRAMMAR_LINE_CHARS = 65_536;
+
+const GRAMMAR_PROG_KEYWORDS = new Set<string>([
+  'fn', 'pub', 'let', 'mut', 'const', 'var', 'function', 'class', 'struct', 'enum',
+  'impl', 'trait', 'type', 'interface', 'extends', 'implements', 'if', 'else', 'elif',
+  'match', 'switch', 'case', 'default', 'for', 'while', 'loop', 'do', 'break',
+  'continue', 'return', 'yield', 'import', 'export', 'from', 'as', 'use', 'mod',
+  'crate', 'package', 'async', 'await', 'def', 'lambda', 'pass', 'with', 'try',
+  'catch', 'except', 'finally', 'throw', 'raise', 'new', 'this', 'self', 'super',
+  'static', 'public', 'private', 'protected', 'final', 'abstract', 'virtual',
+  'override', 'void', 'in', 'of', 'is', 'typeof', 'instanceof', 'sizeof', 'where',
+  'ref', 'move', 'unsafe', 'extern', 'go', 'defer', 'chan', 'func', 'range', 'val',
+  'fun', 'object', 'namespace', 'using', 'template', 'typename', 'auto', 'inline',
+  'constexpr', 'readonly', 'declare', 'module', 'not', 'and', 'or',
+]);
+
+const GRAMMAR_LITERAL_WORDS = new Set<string>([
+  'true', 'false', 'null', 'nil', 'None', 'True', 'False', 'undefined', 'NaN', 'Infinity',
+]);
+
+const GRAMMAR_SQL_KEYWORDS_UPPER = new Set<string>([
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'OUTER', 'FULL', 'CROSS',
+  'ON', 'CREATE', 'TABLE', 'ALTER', 'DROP', 'INDEX', 'VIEW', 'INSERT', 'INTO', 'VALUES',
+  'UPDATE', 'SET', 'DELETE', 'ORDER', 'GROUP', 'BY', 'HAVING', 'LIMIT', 'OFFSET',
+  'DISTINCT', 'UNION', 'ALL', 'AS', 'AND', 'OR', 'NOT', 'NULL', 'PRIMARY', 'KEY',
+  'FOREIGN', 'REFERENCES', 'UNIQUE', 'CHECK', 'DEFAULT', 'CONSTRAINT', 'EXISTS',
+  'BEGIN', 'COMMIT', 'ROLLBACK', 'TRANSACTION', 'CASE', 'WHEN', 'THEN', 'END',
+]);
+
+function isAsciiIdentStart(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return ch.length === 1 && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95);
+}
+
+function isAsciiIdentPart(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (
+    ch.length === 1 &&
+    ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95)
+  );
+}
+
+function isAsciiDigit(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return ch.length === 1 && c >= 48 && c <= 57;
+}
+
+/**
+ * Single-pass, Unicode-safe lexical normalizer for grammar element importance rules:
+ * - `ignoreStrings`: normalizes `"..."`, `'...'`, `` `...` `` (handling backslash escapes) to `<STR>`
+ * - `ignoreKeywords`: normalizes whole-word programming & SQL keywords to `<KW>`
+ * - `ignoreIdentifiers`: normalizes non-keyword identifier tokens to `<ID>`
+ */
+export function normalizeGrammarElementsWeb(
+  line: string,
+  ignoreStrings: boolean,
+  ignoreKeywords: boolean,
+  ignoreIdentifiers: boolean,
+): string {
+  if (!line || (!ignoreStrings && !ignoreKeywords && !ignoreIdentifiers)) {
+    return line;
+  }
+  const chars = Array.from(line);
+  if (chars.length > MAX_GRAMMAR_LINE_CHARS) {
+    return line;
+  }
+
+  let out = '';
+  let i = 0;
+  const n = chars.length;
+
+  while (i < n) {
+    const ch = chars[i];
+
+    // String literals: "...", '...', `...`
+    if (ch === '"' || ch === '`' || ch === "'") {
+      // Avoid mistaking English contractions like `don't` for a string literal
+      if (
+        ch === "'" &&
+        i > 0 &&
+        i + 1 < n &&
+        isAsciiIdentPart(chars[i - 1]) &&
+        isAsciiIdentStart(chars[i + 1])
+      ) {
+        out += ch;
+        i++;
+        continue;
+      }
+      const quote = ch;
+      let j = i + 1;
+      let closed = false;
+      while (j < n) {
+        if (chars[j] === '\\' && j + 1 < n) {
+          j += 2;
+          continue;
+        }
+        if (chars[j] === quote) {
+          j++;
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (!closed && quote === "'") {
+        // Unclosed single quote: preserve character safely
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ignoreStrings) {
+        out += '<STR>';
+      } else {
+        for (let k = i; k < j; k++) out += chars[k];
+      }
+      i = j;
+      continue;
+    }
+
+    // Numeric literals (including hex 0x..., scientific 1e5): keep intact so numeric suffixes
+    // like `0xFF` or `1e10` are not partially rewritten as identifiers.
+    if (isAsciiDigit(ch)) {
+      let j = i + 1;
+      while (j < n && (isAsciiIdentPart(chars[j]) || chars[j] === '.')) {
+        j++;
+      }
+      for (let k = i; k < j; k++) out += chars[k];
+      i = j;
+      continue;
+    }
+
+    // Word tokens: keywords vs identifiers
+    if (isAsciiIdentStart(ch)) {
+      let j = i + 1;
+      while (j < n && isAsciiIdentPart(chars[j])) {
+        j++;
+      }
+      let tok = '';
+      for (let k = i; k < j; k++) tok += chars[k];
+      const isLiteral = GRAMMAR_LITERAL_WORDS.has(tok);
+      const isKw =
+        !isLiteral &&
+        (GRAMMAR_PROG_KEYWORDS.has(tok) || GRAMMAR_SQL_KEYWORDS_UPPER.has(tok.toUpperCase()));
+      if (isLiteral) {
+        out += tok;
+      } else if (isKw) {
+        if (!ignoreKeywords) {
+          out += tok;
+        } else {
+          // Strip keyword and collapse immediate following single space to keep alignment clean
+          if (j < n && chars[j] === ' ') j++;
+        }
+      } else {
+        out += ignoreIdentifiers ? '<ID>' : tok;
+      }
+      i = j;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
 // ---------- Text Diff Engine (Linear-Space Myers O(ND) + Patience + Histogram + Inline Diff) ----------
 
 function normalizeLine(
@@ -213,6 +389,14 @@ function normalizeLine(
     const t = s.trimStart();
     if (t.startsWith('//') || t.startsWith('#') || t.startsWith('--')) return '';
     s = s.replace(/\/\*[\s\S]*?\*\//g, '');
+  }
+  if (opts.ignoreStrings || opts.ignoreKeywords || opts.ignoreIdentifiers) {
+    s = normalizeGrammarElementsWeb(
+      s,
+      Boolean(opts.ignoreStrings),
+      Boolean(opts.ignoreKeywords),
+      Boolean(opts.ignoreIdentifiers),
+    );
   }
   for (const re of regexes) s = s.replace(re, '');
   if (opts.ignoreNumbers) s = s.replace(/\d+(?:\.\d+)?/g, '');
@@ -943,6 +1127,9 @@ export function diffTextsWeb(
     !opts.ignoreCase &&
     !opts.ignoreComments &&
     !opts.ignoreNumbers &&
+    !opts.ignoreStrings &&
+    !opts.ignoreKeywords &&
+    !opts.ignoreIdentifiers &&
     !opts.ignoreBlankLines &&
     opts.whitespace === 'exact' &&
     regexes.length === 0 &&
@@ -3898,6 +4085,12 @@ export function formatStructuredTextWeb(text: string, kind: string, sortKeys = f
     }
     return `${formatted.join('\n')}\n`;
   }
+  if (normalizedKind === 'lines-dedupe') {
+    return dedupeLinesWeb(text, false, true);
+  }
+  if (normalizedKind === 'lines-dedupe-ci') {
+    return dedupeLinesWeb(text, true, true);
+  }
   if (normalizedKind.startsWith('lines-sort')) {
     const ci = normalizedKind.includes('ci');
     const dedup = normalizedKind.includes('unique');
@@ -4379,4 +4572,498 @@ export async function findNextLargeTextDiffWindowWeb(
   }
   return null;
 }
+
+// ---------- Line Deduplication Transform & Document Redline HTML Report ----------
+
+/**
+ * Removes duplicate lines while preserving original line ending style (`\r\n` vs `\n`)
+ * and trailing newline presence.
+ */
+export function dedupeLinesWeb(
+  text: string,
+  caseInsensitive = false,
+  preserveOrder = true,
+): string {
+  if (!text) return '';
+  const hasCrlf = text.includes('\r\n');
+  const eol = hasCrlf ? '\r\n' : '\n';
+  const hasTrailingNewline = text.endsWith('\n');
+  const normalized = text.replace(/\r\n/g, '\n');
+  const body = hasTrailingNewline ? normalized.slice(0, -1) : normalized;
+  const lines = body.split('\n');
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const key = caseInsensitive ? line.toLowerCase() : line;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(line);
+  }
+
+  if (!preserveOrder) {
+    unique.sort((a, b) => {
+      if (caseInsensitive) {
+        const la = a.toLowerCase();
+        const lb = b.toLowerCase();
+        if (la !== lb) return la < lb ? -1 : 1;
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  }
+
+  return unique.join(eol) + (hasTrailingNewline ? eol : '');
+}
+
+interface RedlineReportLabels {
+  title: string;
+  originalLabel: string;
+  revisedLabel: string;
+  added: string;
+  removed: string;
+  modified: string;
+  unimportant: string;
+  unchanged: string;
+  hunks: string;
+  legendRemoved: string;
+  legendAdded: string;
+  legendUnimportant: string;
+  noDifferences: string;
+}
+
+const REDLINE_LABELS: Partial<Record<ReportLocaleCode, Partial<RedlineReportLabels>>> & {
+  en: RedlineReportLabels;
+} = {
+  en: {
+    title: 'ClearDiff Document Redline Report',
+    originalLabel: 'Original',
+    revisedLabel: 'Revised',
+    added: 'Added',
+    removed: 'Removed',
+    modified: 'Modified',
+    unimportant: 'Unimportant',
+    unchanged: 'Unchanged',
+    hunks: 'Change Blocks',
+    legendRemoved: 'Deleted text',
+    legendAdded: 'Inserted text',
+    legendUnimportant: 'Unimportant change',
+    noDifferences: 'Documents are identical.',
+  },
+  'zh-CN': {
+    title: 'ClearDiff 文档修订红线报告',
+    originalLabel: '原始版本',
+    revisedLabel: '修订版本',
+    added: '新增行',
+    removed: '删除行',
+    modified: '修改行',
+    unimportant: '次要差异',
+    unchanged: '未变更',
+    hunks: '差异块',
+    legendRemoved: '删除内容',
+    legendAdded: '新增内容',
+    legendUnimportant: '次要变更',
+    noDifferences: '两份文档内容完全一致。',
+  },
+  'zh-TW': {
+    title: 'ClearDiff 文件修訂紅線報告',
+    originalLabel: '原始版本',
+    revisedLabel: '修訂版本',
+    added: '新增列',
+    removed: '刪除列',
+    modified: '修改列',
+    unimportant: '次要差異',
+    unchanged: '未變更',
+    hunks: '差異區塊',
+    legendRemoved: '刪除內容',
+    legendAdded: '新增內容',
+    legendUnimportant: '次要變更',
+    noDifferences: '兩份文件內容完全一致。',
+  },
+  ja: {
+    title: 'ClearDiff ドキュメント変更履歴レポート',
+    originalLabel: '変更前',
+    revisedLabel: '変更後',
+    added: '追加',
+    removed: '削除',
+    modified: '変更',
+    unimportant: '軽微な差分',
+    unchanged: '変更なし',
+    hunks: '変更ブロック',
+    legendRemoved: '削除されたテキスト',
+    legendAdded: '挿入されたテキスト',
+    legendUnimportant: '軽微な変更',
+    noDifferences: 'ドキュメントに差分はありません。',
+  },
+  ko: {
+    title: 'ClearDiff 문서 변경 추적 보고서',
+    originalLabel: '원본',
+    revisedLabel: '수정본',
+    added: '추가',
+    removed: '삭제',
+    modified: '수정',
+    unimportant: '중요하지 않음',
+    unchanged: '동일',
+    hunks: '변경 블록',
+    legendRemoved: '삭제된 텍스트',
+    legendAdded: '추가된 텍스트',
+    legendUnimportant: '경미한 변경',
+    noDifferences: '두 문서가 동일합니다.',
+  },
+  de: {
+    title: 'ClearDiff Dokument-Redline-Bericht',
+    originalLabel: 'Original',
+    revisedLabel: 'Überarbeitet',
+    added: 'Hinzugefügt',
+    removed: 'Entfernt',
+    modified: 'Geändert',
+    unimportant: 'Unwichtig',
+    unchanged: 'Unverändert',
+    hunks: 'Änderungsblöcke',
+    legendRemoved: 'Gelöschter Text',
+    legendAdded: 'Eingefügter Text',
+    legendUnimportant: 'Unwichtige Änderung',
+    noDifferences: 'Die Dokumente sind identisch.',
+  },
+  fr: {
+    title: 'Rapport de révision de document ClearDiff',
+    originalLabel: 'Original',
+    revisedLabel: 'Révisé',
+    added: 'Ajoutées',
+    removed: 'Supprimées',
+    modified: 'Modifiées',
+    unimportant: 'Mineures',
+    unchanged: 'Inchangées',
+    hunks: 'Blocs',
+    legendRemoved: 'Texte supprimé',
+    legendAdded: 'Texte inséré',
+    legendUnimportant: 'Modification mineure',
+    noDifferences: 'Les documents sont identiques.',
+  },
+  es: {
+    title: 'Informe de revisión de documento ClearDiff',
+    originalLabel: 'Original',
+    revisedLabel: 'Revisado',
+    added: 'Añadidas',
+    removed: 'Eliminadas',
+    modified: 'Modificadas',
+    unimportant: 'Menores',
+    unchanged: 'Sin cambios',
+    hunks: 'Bloques',
+    legendRemoved: 'Texto eliminado',
+    legendAdded: 'Texto insertado',
+    legendUnimportant: 'Cambio menor',
+    noDifferences: 'Los documentos son idénticos.',
+  },
+  pt: {
+    title: 'Relatório de Revisão de Documento ClearDiff',
+    originalLabel: 'Original',
+    revisedLabel: 'Revisado',
+    added: 'Adicionadas',
+    removed: 'Removidas',
+    modified: 'Modificadas',
+    unimportant: 'Secundárias',
+    unchanged: 'Inalteradas',
+    hunks: 'Blocos',
+    legendRemoved: 'Texto removido',
+    legendAdded: 'Texto inserido',
+    legendUnimportant: 'Alteração secundária',
+    noDifferences: 'Os documentos são idênticos.',
+  },
+  ru: {
+    title: 'Отчёт правок документа ClearDiff',
+    originalLabel: 'Исходный',
+    revisedLabel: 'Изменённый',
+    added: 'Добавлено',
+    removed: 'Удалено',
+    modified: 'Изменено',
+    unimportant: 'Незначительные',
+    unchanged: 'Без изменений',
+    hunks: 'Блоки правок',
+    legendRemoved: 'Удалённый текст',
+    legendAdded: 'Добавленный текст',
+    legendUnimportant: 'Незначительное изменение',
+    noDifferences: 'Документы идентичны.',
+  },
+  it: {
+    title: 'Report revisioni documento ClearDiff',
+    originalLabel: 'Originale',
+    revisedLabel: 'Revisionato',
+    added: 'Aggiunte',
+    removed: 'Rimosse',
+    modified: 'Modificate',
+    unimportant: 'Secondarie',
+    unchanged: 'Invariate',
+    hunks: 'Blocchi',
+    legendRemoved: 'Testo eliminato',
+    legendAdded: 'Testo inserito',
+    legendUnimportant: 'Modifica secondaria',
+    noDifferences: 'I documenti sono identici.',
+  },
+  nl: {
+    title: 'ClearDiff Document-revisierapport',
+    originalLabel: 'Origineel',
+    revisedLabel: 'Herzien',
+    added: 'Toegevoegd',
+    removed: 'Verwijderd',
+    modified: 'Gewijzigd',
+    unimportant: 'Onbelangrijk',
+    unchanged: 'Ongewijzigd',
+    hunks: 'Wijzigingsblokken',
+    legendRemoved: 'Verwijderde tekst',
+    legendAdded: 'Ingevoegde tekst',
+    legendUnimportant: 'Onbelangrijke wijziging',
+    noDifferences: 'De documenten zijn identiek.',
+  },
+  tr: {
+    title: 'ClearDiff Belge Değişiklik Raporu',
+    originalLabel: 'Orijinal',
+    revisedLabel: 'Gözden Geçirilmiş',
+    added: 'Eklenen',
+    removed: 'Silinen',
+    modified: 'Değiştirilen',
+    unimportant: 'Önemsiz',
+    unchanged: 'Değişmedi',
+    hunks: 'Değişiklik Blokları',
+    legendRemoved: 'Silinen metin',
+    legendAdded: 'Eklenen metin',
+    legendUnimportant: 'Önemsiz değişiklik',
+    noDifferences: 'Belgeler aynı.',
+  },
+  id: {
+    title: 'Laporan Revisi Dokumen ClearDiff',
+    originalLabel: 'Asli',
+    revisedLabel: 'Revisi',
+    added: 'Ditambahkan',
+    removed: 'Dihapus',
+    modified: 'Diubah',
+    unimportant: 'Tidak Penting',
+    unchanged: 'Tidak Berubah',
+    hunks: 'Blok Perubahan',
+    legendRemoved: 'Teks dihapus',
+    legendAdded: 'Teks ditambahkan',
+    legendUnimportant: 'Perubahan minor',
+    noDifferences: 'Dokumen identik.',
+  },
+  vi: {
+    title: 'Báo cáo rà soát thay đổi tài liệu ClearDiff',
+    originalLabel: 'Bản gốc',
+    revisedLabel: 'Bản sửa đổi',
+    added: 'Đã thêm',
+    removed: 'Đã xóa',
+    modified: 'Đã sửa',
+    unimportant: 'Không quan trọng',
+    unchanged: 'Không đổi',
+    hunks: 'Khối thay đổi',
+    legendRemoved: 'Nội dung bị xóa',
+    legendAdded: 'Nội dung được thêm',
+    legendUnimportant: 'Thay đổi nhỏ',
+    noDifferences: 'Hai tài liệu hoàn toàn giống nhau.',
+  },
+  ar: {
+    title: 'تقرير تتبع تعديلات المستند ClearDiff',
+    originalLabel: 'الأصلي',
+    revisedLabel: 'المعدّل',
+    added: 'مضاف',
+    removed: 'محذوف',
+    modified: 'معدّل',
+    unimportant: 'غير مهم',
+    unchanged: 'دون تغيير',
+    hunks: 'كتل التغيير',
+    legendRemoved: 'نص محذوف',
+    legendAdded: 'نص مضاف',
+    legendUnimportant: 'تغيير ثانوي',
+    noDifferences: 'المستندان متطابقان.',
+  },
+  hi: {
+    title: 'ClearDiff दस्तावेज़ संशोधन रेडलाइन रिपोर्ट',
+    originalLabel: 'मूल',
+    revisedLabel: 'संशोधित',
+    added: 'जोड़ा गया',
+    removed: 'हटाया गया',
+    modified: 'बदला गया',
+    unimportant: 'गौण अंतर',
+    unchanged: 'अपरिवर्तित',
+    hunks: 'परिवर्तन खंड',
+    legendRemoved: 'हटाया गया पाठ',
+    legendAdded: 'जोड़ा गया पाठ',
+    legendUnimportant: 'गौण परिवर्तन',
+    noDifferences: 'दोनों दस्तावेज़ समान हैं।',
+  },
+  bn: {
+    title: 'ClearDiff ডকুমেন্ট সংশোধন রেডলাইন রিপোর্ট',
+    originalLabel: 'মূল',
+    revisedLabel: 'সংশোধিত',
+    added: 'যোগ করা',
+    removed: 'মুছে ফেলা',
+    modified: 'পরিবর্তিত',
+    unimportant: 'গৌণ পার্থক্য',
+    unchanged: 'অপরিবর্তিত',
+    hunks: 'পরিবর্তন ব্লক',
+    legendRemoved: 'মুছে ফেলা পাঠ্য',
+    legendAdded: 'যোগ করা পাঠ্য',
+    legendUnimportant: 'গৌণ পরিবর্তন',
+    noDifferences: 'উভয় ডকুমেন্ট অভিন্ন।',
+  },
+};
+
+function renderInlineRedlineHtml(leftText: string, rightText: string): string {
+  const a = tokenizeInlineWords(leftText);
+  const b = tokenizeInlineWords(rightText);
+  if (a.length > 1000 || b.length > 1000) {
+    return `<del class="rl-del">${escapeHtmlWeb(leftText)}</del><ins class="rl-ins">${escapeHtmlWeb(rightText)}</ins>`;
+  }
+  const { ops } = lcsDiffOps(a, b, 'myers');
+  let html = '';
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.type === 'equal') {
+      html += escapeHtmlWeb(a.slice(op.a0, op.a1).join(''));
+    } else {
+      if (op.a1 > op.a0) {
+        html += `<del class="rl-del">${escapeHtmlWeb(a.slice(op.a0, op.a1).join(''))}</del>`;
+      }
+      if (op.b1 > op.b0) {
+        html += `<ins class="rl-ins">${escapeHtmlWeb(b.slice(op.b0, op.b1).join(''))}</ins>`;
+      }
+    }
+  }
+  return html;
+}
+
+/**
+ * Generates a self-contained, print-friendly, XSS-safe single-column document redline
+ * HTML report with inline `<del>` / `<ins>` markup and change margin bars.
+ */
+export function exportDocumentRedlineHtmlWeb(
+  leftTitle: string,
+  rightTitle: string,
+  diff: TextDiffResult,
+  locale?: string,
+): string {
+  const resolved = resolveReportLocaleWeb(locale);
+  const lbl = pickLocaleStrings(REDLINE_LABELS, resolved.code);
+  const rows = Array.isArray(diff?.rows) ? diff.rows : [];
+  const stats = diff?.stats ?? {
+    totalRows: rows.length,
+    sameLines: 0,
+    unimportantLines: 0,
+    changedLines: 0,
+    leftOnlyLines: 0,
+    rightOnlyLines: 0,
+    totalHunks: 0,
+  };
+
+  const bodyLines: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const lnLeft = r.leftLineNo != null ? String(r.leftLineNo) : '';
+    const lnRight = r.rightLineNo != null ? String(r.rightLineNo) : '';
+
+    if (r.kind === 'equal') {
+      const content = escapeHtmlWeb(r.leftText ?? r.rightText ?? '');
+      bodyLines.push(
+        `<div class="rl-line rl-eq"><span class="rl-bar"></span><span class="rl-ln">${lnLeft}</span><span class="rl-ln">${lnRight}</span><span class="rl-txt">${content || '&nbsp;'}</span></div>`,
+      );
+    } else if (r.kind === 'unimportant') {
+      const content = escapeHtmlWeb(r.rightText ?? r.leftText ?? '');
+      bodyLines.push(
+        `<div class="rl-line rl-unimp"><span class="rl-bar"></span><span class="rl-ln">${lnLeft}</span><span class="rl-ln">${lnRight}</span><span class="rl-txt">${content || '&nbsp;'}</span></div>`,
+      );
+    } else if (r.kind === 'leftOnly') {
+      const content = escapeHtmlWeb(r.leftText ?? '');
+      bodyLines.push(
+        `<div class="rl-line rl-rem"><span class="rl-bar"></span><span class="rl-ln">${lnLeft}</span><span class="rl-ln"></span><span class="rl-txt"><del class="rl-del">${content || '&nbsp;'}</del></span></div>`,
+      );
+    } else if (r.kind === 'rightOnly') {
+      const content = escapeHtmlWeb(r.rightText ?? '');
+      bodyLines.push(
+        `<div class="rl-line rl-add"><span class="rl-bar"></span><span class="rl-ln"></span><span class="rl-ln">${lnRight}</span><span class="rl-txt"><ins class="rl-ins">${content || '&nbsp;'}</ins></span></div>`,
+      );
+    } else {
+      const lt = r.leftText ?? '';
+      const rt = r.rightText ?? '';
+      const inlineHtml = renderInlineRedlineHtml(lt, rt);
+      bodyLines.push(
+        `<div class="rl-line rl-mod"><span class="rl-bar"></span><span class="rl-ln">${lnLeft}</span><span class="rl-ln">${lnRight}</span><span class="rl-txt">${inlineHtml || '&nbsp;'}</span></div>`,
+      );
+    }
+  }
+
+  const hasChanges =
+    stats.changedLines > 0 || stats.leftOnlyLines > 0 || stats.rightOnlyLines > 0;
+  const contentHtml =
+    bodyLines.length > 0
+      ? bodyLines.join('\n')
+      : `<p class="rl-empty">${escapeHtmlWeb(lbl.noDifferences)}</p>`;
+
+  return `<!DOCTYPE html>
+<html lang="${resolved.htmlLang}" dir="${resolved.htmlDir}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtmlWeb(lbl.title)}</title>
+<style>
+:root{--bg:#f8fafc;--card:#ffffff;--ink:#0f172a;--muted:#64748b;--border:#e2e8f0;--del-bg:#fee2e2;--del-ink:#b91c1c;--ins-bg:#dcfce7;--ins-ink:#15803d;--mod-bar:#d97706;--unimp-bg:#f1f5f9;--unimp-ink:#64748b}
+@media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#181b22;--ink:#e2e8f0;--muted:#94a3b8;--border:#2b3040;--del-bg:rgba(239,68,68,.2);--del-ink:#fca5a5;--ins-bg:rgba(34,197,94,.2);--ins-ink:#86efac;--mod-bar:#f59e0b;--unimp-bg:#1e222c;--unimp-ink:#94a3b8}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.6}
+.rl-wrap{max-width:1024px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.rl-head{padding:20px 24px;border-bottom:1px solid var(--border)}
+.rl-head h1{margin:0 0 10px 0;font-size:20px}
+.rl-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px 16px;font-size:13px;color:var(--muted);margin-bottom:14px}
+.rl-meta strong{color:var(--ink)}
+.rl-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+.rl-card{padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)}
+.rl-card-val{font-size:18px;font-weight:700}
+.rl-card-lbl{font-size:12px;color:var(--muted)}
+.rl-card.add .rl-card-val{color:var(--ins-ink)}
+.rl-card.rem .rl-card-val{color:var(--del-ink)}
+.rl-card.mod .rl-card-val{color:var(--mod-bar)}
+.rl-legend{display:flex;flex-wrap:wrap;gap:14px;padding:10px 24px;border-bottom:1px solid var(--border);font-size:12.5px;color:var(--muted)}
+.rl-doc{padding:12px 0;font-size:14px}
+.rl-line{display:grid;grid-template-columns:4px 44px 44px 1fr;gap:0 10px;padding:2px 20px 2px 0;align-items:baseline;break-inside:avoid}
+.rl-bar{align-self:stretch;border-radius:2px}
+.rl-rem .rl-bar{background:var(--del-ink)}
+.rl-add .rl-bar{background:var(--ins-ink)}
+.rl-mod .rl-bar{background:var(--mod-bar)}
+.rl-unimp{background:var(--unimp-bg);color:var(--unimp-ink)}
+.rl-ln{text-align:right;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;color:var(--muted);user-select:none}
+.rl-txt{white-space:pre-wrap;word-break:break-word}
+del.rl-del{background:var(--del-bg);color:var(--del-ink);text-decoration:line-through;padding:0 2px;border-radius:2px}
+ins.rl-ins{background:var(--ins-bg);color:var(--ins-ink);text-decoration:underline;text-underline-offset:2px;padding:0 2px;border-radius:2px}
+.rl-empty{padding:24px;text-align:center;color:var(--muted)}
+@media print{body{background:#fff;color:#000;padding:0}.rl-wrap{border:none;max-width:none}.rl-head,.rl-legend{background:#fff}del.rl-del{background:#fee2e2;color:#991b1b}ins.rl-ins{background:#dcfce7;color:#166534}}
+</style>
+</head>
+<body>
+<div class="rl-wrap">
+  <header class="rl-head">
+    <h1>${escapeHtmlWeb(lbl.title)}</h1>
+    <div class="rl-meta">
+      <div><strong>${escapeHtmlWeb(lbl.originalLabel)}:</strong> ${escapeHtmlWeb(leftTitle)}</div>
+      <div><strong>${escapeHtmlWeb(lbl.revisedLabel)}:</strong> ${escapeHtmlWeb(rightTitle)}</div>
+    </div>
+    <div class="rl-cards">
+      <div class="rl-card add"><div class="rl-card-val">${stats.rightOnlyLines}</div><div class="rl-card-lbl">${escapeHtmlWeb(lbl.added)}</div></div>
+      <div class="rl-card rem"><div class="rl-card-val">${stats.leftOnlyLines}</div><div class="rl-card-lbl">${escapeHtmlWeb(lbl.removed)}</div></div>
+      <div class="rl-card mod"><div class="rl-card-val">${stats.changedLines}</div><div class="rl-card-lbl">${escapeHtmlWeb(lbl.modified)}</div></div>
+      <div class="rl-card"><div class="rl-card-val">${stats.unimportantLines}</div><div class="rl-card-lbl">${escapeHtmlWeb(lbl.unimportant)}</div></div>
+      <div class="rl-card"><div class="rl-card-val">${stats.sameLines}</div><div class="rl-card-lbl">${escapeHtmlWeb(lbl.unchanged)}</div></div>
+      <div class="rl-card"><div class="rl-card-val">${stats.totalHunks}</div><div class="rl-card-lbl">${escapeHtmlWeb(lbl.hunks)}</div></div>
+    </div>
+  </header>
+  <div class="rl-legend">
+    <span><del class="rl-del">${escapeHtmlWeb(lbl.legendRemoved)}</del></span>
+    <span><ins class="rl-ins">${escapeHtmlWeb(lbl.legendAdded)}</ins></span>
+    <span>${escapeHtmlWeb(lbl.legendUnimportant)}</span>${hasChanges ? '' : `<span>· ${escapeHtmlWeb(lbl.noDifferences)}</span>`}
+  </div>
+  <main class="rl-doc">
+${contentHtml}
+  </main>
+</div>
+</body>
+</html>`;
+}
+
 

@@ -260,7 +260,41 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await batchDialog.waitFor({ state: 'hidden' });
     await session.assertHealthy('Folder Compare after closing modals');
 
-    // v1.8.0: Folder Sync backup-on-overwrite directory input & permissions toggle
+    // v1.11.0: Folder Insights Modal (Duplicates / Size Breakdown / Largest Files)
+    const insightsBtn = page.locator('.session-view:visible [data-testid="btn-fc-insights"]');
+    await insightsBtn.waitFor({ state: 'visible' });
+    await insightsBtn.click();
+    const insightsModal = page.locator('[data-testid="folder-insights-modal"]');
+    await insightsModal.waitFor({ state: 'visible' });
+    await insightsModal.locator('[data-testid="fi-pane-duplicates"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Insights Modal (Duplicates tab)');
+    await insightsModal.locator('[data-testid="tab-fi-breakdown"]').click();
+    await insightsModal.locator('[data-testid="fi-pane-breakdown"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Insights Modal (Size Breakdown tab)');
+    await insightsModal.locator('[data-testid="tab-fi-largest"]').click();
+    await insightsModal.locator('[data-testid="fi-pane-largest"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Insights Modal (Largest Files tab)');
+    await insightsModal.locator('[data-testid="btn-fi-close"]').click();
+    await insightsModal.waitFor({ state: 'hidden' });
+
+    // v1.11.0: Batch Script Modal (Templates, Dry-Run default, Execution logs & close)
+    const batchScriptBtn = page.locator('.session-view:visible [data-testid="btn-fc-batch-script"]');
+    await batchScriptBtn.waitFor({ state: 'visible' });
+    await batchScriptBtn.click();
+    const batchScriptModal = page.locator('[data-testid="batch-script-modal"]');
+    await batchScriptModal.waitFor({ state: 'visible' });
+    const dryRunChk = batchScriptModal.locator('[data-testid="chk-batch-dry-run"]');
+    assert(await dryRunChk.isChecked(), 'Batch Script Modal Dry-Run toggle should default to checked');
+    await batchScriptModal.locator('[data-testid="btn-bs-tpl-folder-html"]').click();
+    const bsScriptVal = await batchScriptModal.locator('[data-testid="textarea-batch-script"]').inputValue();
+    assert(bsScriptVal.includes('folder-diff-report.html'), 'Batch Script template should populate textarea');
+    await batchScriptModal.locator('[data-testid="btn-batch-run"]').click();
+    await batchScriptModal.locator('[data-testid="bs-status-pill"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Batch Script Modal after Dry-Run');
+    await batchScriptModal.locator('[data-testid="btn-bs-close"]').click();
+    await batchScriptModal.waitFor({ state: 'hidden' });
+
+    // v1.8.0 + v1.11.0: Folder Sync backup-on-overwrite directory input, permissions & verify-after-copy toggles
     await launchHomeDemo(page, 'folderSync');
     const syncBackupInput = page.locator('.session-view:visible [data-testid="sync-backup-dir-input"]');
     await syncBackupInput.waitFor({ state: 'visible' });
@@ -274,7 +308,12 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await syncPermChk.check();
     assert(await syncPermChk.isChecked(), 'Folder Sync permissions checkbox should check');
     await syncPermChk.uncheck();
-    await session.assertHealthy('Folder Sync v1.8.0 backupDir & permissions bar');
+    const syncVerifyChk = page.locator('.session-view:visible [data-testid="chk-sync-verify-copy"]');
+    await syncVerifyChk.waitFor({ state: 'visible' });
+    await syncVerifyChk.check();
+    assert(await syncVerifyChk.isChecked(), 'Folder Sync SHA-256 verify-after-copy checkbox should check');
+    await syncVerifyChk.uncheck();
+    await session.assertHealthy('Folder Sync v1.11.0 backupDir, permissions & verifyAfterCopy bar');
   } finally {
     await session.dispose();
   }
@@ -351,9 +390,39 @@ async function scenarioTextCompare({ browser, baseUrl, viewport }) {
 
     await wsSelect.selectOption('exact');
     await ignoreCaseCheckbox.uncheck();
-    await session.assertHealthy('Text Compare rules drawer + Histogram algorithm');
+
+    // v1.11.0: Grammar importance toggles & Code Structure Preset inside rules bar
+    const ignoreStringsChk = rulesBar.locator('[data-testid="chk-ignore-strings"]');
+    const ignoreKeywordsChk = rulesBar.locator('[data-testid="chk-ignore-keywords"]');
+    const ignoreIdentifiersChk = rulesBar.locator('[data-testid="chk-ignore-identifiers"]');
+    const codePresetBtn = rulesBar.locator('[data-testid="btn-code-structure-preset"]');
+    await ignoreStringsChk.waitFor({ state: 'visible' });
+    await ignoreKeywordsChk.waitFor({ state: 'visible' });
+    await ignoreIdentifiersChk.waitFor({ state: 'visible' });
+    await codePresetBtn.click();
+    await page.waitForTimeout(80);
+    assert((await codePresetBtn.getAttribute('aria-pressed')) === 'true', 'Code Structure Preset should activate');
+    await session.assertHealthy('Text Compare rules drawer + v1.11.0 Grammar Importance & Preset');
+    await codePresetBtn.click();
+    await page.waitForTimeout(80);
+    assert((await codePresetBtn.getAttribute('aria-pressed')) === 'false', 'Code Structure Preset should deactivate');
+
     await rulesBtn.click();
     await rulesBar.waitFor({ state: 'hidden' });
+
+    // v1.11.0: Side-by-Side Markdown Rendered Diff Preview toggle
+    const mdPreviewBtn = page.locator('.session-view:visible [data-testid="btn-markdown-preview"]');
+    await mdPreviewBtn.waitFor({ state: 'visible' });
+    await mdPreviewBtn.click();
+    const mdPreview = page.locator('.session-view:visible [data-testid="markdown-diff-preview"]');
+    await mdPreview.waitFor({ state: 'visible' });
+    await mdPreview.locator('[data-testid="md-pane-left"]').waitFor({ state: 'visible' });
+    await mdPreview.locator('[data-testid="md-pane-right"]').waitFor({ state: 'visible' });
+    await mdPreview.locator('[data-testid="btn-md-diffs-only"]').click();
+    await page.waitForTimeout(60);
+    await session.assertHealthy('Text Compare Markdown Diff Preview active');
+    await mdPreview.locator('[data-testid="btn-md-preview-close"]').click();
+    await mdPreview.waitFor({ state: 'hidden' });
 
     // v1.8.0: Replacement Equivalence Rules popover (add & remove rule)
     const replBtn = page.locator('.session-view:visible [data-testid="btn-replacements-menu"]');
@@ -639,6 +708,33 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     await formulaToggle.click();
     await page.waitForTimeout(100);
     assert((await formulaToggle.getAttribute('aria-pressed')) === 'false', 'Formula comparison toggle should deactivate');
+
+    // v1.11.0: Fixed-Widths input, Column Summaries bar & 3-Way Table Merge toggle
+    const fixedWidthsIn = page.locator('.session-view:visible [data-testid="input-table-fixed-widths"]');
+    await fixedWidthsIn.waitFor({ state: 'visible' });
+    const colSummaryBar = page.locator('.session-view:visible [data-testid="table-column-summary-bar"]');
+    if (await colSummaryBar.isVisible()) {
+      await session.assertHealthy('Table Compare Column Summaries bar');
+      const collapseBtn = colSummaryBar.locator('[data-testid="btn-table-col-summary-collapse"]');
+      await collapseBtn.click();
+      await page.waitForTimeout(60);
+      await collapseBtn.click();
+    }
+
+    const merge3Btn = page.locator('.session-view:visible [data-testid="btn-table-mode-merge3"]');
+    await merge3Btn.waitFor({ state: 'visible' });
+    await merge3Btn.click();
+    const tableBaseInput = page.locator('.session-view:visible [data-testid="input-table-base-path"]');
+    await tableBaseInput.waitFor({ state: 'visible' });
+    const mergeLeftVal = await page.locator('.session-view:visible [data-testid="input-table-merge-left-path"]').inputValue();
+    await tableBaseInput.fill(mergeLeftVal);
+    await page.locator('.session-view:visible [data-testid="btn-table-run-merge3"]').click();
+    await page.locator('.session-view:visible [data-testid="table-merge-grid"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="table-merge-summary"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="btn-table-export-merged"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Table Compare v1.11.0 3-Way Merge active');
+    await page.locator('.session-view:visible [data-testid="btn-table-mode-compare"]').click();
+    await tblStats.waitFor({ state: 'visible' });
     await session.assertHealthy('Table Compare demo');
 
     // 5B. Picture Compare: open via More Modes menu + load built-in demo
@@ -656,6 +752,19 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     for (const dim of imgDimensions) {
       assert(dim.w > 0 && dim.h > 0, `Stage image failed to load (got ${dim.w}x${dim.h})`);
     }
+    // v1.11.0: SSIM & PSNR badges, Export HTML Report button & 3-Way Image Compare toggle
+    await page.locator('.session-view:visible [data-testid="pic-ssim-badge"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="pic-psnr-badge"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="btn-pic-export-html"]').waitFor({ state: 'visible' });
+    const pic3WayBtn = page.locator('.session-view:visible [data-testid="btn-pic-three-way"]');
+    await pic3WayBtn.waitFor({ state: 'visible' });
+    await pic3WayBtn.click();
+    await page.locator('.session-view:visible [data-testid="pic-three-way-pair-bar"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="input-pic-base-path"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="pic-three-way-grid"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Picture Compare v1.11.0 3-Way Compare active');
+    await pic3WayBtn.click();
+    await page.locator('.session-view:visible [data-testid="pic-three-way-pair-bar"]').waitFor({ state: 'hidden' });
     await session.assertHealthy('Picture Compare demo');
 
     // 5C. Hex Compare: open via More Modes menu + load built-in demo
@@ -669,6 +778,39 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     const diffBytes = await page.locator('.session-view:visible .hx-b.diff').count();
     assert(diffBytes > 0, `Expected differing hex bytes highlighted, got ${diffBytes}`);
     await page.locator('.session-view:visible .hex-subbar').waitFor({ state: 'visible' });
+
+    // v1.11.0: Hex Multi-Encoding selector (ASCII / UTF-8 / UTF-16LE / GBK / EBCDIC)
+    const hexEncSelect = page.locator('.session-view:visible [data-testid="select-hex-text-encoding"]');
+    await hexEncSelect.waitFor({ state: 'visible' });
+    const encOpts = await hexEncSelect.locator('option').evaluateAll((els) => els.map((o) => o.value));
+    for (const expectedEnc of ['ascii', 'utf8', 'utf16le', 'gbk', 'ebcdic']) {
+      assert(encOpts.includes(expectedEnc), `Hex encoding selector missing "${expectedEnc}"`);
+    }
+    for (const enc of ['utf8', 'utf16le', 'gbk', 'ebcdic', 'ascii']) {
+      await hexEncSelect.selectOption(enc);
+      await page.waitForTimeout(40);
+    }
+    await session.assertHealthy('Hex Compare v1.11.0 multi-encoding selector');
+
+    // v1.11.0: Hex Analysis Drawer (Checksums / Entropy / Strings tabs)
+    const hexAnalysisBtn = page.locator('.session-view:visible [data-testid="btn-hex-analysis-drawer"]');
+    await hexAnalysisBtn.waitFor({ state: 'visible' });
+    await hexAnalysisBtn.click();
+    const hexAnalysisDrawer = page.locator('.session-view:visible [data-testid="hex-analysis-drawer"]');
+    await hexAnalysisDrawer.waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('[data-testid="had-panel-checksums"]').waitFor({ state: 'visible' });
+    await page.waitForTimeout(100);
+    await session.assertHealthy('Hex Analysis Drawer (Checksums tab)');
+    await hexAnalysisDrawer.locator('[data-testid="had-tab-entropy"]').click();
+    await hexAnalysisDrawer.locator('[data-testid="had-panel-entropy"]').waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('.had-entropy-svg').waitFor({ state: 'visible' });
+    await session.assertHealthy('Hex Analysis Drawer (Entropy tab)');
+    await hexAnalysisDrawer.locator('[data-testid="had-tab-strings"]').click();
+    await hexAnalysisDrawer.locator('[data-testid="had-panel-strings"]').waitFor({ state: 'visible' });
+    await page.waitForTimeout(80);
+    await session.assertHealthy('Hex Analysis Drawer (Strings tab)');
+    await hexAnalysisBtn.click();
+    await hexAnalysisDrawer.waitFor({ state: 'hidden' });
 
     // v1.8.0: Binary Structure Template drawer toggle
     const structBtn = page.locator('.session-view:visible [data-testid="btn-hex-struct-template"]');
@@ -801,6 +943,20 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
     await gitSession.assertHealthy('GitBranchSyncBar Merge Branch popover');
     await page.keyboard.press('Escape');
     await mergePop.waitFor({ state: 'hidden' });
+
+    // v1.11.0: Git Commit Graph toggle (multi-lane DAG SVG & pair compare controls)
+    const graphToggleBtn = gitRoot.locator('[data-testid="btn-git-commit-graph"]');
+    await graphToggleBtn.waitFor({ state: 'visible' });
+    await graphToggleBtn.click();
+    const commitGraph = gitRoot.locator('[data-testid="git-commit-graph"]');
+    await commitGraph.waitFor({ state: 'visible' });
+    const graphRows = commitGraph.locator('[data-testid="gcg-commit-row"]');
+    await graphRows.first().waitFor({ state: 'visible' });
+    assert((await graphRows.count()) >= 2, `Expected >= 2 commit graph rows, got ${await graphRows.count()}`);
+    assert((await commitGraph.locator('svg.gcg-svg').count()) >= 2, 'Commit graph should render SVG rails');
+    await gitSession.assertHealthy('Git Workbench v1.11.0 Commit Graph open');
+    await graphToggleBtn.click();
+    await commitGraph.waitFor({ state: 'hidden' });
 
     // Switch sidebar tab to Commits and verify Cherry-Pick button + back to Files
     const commitsTab = gitRoot.locator('.git-stab').nth(1);

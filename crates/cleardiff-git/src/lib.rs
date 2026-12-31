@@ -43,7 +43,14 @@ pub struct GitCommitInfo {
     pub author: String,
     pub date: String,
     pub subject: String,
+    #[serde(default)]
+    pub parents: Vec<String>,
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
+
+/// Type alias for [`GitCommitInfo`] for callers expecting the commit-graph entry name.
+pub type GitCommitEntry = GitCommitInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1485,5 +1492,164 @@ size 123456
         assert!(git_pull_remote(work_a.path(), Some("origin"), Some("--rebase"), false).is_err());
 
         let _ = std::fs::remove_dir_all(&bare_dir);
+    }
+
+    #[test]
+    fn populates_commit_graph_parents_and_ref_decorations_in_cli_and_fallback() {
+        let repo = TempGitRepo::new();
+
+        // 1. Root commit with lightweight and annotated tags
+        repo.write("base.txt", "root\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Root commit"]);
+        let root_sha = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["tag", "v1.0.0"]);
+        repo.git(&["tag", "-a", "v1.0.0-ann", "-m", "Annotated v1.0.0"]);
+
+        // 2. Divergent feature branch
+        repo.git(&["checkout", "-b", "feat/graph"]);
+        repo.write("feat.txt", "feature work\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Feature graph commit"]);
+        let feat_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // 3. Divergent main commit + simulated remote ref origin/main
+        repo.git(&["checkout", "main"]);
+        repo.write("main.txt", "main work\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Main graph commit"]);
+        let main_sha = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["update-ref", "refs/remotes/origin/main", &main_sha]);
+
+        // 4. Real 2-parent --no-ff merge commit on main
+        repo.git(&[
+            "merge",
+            "--no-ff",
+            "feat/graph",
+            "-m",
+            "Merge feat/graph into main",
+        ]);
+        let merge_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // Verify both CLI inspect_git_repo and pure_git_fallback::inspect_repo_fallback!
+        for (label, info) in [
+            ("cli", inspect_git_repo(repo.path()).expect("cli inspect")),
+            (
+                "fallback",
+                inspect_repo_fallback(repo.path()).expect("fallback inspect"),
+            ),
+        ] {
+            assert_eq!(info.commits.len(), 4, "{label}: expected 4 graph commits");
+
+            let merge_c = info
+                .commits
+                .iter()
+                .find(|c| c.hash == merge_sha)
+                .expect("merge commit");
+            assert_eq!(
+                merge_c.parents,
+                vec![main_sha.clone(), feat_sha.clone()],
+                "{label}: merge commit must preserve parent order [first, second]"
+            );
+            assert!(
+                merge_c.refs.contains(&"HEAD -> main".to_string()),
+                "{label}: expected HEAD -> main on merge commit, got {:?}",
+                merge_c.refs
+            );
+
+            let main_c = info
+                .commits
+                .iter()
+                .find(|c| c.hash == main_sha)
+                .expect("main commit");
+            assert_eq!(main_c.parents, vec![root_sha.clone()], "{label}: main parent");
+            assert!(
+                main_c.refs.contains(&"origin/main".to_string()),
+                "{label}: expected origin/main on main commit, got {:?}",
+                main_c.refs
+            );
+
+            let feat_c = info
+                .commits
+                .iter()
+                .find(|c| c.hash == feat_sha)
+                .expect("feat commit");
+            assert_eq!(feat_c.parents, vec![root_sha.clone()], "{label}: feat parent");
+            assert!(
+                feat_c.refs.contains(&"feat/graph".to_string()),
+                "{label}: expected feat/graph on feature commit, got {:?}",
+                feat_c.refs
+            );
+
+            let root_c = info
+                .commits
+                .iter()
+                .find(|c| c.hash == root_sha)
+                .expect("root commit");
+            assert!(root_c.parents.is_empty(), "{label}: root has 0 parents");
+            assert!(
+                root_c.refs.contains(&"tag: v1.0.0".to_string()),
+                "{label}: expected lightweight tag on root, got {:?}",
+                root_c.refs
+            );
+            assert!(
+                root_c.refs.contains(&"tag: v1.0.0-ann".to_string()),
+                "{label}: expected annotated tag on root, got {:?}",
+                root_c.refs
+            );
+        }
+
+        // Verify search_git_commits populates parents & refs too
+        let found_merge = search_git_commits(repo.path(), "Merge feat/graph", false, 10)
+            .expect("search merge commit");
+        assert_eq!(found_merge.len(), 1);
+        assert_eq!(found_merge[0].hash, merge_sha);
+        assert_eq!(found_merge[0].parents, vec![main_sha.clone(), feat_sha.clone()]);
+        assert!(found_merge[0].refs.contains(&"HEAD -> main".to_string()));
+
+        let found_by_hash =
+            search_git_commits(repo.path(), &root_sha[..7], false, 10).expect("search root hash");
+        assert_eq!(found_by_hash.len(), 1);
+        assert!(found_by_hash[0].parents.is_empty());
+        assert!(found_by_hash[0].refs.contains(&"tag: v1.0.0".to_string()));
+
+        // Verify detached HEAD decoration in both CLI and fallback
+        repo.git(&["checkout", "--detach", &feat_sha]);
+        let cli_det = inspect_git_repo(repo.path()).expect("cli detached");
+        let fb_det = inspect_repo_fallback(repo.path()).expect("fallback detached");
+        for (label, info) in [("cli_detached", cli_det), ("fb_detached", fb_det)] {
+            let head_c = info
+                .commits
+                .iter()
+                .find(|c| c.hash == feat_sha)
+                .expect("detached head commit");
+            assert!(
+                head_c.refs.contains(&"HEAD".to_string()),
+                "{label}: expected HEAD decoration, got {:?}",
+                head_c.refs
+            );
+            assert!(
+                head_c.refs.contains(&"feat/graph".to_string()),
+                "{label}: expected feat/graph decoration, got {:?}",
+                head_c.refs
+            );
+        }
+
+        // Verify camelCase serialization and legacy deserialization without parents/refs
+        let json = serde_json::to_string(&found_merge[0]).expect("serialize GitCommitInfo");
+        assert!(json.contains("\"parents\""));
+        assert!(json.contains("\"refs\""));
+        let legacy: GitCommitInfo = serde_json::from_str(
+            r#"{
+                "hash": "0123456789abcdef0123456789abcdef01234567",
+                "shortHash": "0123456",
+                "author": "Legacy",
+                "date": "2026-01-01 00:00",
+                "subject": "Old payload"
+            }"#,
+        )
+        .expect("deserialize legacy GitCommitInfo");
+        assert!(legacy.parents.is_empty());
+        assert!(legacy.refs.is_empty());
     }
 }

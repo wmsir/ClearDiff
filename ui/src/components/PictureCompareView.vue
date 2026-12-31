@@ -2,13 +2,15 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, t, tr } from '../i18n';
+import { activeLocale, localeTag, t, tr } from '../i18n';
 import {
   autoAlignImages,
   compareImageMetadata,
   compareImagesEx,
+  exportImageDiffHtml,
   pickFile,
   saveBinaryDataUrl,
+  saveExportReport,
 } from '../api/ipc';
 import type {
   ColorReplacementPair,
@@ -24,12 +26,18 @@ import type {
 import { formatBytes } from '../utils/format';
 import {
   computeRgbHistogram,
+  computeSsimPsnr,
   displayToImageCoords,
+  formatPsnrDisplay,
+  formatSsimDisplay,
   histogramToSvgPoints,
   imageToDisplayCoords,
   isolateColorChannelRgba,
+  psnrQualityTone,
+  ssimQualityTone,
   type ChannelHistogram,
   type ColorChannelMode,
+  type ImageQualityMetrics,
   type RotationDeg,
 } from '../utils/imageAnalysis';
 
@@ -38,7 +46,15 @@ export type { DiffBoundingBox, ExifTagDto, ImageMetadataCompare, ImageMetadataDt
 type ImageCompareResultExt = ImageCompareResult;
 
 type ViewMode = 'diff' | 'sideBySide' | 'swipe' | 'blend' | 'blink';
-type PaneKind = 'left' | 'right' | 'diff' | 'swipe' | 'blend';
+type PaneKind = 'base' | 'left' | 'right' | 'diff' | 'swipe' | 'blend';
+type ThreeWayPair = 'baseLeft' | 'baseRight' | 'leftRight';
+
+interface CachedPairCompare {
+  key: string;
+  cmp: ImageCompareResultExt;
+  meta: ImageMetadataCompare | null;
+  metaSource: 'backend' | 'fallback';
+}
 
 interface PixelBuffer {
   width: number;
@@ -110,14 +126,127 @@ function readOptBool(opts: Record<string, unknown> | undefined, key: string, fal
   return typeof v === 'boolean' ? v : fallback;
 }
 
+const basePathIn = ref('');
 const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
+const threeWayMode = ref(false);
+const threeWayPair = ref<ThreeWayPair>('leftRight');
+const threeWayShowDiffOverlay = ref(true);
+const threeWayDiffOpacity = ref(65);
+const threeWayShowDiffCard = ref(false);
+const threeWayPairCache = shallowRef<Partial<Record<ThreeWayPair, CachedPairCompare>>>({});
+const exportingHtml = ref(false);
 const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
+
+function pairPathsFor(pair: ThreeWayPair): [string, string] {
+  const b = basePathIn.value.trim();
+  const l = leftPathIn.value.trim();
+  const r = rightPathIn.value.trim();
+  if (pair === 'baseLeft') return [b, l];
+  if (pair === 'baseRight') return [b, r];
+  return [l, r];
+}
+
+const activeComparePaths = computed<[string, string]>(() => {
+  if (!threeWayMode.value) return [leftPathIn.value.trim(), rightPathIn.value.trim()];
+  return pairPathsFor(threeWayPair.value);
+});
+
+const canRunCompare = computed(() => {
+  const [a, b] = activeComparePaths.value;
+  return Boolean(a && b);
+});
+
+function pairCacheOptionsSig(): string {
+  return JSON.stringify([
+    tolerance.value,
+    ignoreAlpha.value,
+    offsetX.value,
+    offsetY.value,
+    perceptualDiff.value,
+    diffMode.value,
+    activeFrameIndex.value,
+    replacedColors.value,
+  ]);
+}
+
+function makePairCacheKey(pair: ThreeWayPair): string {
+  const [a, b] = pairPathsFor(pair);
+  return `${a}\0${b}\0${pairCacheOptionsSig()}`;
+}
+
+function getValidCachedPair(pair: ThreeWayPair): CachedPairCompare | null {
+  const entry = threeWayPairCache.value[pair];
+  if (!entry) return null;
+  return entry.key === makePairCacheKey(pair) ? entry : null;
+}
+
+const threeWayBaseImg = computed<ImageMetaDto | null>(() => {
+  if (!basePathIn.value.trim()) return null;
+  const bl = threeWayPairCache.value.baseLeft;
+  if (bl && bl.cmp.left.dataUrl) return bl.cmp.left;
+  const br = threeWayPairCache.value.baseRight;
+  if (br && br.cmp.left.dataUrl) return br.cmp.left;
+  if (
+    result.value &&
+    (threeWayPair.value === 'baseLeft' || threeWayPair.value === 'baseRight') &&
+    result.value.left.dataUrl
+  ) {
+    return result.value.left;
+  }
+  return null;
+});
+
+const threeWayLeftImg = computed<ImageMetaDto | null>(() => {
+  if (!leftPathIn.value.trim()) return null;
+  const lr = threeWayPairCache.value.leftRight;
+  if (lr && lr.cmp.left.dataUrl) return lr.cmp.left;
+  const bl = threeWayPairCache.value.baseLeft;
+  if (bl && bl.cmp.right.dataUrl) return bl.cmp.right;
+  if (result.value) {
+    if (threeWayPair.value === 'leftRight' && result.value.left.dataUrl) return result.value.left;
+    if (threeWayPair.value === 'baseLeft' && result.value.right.dataUrl) return result.value.right;
+  }
+  return null;
+});
+
+const threeWayRightImg = computed<ImageMetaDto | null>(() => {
+  if (!rightPathIn.value.trim()) return null;
+  const lr = threeWayPairCache.value.leftRight;
+  if (lr && lr.cmp.right.dataUrl) return lr.cmp.right;
+  const br = threeWayPairCache.value.baseRight;
+  if (br && br.cmp.right.dataUrl) return br.cmp.right;
+  if (result.value) {
+    if (threeWayPair.value === 'leftRight' && result.value.right.dataUrl) return result.value.right;
+    if (threeWayPair.value === 'baseRight' && result.value.right.dataUrl) return result.value.right;
+  }
+  return null;
+});
+
+const activePairLabel = computed<string>(() => {
+  if (!threeWayMode.value) return `${t('leftSide')} ↔ ${t('rightSide')}`;
+  if (threeWayPair.value === 'baseLeft') return tr('基准 ↔ 左', 'Base ↔ Left');
+  if (threeWayPair.value === 'baseRight') return tr('基准 ↔ 右', 'Base ↔ Right');
+  return tr('左 ↔ 右', 'Left ↔ Right');
+});
+
+const activePairSideALabel = computed<string>(() => {
+  if (!threeWayMode.value) return t('leftSide');
+  if (threeWayPair.value === 'leftRight') return t('leftSide');
+  return tr('基准', 'Base');
+});
+
+const activePairSideBLabel = computed<string>(() => {
+  if (!threeWayMode.value) return t('rightSide');
+  if (threeWayPair.value === 'baseLeft') return t('leftSide');
+  return t('rightSide');
+});
 
 function swapSides() {
   [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
+  threeWayPairCache.value = {};
   emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
+  if (canRunCompare.value) void runCompare();
 }
 
 function onPicContextMenu(ev: MouseEvent) {
@@ -139,6 +268,40 @@ async function exportDiffImage() {
     }
   } catch (err) {
     emit('notify', String(err), 'error');
+  }
+}
+
+async function exportDiffHtmlReport() {
+  const res = result.value;
+  if (!res || exportingHtml.value) return;
+  exportingHtml.value = true;
+  try {
+    const enriched: ImageCompareResultExt = {
+      ...res,
+      stats: {
+        ...res.stats,
+        ssim: effectiveSsim.value,
+        psnrDb: effectivePsnrDb.value,
+      },
+    };
+    const html = await exportImageDiffHtml(enriched, metaCompare.value, localeTag());
+    const saved = await saveExportReport(
+      `cleardiff-image-diff-${Date.now()}.html`,
+      html,
+      'HTML Report',
+      ['html'],
+    );
+    if (saved) {
+      emit(
+        'notify',
+        tr('已导出 HTML 图片对比报告：', 'Exported HTML image diff report: ') + saved,
+        'success',
+      );
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    exportingHtml.value = false;
   }
 }
 const result = shallowRef<ImageCompareResultExt | null>(null);
@@ -166,6 +329,7 @@ function setFrameIndex(nextIdx: number) {
   const clamped = Math.max(0, Math.min(maxFrames.value - 1, Math.round(nextIdx)));
   if (clamped === activeFrameIndex.value) return;
   activeFrameIndex.value = clamped;
+  threeWayPairCache.value = {};
   void runCompare();
 }
 
@@ -213,14 +377,16 @@ function addReplacedColorPair() {
     ...replacedColors.value,
     { leftHex, rightHex, tolerance: tol },
   ];
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+  threeWayPairCache.value = {};
+  if (canRunCompare.value) {
     void runCompare();
   }
 }
 
 function removeReplacedColorPair(idx: number) {
   replacedColors.value = replacedColors.value.filter((_, i) => i !== idx);
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+  threeWayPairCache.value = {};
+  if (canRunCompare.value) {
     void runCompare();
   }
 }
@@ -228,7 +394,8 @@ function removeReplacedColorPair(idx: number) {
 function clearReplacedColors() {
   if (replacedColors.value.length === 0) return;
   replacedColors.value = [];
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+  threeWayPairCache.value = {};
+  if (canRunCompare.value) {
     void runCompare();
   }
 }
@@ -391,6 +558,7 @@ watch([viewMode, blinkPlaying, blinkIntervalMs, () => props.active], () => {
 function nudgeOffset(dx: number, dy: number) {
   offsetX.value = Math.max(-2048, Math.min(2048, offsetX.value + dx));
   offsetY.value = Math.max(-2048, Math.min(2048, offsetY.value + dy));
+  threeWayPairCache.value = {};
   void runCompare();
 }
 
@@ -398,18 +566,19 @@ function resetOffset() {
   if (offsetX.value === 0 && offsetY.value === 0) return;
   offsetX.value = 0;
   offsetY.value = 0;
+  threeWayPairCache.value = {};
   void runCompare();
 }
 
 async function runAutoAlign() {
-  const l = leftPathIn.value.trim();
-  const r = rightPathIn.value.trim();
+  const [l, r] = activeComparePaths.value;
   if (!l || !r || aligning.value) return;
   aligning.value = true;
   try {
     const res = await autoAlignImages(l, r, 24);
     offsetX.value = res.offsetX;
     offsetY.value = res.offsetY;
+    threeWayPairCache.value = {};
     await runCompare();
     emit(
       'notify',
@@ -484,17 +653,38 @@ const viewCenterY = ref(0);
 const isPanning = ref(false);
 const isDraggingSwipe = ref(false);
 
+const vpBaseRef = ref<HTMLElement | null>(null);
 const vpLeftRef = ref<HTMLElement | null>(null);
 const vpDiffRef = ref<HTMLElement | null>(null);
 const vpRightRef = ref<HTMLElement | null>(null);
 const vpOverlayRef = ref<HTMLElement | null>(null);
 
-const stageW = computed(() =>
-  result.value ? Math.max(result.value.left.width, result.value.right.width, 1) : 1,
-);
-const stageH = computed(() =>
-  result.value ? Math.max(result.value.left.height, result.value.right.height, 1) : 1,
-);
+const stageW = computed(() => {
+  if (threeWayMode.value) {
+    return Math.max(
+      threeWayBaseImg.value?.width ?? 0,
+      threeWayLeftImg.value?.width ?? 0,
+      threeWayRightImg.value?.width ?? 0,
+      result.value?.left.width ?? 0,
+      result.value?.right.width ?? 0,
+      1,
+    );
+  }
+  return result.value ? Math.max(result.value.left.width, result.value.right.width, 1) : 1;
+});
+const stageH = computed(() => {
+  if (threeWayMode.value) {
+    return Math.max(
+      threeWayBaseImg.value?.height ?? 0,
+      threeWayLeftImg.value?.height ?? 0,
+      threeWayRightImg.value?.height ?? 0,
+      result.value?.left.height ?? 0,
+      result.value?.right.height ?? 0,
+      1,
+    );
+  }
+  return result.value ? Math.max(result.value.left.height, result.value.right.height, 1) : 1;
+});
 const zoomPercent = computed(() => Math.round(scale.value * 100));
 const isPixelated = computed(() => scale.value >= 2);
 
@@ -537,11 +727,13 @@ function clampCenterY(v: number): number {
 
 function getActiveViewportDims(): { width: number; height: number } {
   const candidates: (HTMLElement | null)[] =
-    viewMode.value === 'diff'
-      ? [vpLeftRef.value, vpDiffRef.value, vpRightRef.value]
-      : viewMode.value === 'sideBySide'
-        ? [vpLeftRef.value, vpRightRef.value]
-        : [vpOverlayRef.value];
+    threeWayMode.value && (viewMode.value === 'diff' || viewMode.value === 'sideBySide')
+      ? [vpBaseRef.value, vpLeftRef.value, vpRightRef.value]
+      : viewMode.value === 'diff'
+        ? [vpLeftRef.value, vpDiffRef.value, vpRightRef.value]
+        : viewMode.value === 'sideBySide'
+          ? [vpLeftRef.value, vpRightRef.value]
+          : [vpOverlayRef.value];
   const measured = candidates
     .filter((el): el is HTMLElement => el !== null && el.clientWidth > 0 && el.clientHeight > 0);
   if (measured.length === 0) return { width: 480, height: 360 };
@@ -793,6 +985,7 @@ const leftBuffer = shallowRef<PixelBuffer | null>(null);
 const rightBuffer = shallowRef<PixelBuffer | null>(null);
 const diffBuffer = shallowRef<PixelBuffer | null>(null);
 const clientFallbackBbox = ref<DiffBoundingBox | null>(null);
+const clientFallbackQuality = ref<ImageQualityMetrics | null>(null);
 const isolatedLeftBlobUrl = ref<string | null>(null);
 const isolatedRightBlobUrl = ref<string | null>(null);
 let isolatedSeq = 0;
@@ -926,6 +1119,26 @@ const effectiveBbox = computed<DiffBoundingBox | null>(() => {
     return result.value.stats.diffBbox;
   }
   return clientFallbackBbox.value;
+});
+
+const effectiveSsim = computed<number | null>(() => {
+  const res = result.value;
+  if (!res) return null;
+  if (typeof res.stats.ssim === 'number' && Number.isFinite(res.stats.ssim)) {
+    return res.stats.ssim;
+  }
+  if (res.stats.identical) return 1.0;
+  return clientFallbackQuality.value?.ssim ?? null;
+});
+
+const effectivePsnrDb = computed<number | null>(() => {
+  const res = result.value;
+  if (!res) return null;
+  if (typeof res.stats.psnrDb === 'number' && Number.isFinite(res.stats.psnrDb)) {
+    return res.stats.psnrDb;
+  }
+  if (res.stats.identical) return null;
+  return clientFallbackQuality.value?.psnrDb ?? null;
 });
 
 function toHex2(n: number): string {
@@ -1125,6 +1338,14 @@ async function decodeResultBuffers(res: ImageCompareResultExt, tol: number, ignA
   } else {
     clientFallbackBbox.value = null;
   }
+  if (res.stats.ssim == null || (res.stats.psnrDb == null && !res.stats.identical)) {
+    clientFallbackQuality.value =
+      lBuf && rBuf
+        ? computeSsimPsnr(lBuf.data, lBuf.width, lBuf.height, rBuf.data, rBuf.width, rBuf.height)
+        : null;
+  } else {
+    clientFallbackQuality.value = null;
+  }
   if (pinnedPixel.value) {
     const { x, y, pane } = pinnedPixel.value;
     if (x < stageW.value && y < stageH.value) {
@@ -1274,6 +1495,7 @@ function clearVisualState() {
   rightBuffer.value = null;
   diffBuffer.value = null;
   clientFallbackBbox.value = null;
+  clientFallbackQuality.value = null;
   hoverPixel.value = null;
   pinnedPixel.value = null;
   activeFrameIndex.value = 0;
@@ -1283,15 +1505,203 @@ function clearVisualState() {
 
 function emitStatusSummary(res: ImageCompareResultExt) {
   const s = res.stats;
+  const ssimVal =
+    typeof s.ssim === 'number' && Number.isFinite(s.ssim)
+      ? s.ssim
+      : s.identical
+        ? 1.0
+        : clientFallbackQuality.value?.ssim ?? null;
+  const psnrVal =
+    typeof s.psnrDb === 'number' && Number.isFinite(s.psnrDb)
+      ? s.psnrDb
+      : s.identical
+        ? null
+        : clientFallbackQuality.value?.psnrDb ?? null;
+  const qualitySuffix =
+    ssimVal !== null
+      ? ` · SSIM ${ssimVal.toFixed(4)} · PSNR ${formatPsnrDisplay(psnrVal, s.identical)}`
+      : '';
   emit(
     'status',
-    `${t('statusPrefix')} · ${t('diffPixels')} ${s.mismatchedPixels.toLocaleString()} (${s.mismatchPercent.toFixed(2)}%) · ${t('maxDelta')} ${s.maxChannelDelta}`,
+    `${t('statusPrefix')} · ${t('diffPixels')} ${s.mismatchedPixels.toLocaleString()} (${s.mismatchPercent.toFixed(2)}%) · ${t('maxDelta')} ${s.maxChannelDelta}${qualitySuffix}`,
   );
 }
 
+function buildCompareRequestOptions(includeSources: boolean, frameIndex: number) {
+  return {
+    tolerance: tolerance.value,
+    ignoreAlpha: ignoreAlpha.value,
+    offsetX: offsetX.value,
+    offsetY: offsetY.value,
+    perceptual: perceptualDiff.value,
+    diffMode: diffMode.value,
+    includeSources,
+    frameIndex,
+    replacedColors:
+      replacedColors.value.length > 0
+        ? replacedColors.value.map((p) => ({
+            leftHex: p.leftHex,
+            rightHex: p.rightHex,
+            tolerance: p.tolerance ?? 0,
+          }))
+        : undefined,
+  };
+}
+
+function applyPairCompareResult(
+  cmpRes: ImageCompareResultExt,
+  meta: ImageMetadataCompare,
+  source: 'backend' | 'fallback',
+  pairKey: string,
+  tol: number,
+  ignAlpha: boolean,
+  resolvedFrame: number,
+) {
+  result.value = cmpRes;
+  metaCompare.value = meta;
+  metaSource.value = source;
+  lastLoadedKey = pairKey;
+  lastLoadedFrameIndex = resolvedFrame;
+  activeFrameIndex.value = resolvedFrame;
+  clientFallbackQuality.value = null;
+
+  emitStatusSummary(cmpRes);
+  pendingDecodeArgs = { res: cmpRes, tol, ignAlpha };
+  buffersDecodedForSeq = -1;
+  if (
+    showHistogram.value ||
+    loupeEnabled.value ||
+    channelMode.value !== 'rgb' ||
+    pinnedPixel.value !== null ||
+    cmpRes.stats.diffBbox === undefined ||
+    (cmpRes.stats.ssim == null && !cmpRes.stats.identical)
+  ) {
+    ensureBuffersDecoded();
+  } else {
+    leftBuffer.value = null;
+    rightBuffer.value = null;
+    diffBuffer.value = null;
+  }
+}
+
+async function warmOtherThreeWayPairs(seq: number, activePair: ThreeWayPair, frameIndex: number) {
+  if (!threeWayMode.value) return;
+  const allPairs: ThreeWayPair[] = ['baseLeft', 'baseRight', 'leftRight'];
+  const others = allPairs.filter((p) => {
+    if (p === activePair) return false;
+    const [a, b] = pairPathsFor(p);
+    return Boolean(a && b) && !getValidCachedPair(p);
+  });
+  if (others.length === 0) return;
+  await Promise.all(
+    others.map(async (pair) => {
+      const [pA, pB] = pairPathsFor(pair);
+      if (!pA || !pB) return;
+      try {
+        const [cmpRes, backendMeta] = await Promise.all([
+          compareImagesEx(pA, pB, buildCompareRequestOptions(true, frameIndex)) as Promise<ImageCompareResultExt>,
+          tryBackendMetadataCompare(pA, pB),
+        ]);
+        if (seq !== compareSeq || !threeWayMode.value) return;
+        const meta = backendMeta ?? buildFallbackMetadataCompare(cmpRes);
+        const source: 'backend' | 'fallback' = backendMeta ? 'backend' : 'fallback';
+        threeWayPairCache.value = {
+          ...threeWayPairCache.value,
+          [pair]: {
+            key: makePairCacheKey(pair),
+            cmp: cmpRes,
+            meta,
+            metaSource: source,
+          },
+        };
+      } catch {
+        // Non-blocking background pair warm; active pair remains unaffected
+      }
+    }),
+  );
+}
+
+async function selectThreeWayPair(pair: ThreeWayPair) {
+  const [pA, pB] = pairPathsFor(pair);
+  if (!pA || !pB) return;
+  if (threeWayPair.value === pair && result.value) return;
+  threeWayPair.value = pair;
+  const cached = getValidCachedPair(pair);
+  if (cached) {
+    compareSeq++;
+    const pairKey = `${pA}\0${pB}`;
+    const resolvedFrame = cached.cmp.activeFrameIndex ?? activeFrameIndex.value;
+    applyPairCompareResult(
+      cached.cmp,
+      cached.meta ?? buildFallbackMetadataCompare(cached.cmp),
+      cached.metaSource,
+      pairKey,
+      tolerance.value,
+      ignoreAlpha.value,
+      resolvedFrame,
+    );
+    return;
+  }
+  await runCompare();
+}
+
+function toggleThreeWayMode() {
+  const next = !threeWayMode.value;
+  threeWayMode.value = next;
+  if (next) {
+    const l = leftPathIn.value.trim();
+    const r = rightPathIn.value.trim();
+    if (l && r && result.value) {
+      threeWayPair.value = 'leftRight';
+      threeWayPairCache.value = {
+        ...threeWayPairCache.value,
+        leftRight: {
+          key: makePairCacheKey('leftRight'),
+          cmp: result.value,
+          meta: metaCompare.value,
+          metaSource: metaSource.value,
+        },
+      };
+      if (basePathIn.value.trim()) {
+        void warmOtherThreeWayPairs(compareSeq, 'leftRight', activeFrameIndex.value);
+      }
+    } else if (basePathIn.value.trim() && l) {
+      threeWayPair.value = 'baseLeft';
+      void runCompare();
+    } else if (basePathIn.value.trim() && r) {
+      threeWayPair.value = 'baseRight';
+      void runCompare();
+    }
+    void nextTick(() => {
+      if (result.value) fitToView(1);
+    });
+  } else {
+    const lrCached = getValidCachedPair('leftRight');
+    if (threeWayPair.value !== 'leftRight') {
+      threeWayPair.value = 'leftRight';
+      if (lrCached) {
+        const [l, r] = [leftPathIn.value.trim(), rightPathIn.value.trim()];
+        applyPairCompareResult(
+          lrCached.cmp,
+          lrCached.meta ?? buildFallbackMetadataCompare(lrCached.cmp),
+          lrCached.metaSource,
+          `${l}\0${r}`,
+          tolerance.value,
+          ignoreAlpha.value,
+          lrCached.cmp.activeFrameIndex ?? activeFrameIndex.value,
+        );
+      } else if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+        void runCompare();
+      }
+    }
+    void nextTick(() => {
+      if (result.value) fitToView(1);
+    });
+  }
+}
+
 async function runCompare(opts?: { silentReloadNotify?: boolean }) {
-  const l = leftPathIn.value.trim();
-  const r = rightPathIn.value.trim();
+  const [l, r] = activeComparePaths.value;
   if (!l || !r) return;
 
   const seq = ++compareSeq;
@@ -1305,7 +1715,9 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
   const requestedFrame = activeFrameIndex.value;
   const isNewFrame = requestedFrame !== lastLoadedFrameIndex;
 
-  emit('update-paths', l, r);
+  if (!threeWayMode.value || threeWayPair.value === 'leftRight') {
+    emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+  }
   loading.value = true;
   try {
     const canReuseSources =
@@ -1318,24 +1730,7 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
     const prevRightUrl = canReuseSources ? result.value!.right.dataUrl : '';
 
     const [cmpRes, backendMeta] = await Promise.all([
-      compareImagesEx(l, r, {
-        tolerance: tol,
-        ignoreAlpha: ignAlpha,
-        offsetX: offsetX.value,
-        offsetY: offsetY.value,
-        perceptual: perceptualDiff.value,
-        diffMode: diffMode.value,
-        includeSources: !canReuseSources,
-        frameIndex: requestedFrame,
-        replacedColors:
-          replacedColors.value.length > 0
-            ? replacedColors.value.map((p) => ({
-                leftHex: p.leftHex,
-                rightHex: p.rightHex,
-                tolerance: p.tolerance ?? 0,
-              }))
-            : undefined,
-      }) as Promise<ImageCompareResultExt>,
+      compareImagesEx(l, r, buildCompareRequestOptions(!canReuseSources, requestedFrame)) as Promise<ImageCompareResultExt>,
       isNewPair || opts?.silentReloadNotify || !metaCompare.value
         ? tryBackendMetadataCompare(l, r)
         : Promise.resolve(null),
@@ -1347,42 +1742,38 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
       if (!cmpRes.right.dataUrl) cmpRes.right.dataUrl = prevRightUrl;
     }
 
-    result.value = cmpRes;
-    lastLoadedKey = pairKey;
     const resolvedFrame = cmpRes.activeFrameIndex ?? requestedFrame;
-    lastLoadedFrameIndex = resolvedFrame;
-    activeFrameIndex.value = resolvedFrame;
-    if (backendMeta) {
-      metaCompare.value = backendMeta;
-      metaSource.value = 'backend';
-    } else if (isNewPair || !metaCompare.value) {
-      metaCompare.value = buildFallbackMetadataCompare(cmpRes);
-      metaSource.value = 'fallback';
+    const finalMeta =
+      backendMeta ??
+      (!isNewPair && metaCompare.value ? metaCompare.value : buildFallbackMetadataCompare(cmpRes));
+    const finalMetaSource: 'backend' | 'fallback' = backendMeta
+      ? 'backend'
+      : !isNewPair && metaCompare.value
+        ? metaSource.value
+        : 'fallback';
+
+    if (threeWayMode.value) {
+      threeWayPairCache.value = {
+        ...threeWayPairCache.value,
+        [threeWayPair.value]: {
+          key: makePairCacheKey(threeWayPair.value),
+          cmp: cmpRes,
+          meta: finalMeta,
+          metaSource: finalMetaSource,
+        },
+      };
     }
 
-    emitStatusSummary(cmpRes);
-    pendingDecodeArgs = { res: cmpRes, tol, ignAlpha };
-    buffersDecodedForSeq = -1;
-    // Decode full-res RGBA buffers lazily unless immediately needed by histogram, channel isolation,
-    // pinned inspector, or fallback bbox calculation.
-    if (
-      showHistogram.value ||
-      loupeEnabled.value ||
-      channelMode.value !== 'rgb' ||
-      pinnedPixel.value !== null ||
-      cmpRes.stats.diffBbox === undefined
-    ) {
-      ensureBuffersDecoded();
-    } else {
-      leftBuffer.value = null;
-      rightBuffer.value = null;
-      diffBuffer.value = null;
-    }
+    applyPairCompareResult(cmpRes, finalMeta, finalMetaSource, pairKey, tol, ignAlpha, resolvedFrame);
 
     if (isNewPair) {
       await nextTick();
       if (seq !== compareSeq) return;
       fitToView(1);
+    }
+
+    if (threeWayMode.value) {
+      void warmOtherThreeWayPairs(seq, threeWayPair.value, resolvedFrame);
     }
 
     if (opts?.silentReloadNotify) {
@@ -1401,26 +1792,72 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
 }
 
 function onToleranceOrAlphaChange() {
+  threeWayPairCache.value = {};
   emitDefaultOptions();
   void runCompare();
 }
 
-async function browseSide(side: 'left' | 'right') {
+async function browseSide(side: 'base' | 'left' | 'right') {
   try {
+    const title =
+      side === 'base'
+        ? tr('选择基准图片', 'Choose base image')
+        : side === 'left'
+          ? t('pickLeftImage')
+          : t('pickRightImage');
     const picked = await pickFile(
-      side === 'left' ? t('pickLeftImage') : t('pickRightImage'),
+      title,
       'Images',
       ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'tif', 'tiff', 'svg', 'psd', 'heic', 'heif', 'avif'],
     );
     if (!picked) return;
-    if (side === 'left') leftPathIn.value = picked;
-    else rightPathIn.value = picked;
-    emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-    if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    if (side === 'base') {
+      basePathIn.value = picked;
+      threeWayPairCache.value = { leftRight: threeWayPairCache.value.leftRight };
+      if (threeWayMode.value) {
+        if (!rightPathIn.value.trim() && leftPathIn.value.trim()) {
+          threeWayPair.value = 'baseLeft';
+        } else if (!leftPathIn.value.trim() && rightPathIn.value.trim()) {
+          threeWayPair.value = 'baseRight';
+        }
+      }
+    } else if (side === 'left') {
+      leftPathIn.value = picked;
+      threeWayPairCache.value = { baseRight: threeWayPairCache.value.baseRight };
+    } else {
+      rightPathIn.value = picked;
+      threeWayPairCache.value = { baseLeft: threeWayPairCache.value.baseLeft };
+    }
+    if (side !== 'base') {
+      emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+    }
+    if (canRunCompare.value) {
       void runCompare();
+    } else if (threeWayMode.value) {
+      if (basePathIn.value.trim() && leftPathIn.value.trim()) {
+        threeWayPair.value = 'baseLeft';
+        void runCompare();
+      } else if (basePathIn.value.trim() && rightPathIn.value.trim()) {
+        threeWayPair.value = 'baseRight';
+        void runCompare();
+      }
     }
   } catch (err) {
     emit('notify', String(err), 'error');
+  }
+}
+
+function onBasePathEnter() {
+  threeWayPairCache.value = { leftRight: threeWayPairCache.value.leftRight };
+  if (!canRunCompare.value && threeWayMode.value && basePathIn.value.trim()) {
+    if (leftPathIn.value.trim()) {
+      threeWayPair.value = 'baseLeft';
+    } else if (rightPathIn.value.trim()) {
+      threeWayPair.value = 'baseRight';
+    }
+  }
+  if (canRunCompare.value) {
+    void runCompare();
   }
 }
 
@@ -1437,6 +1874,7 @@ watch(
     if (r === '') {
       if (rightPathIn.value.trim()) {
         rightPathIn.value = '';
+        threeWayPairCache.value = {};
         clearVisualState();
         lastLoadedKey = '';
       }
@@ -1444,8 +1882,11 @@ watch(
       rightPathIn.value = nextR;
       changed = true;
     }
-    if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
-      void runCompare();
+    if (changed) {
+      threeWayPairCache.value = {};
+      if (canRunCompare.value) {
+        void runCompare();
+      }
     }
   },
 );
@@ -1454,7 +1895,8 @@ watch(
   () => props.refreshNonce,
   (n, o) => {
     if (!n || n === o) return;
-    if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    threeWayPairCache.value = {};
+    if (canRunCompare.value) {
       void runCompare({ silentReloadNotify: true });
     }
   },
@@ -1493,7 +1935,7 @@ onUnmounted(() => {
 <template>
   <div class="session-view" @click="showReplacedColors = false" @contextmenu="onPicContextMenu">
     <div class="session-toolbar">
-      <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
+      <button class="btn primary sm" :disabled="loading || !canRunCompare" @click="runCompare()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
       </button>
       <div class="toolbar-sep" />
@@ -1512,6 +1954,17 @@ onUnmounted(() => {
       </button>
       <button class="btn sm" :class="{ active: viewMode === 'blink' }" @click="setViewMode('blink')">
         {{ t('modeBlink') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: threeWayMode }"
+        :aria-pressed="threeWayMode"
+        data-testid="btn-pic-three-way"
+        :title="tr('开启基准/左侧/右侧三路图片同步对比与差异对切换', 'Toggle Base / Left / Right 3-way synchronized image comparison')"
+        @click="toggleThreeWayMode"
+      >
+        {{ tr('三路图片对比', '3-Way Compare') }}
       </button>
 
       <div class="toolbar-sep" />
@@ -1798,12 +2251,22 @@ onUnmounted(() => {
       >
         <Icon name="export" :size="13" /> {{ t('exportDiffPng') }}
       </button>
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-pic-export-html"
+        :disabled="!result || exportingHtml"
+        :title="tr('导出包含指标、差异图与元数据的独立 HTML 对比报告', 'Export self-contained HTML image diff report with metrics and previews')"
+        @click="exportDiffHtmlReport"
+      >
+        <Icon name="export" :size="13" /> {{ tr('导出 HTML 报告', 'Export HTML Report') }}
+      </button>
       <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
         <Icon name="save" :size="13" /> {{ t('saveSession') }}
       </button>
     </div>
 
-    <div class="path-bar-grid">
+    <div v-if="!threeWayMode" class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
         <input v-model="leftPathIn" class="input mono" :placeholder="t('leftPlaceholder')" @keydown.enter="runCompare()" />
@@ -1826,6 +2289,101 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 3-Way Image Path Pickers (Base / Left / Right) -->
+    <div v-else class="path-bar-grid three-col pic-three-way-paths">
+      <div class="path-box">
+        <span class="side-pill base">{{ tr('基准图片', 'Base') }}</span>
+        <input
+          v-model="basePathIn"
+          class="input mono"
+          data-testid="input-pic-base-path"
+          :placeholder="tr('基准图片路径 (PNG / JPG / WebP / GIF / SVG...)', 'Base image path (PNG / JPG / WebP / GIF / SVG...)')"
+          @keydown.enter="onBasePathEnter"
+        />
+        <button type="button" class="btn sm" data-testid="btn-pic-browse-base" @click="browseSide('base')">{{ t('browse') }}</button>
+      </div>
+      <div class="path-box">
+        <span class="side-pill left">{{ t('leftSide') }}</span>
+        <input v-model="leftPathIn" class="input mono" :placeholder="t('leftPlaceholder')" @keydown.enter="runCompare()" />
+        <button type="button" class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
+      </div>
+      <div class="path-box">
+        <span class="side-pill right">{{ t('rightSide') }}</span>
+        <input v-model="rightPathIn" class="input mono" :placeholder="t('rightPlaceholder')" @keydown.enter="runCompare()" />
+        <button type="button" class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
+      </div>
+    </div>
+
+    <!-- 3-Way Diff-Pair Switcher & Overlay Controls -->
+    <div v-if="threeWayMode" class="pic-three-way-bar" data-testid="pic-three-way-pair-bar">
+      <span class="pic-3w-label">{{ tr('差异检视对', 'Diff Pair') }}:</span>
+      <div class="pic-3w-pair-group" role="tablist" :aria-label="tr('三路图片差异对切换', '3-Way Image Diff Pair Switcher')">
+        <button
+          type="button"
+          role="tab"
+          class="btn xs"
+          :class="{ active: threeWayPair === 'baseLeft' }"
+          :aria-selected="threeWayPair === 'baseLeft'"
+          :disabled="!basePathIn.trim() || !leftPathIn.trim()"
+          data-testid="btn-pic-pair-base-left"
+          @click="selectThreeWayPair('baseLeft')"
+        >
+          {{ tr('基准↔左', 'Base↔Left') }}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="btn xs"
+          :class="{ active: threeWayPair === 'baseRight' }"
+          :aria-selected="threeWayPair === 'baseRight'"
+          :disabled="!basePathIn.trim() || !rightPathIn.trim()"
+          data-testid="btn-pic-pair-base-right"
+          @click="selectThreeWayPair('baseRight')"
+        >
+          {{ tr('基准↔右', 'Base↔Right') }}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="btn xs"
+          :class="{ active: threeWayPair === 'leftRight' }"
+          :aria-selected="threeWayPair === 'leftRight'"
+          :disabled="!leftPathIn.trim() || !rightPathIn.trim()"
+          data-testid="btn-pic-pair-left-right"
+          @click="selectThreeWayPair('leftRight')"
+        >
+          {{ tr('左↔右', 'Left↔Right') }}
+        </button>
+      </div>
+      <span class="stat-pill blue" data-testid="pic-3way-active-pair">{{ activePairLabel }}</span>
+      <template v-if="viewMode === 'diff' || viewMode === 'sideBySide'">
+        <label class="pic-ctrl pic-3w-overlay-ctrl">
+          <input v-model="threeWayShowDiffOverlay" type="checkbox" data-testid="chk-pic-3way-overlay" />
+          {{ tr('差异叠加层', 'Diff Overlay') }}
+        </label>
+        <input
+          v-if="threeWayShowDiffOverlay"
+          v-model.number="threeWayDiffOpacity"
+          type="range"
+          min="15"
+          max="100"
+          class="pic-3w-opacity-slider"
+          :title="tr('差异叠加透明度', 'Diff overlay opacity')"
+          :aria-label="tr('差异叠加透明度', 'Diff overlay opacity')"
+        />
+        <button
+          type="button"
+          class="btn xs"
+          :class="{ active: threeWayShowDiffCard }"
+          :disabled="!result"
+          data-testid="btn-pic-3way-diff-pane"
+          @click="threeWayShowDiffCard = !threeWayShowDiffCard"
+        >
+          {{ tr('独立差异图', 'Diff Map Pane') }}
+        </button>
+      </template>
+    </div>
+
     <!-- Metadata & Pixel Stats Bar -->
     <div v-if="result" class="pic-stats">
       <span class="stat-pill" :class="result.stats.identical ? 'green' : 'red'">
@@ -1835,11 +2393,29 @@ onUnmounted(() => {
             : `${t('diffPixels')}: ${result.stats.mismatchedPixels.toLocaleString()} (${result.stats.mismatchPercent.toFixed(2)}%)`
         }}
       </span>
-      <span class="stat-pill">
-        {{ t('leftShort') }}: {{ result.left.width }}×{{ result.left.height }} {{ result.left.format }} ({{ formatBytes(result.left.fileSize) }})
+      <span
+        v-if="effectiveSsim !== null || result.stats.identical"
+        class="stat-pill mono"
+        :class="ssimQualityTone(effectiveSsim)"
+        data-testid="pic-ssim-badge"
+        :title="tr('结构相似度指标 (SSIM)，越接近 1.0000 表示越相似', 'Structural Similarity Index (SSIM), closer to 1.0000 means higher similarity')"
+      >
+        SSIM: {{ formatSsimDisplay(effectiveSsim) }}
+      </span>
+      <span
+        v-if="effectivePsnrDb !== null || result.stats.identical"
+        class="stat-pill mono"
+        :class="psnrQualityTone(effectivePsnrDb, result.stats.identical)"
+        data-testid="pic-psnr-badge"
+        :title="tr('峰值信噪比 (PSNR)，数值越高失真越小', 'Peak Signal-to-Noise Ratio (PSNR), higher dB indicates less distortion')"
+      >
+        PSNR: {{ formatPsnrDisplay(effectivePsnrDb, result.stats.identical) }}
       </span>
       <span class="stat-pill">
-        {{ t('rightShort') }}: {{ result.right.width }}×{{ result.right.height }} {{ result.right.format }} ({{ formatBytes(result.right.fileSize) }})
+        {{ activePairSideALabel }}: {{ result.left.width }}×{{ result.left.height }} {{ result.left.format }} ({{ formatBytes(result.left.fileSize) }})
+      </span>
+      <span class="stat-pill">
+        {{ activePairSideBLabel }}: {{ result.right.width }}×{{ result.right.height }} {{ result.right.format }} ({{ formatBytes(result.right.fileSize) }})
       </span>
       <span class="stat-pill amber">{{ t('maxDelta') }}: {{ result.stats.maxChannelDelta }}</span>
       <span
@@ -1950,7 +2526,7 @@ onUnmounted(() => {
         </span>
 
         <span class="insp-side">
-          <span class="insp-tag left">{{ t('inspectorLeft') }}</span>
+          <span class="insp-tag left">{{ threeWayMode ? activePairSideALabel : t('inspectorLeft') }}</span>
           <template v-if="activePixel.left">
             <span class="insp-swatch"><span :style="{ background: activePixel.left.css }" /></span>
             <span class="mono">{{ activePixel.left.a < 255 ? activePixel.left.hexAlpha : activePixel.left.hex }}</span>
@@ -1962,7 +2538,7 @@ onUnmounted(() => {
         </span>
 
         <span class="insp-side">
-          <span class="insp-tag right">{{ t('inspectorRight') }}</span>
+          <span class="insp-tag right">{{ threeWayMode ? activePairSideBLabel : t('inspectorRight') }}</span>
           <template v-if="activePixel.right">
             <span class="insp-swatch"><span :style="{ background: activePixel.right.css }" /></span>
             <span class="mono">{{ activePixel.right.a < 255 ? activePixel.right.hexAlpha : activePixel.right.hex }}</span>
@@ -2057,8 +2633,257 @@ onUnmounted(() => {
 
     <!-- Main Visual Canvas Stage -->
     <div v-if="result" class="pic-stage">
+      <!-- 3-Way Synchronized Pan/Zoom Grid (Base | Left | Right) + Optional Diff Overlay / Diff Map Pane -->
+      <div
+        v-if="threeWayMode && (viewMode === 'diff' || viewMode === 'sideBySide')"
+        class="pic-three-way-stage"
+        :class="{ 'with-diff-row': threeWayShowDiffCard }"
+      >
+        <div class="pic-three-way-grid" data-testid="pic-three-way-grid">
+          <!-- Column 1: Base -->
+          <div
+            class="pic-card"
+            :class="{ focus: threeWayPair === 'baseLeft' || threeWayPair === 'baseRight' }"
+          >
+            <div class="pic-card-title">
+              <span class="side-pill base pic-3w-pill">{{ tr('基准', 'Base') }}</span>
+              <span v-if="threeWayBaseImg">{{ threeWayBaseImg.width }}×{{ threeWayBaseImg.height }} {{ threeWayBaseImg.format }}</span>
+              <span v-else>{{ tr('未加载基准图片', 'Base image not selected') }}</span>
+            </div>
+            <div
+              v-if="threeWayBaseImg"
+              ref="vpBaseRef"
+              class="pic-viewport"
+              :class="{ panning: isPanning }"
+              @wheel="onViewportWheel($event, 'base')"
+              @pointerdown="onViewportPointerDown"
+              @pointermove="onViewportPointerMove($event, 'base')"
+              @pointerup="onViewportPointerUp($event, 'base')"
+              @pointercancel="onViewportPointerCancel"
+              @pointerleave="onViewportPointerLeave"
+            >
+              <div class="pic-transform-stage" :style="stageTransformStyle">
+                <img
+                  :src="threeWayPair === 'baseLeft' || threeWayPair === 'baseRight' ? displayLeftUrl : threeWayBaseImg.dataUrl"
+                  class="stage-img"
+                  :class="{ pixelated: isPixelated }"
+                  :style="{ width: `${threeWayBaseImg.width}px`, height: `${threeWayBaseImg.height}px` }"
+                  draggable="false"
+                  alt="Base"
+                />
+                <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                  <rect
+                    v-if="showBbox && effectiveBbox && (threeWayPair === 'baseLeft' || threeWayPair === 'baseRight')"
+                    class="bbox-rect"
+                    :x="effectiveBbox.x"
+                    :y="effectiveBbox.y"
+                    :width="effectiveBbox.width"
+                    :height="effectiveBbox.height"
+                    vector-effect="non-scaling-stroke"
+                  />
+                  <g v-if="activePixel" class="pixel-cursor">
+                    <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                    <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                    <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                  </g>
+                </svg>
+              </div>
+            </div>
+            <div v-else class="pic-3w-empty-card">
+              <div class="pic-3w-empty-hint">{{ tr('选择基准图片以启用基准↔左与基准↔右对比', 'Pick a Base image to enable Base↔Left & Base↔Right comparison') }}</div>
+              <button type="button" class="btn sm primary" @click="browseSide('base')">
+                {{ tr('选择基准图片', 'Choose Base Image') }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Column 2: Left -->
+          <div
+            class="pic-card"
+            :class="{ focus: threeWayPair === 'baseLeft' || threeWayPair === 'leftRight' }"
+          >
+            <div class="pic-card-title">
+              <span class="side-pill left pic-3w-pill">{{ t('leftSide') }}</span>
+              <span v-if="threeWayLeftImg">{{ threeWayLeftImg.width }}×{{ threeWayLeftImg.height }} {{ threeWayLeftImg.format }}</span>
+              <span v-if="threeWayShowDiffOverlay && threeWayPair === 'baseLeft'" class="pic-3w-ov-tag">
+                {{ tr('叠加 基准↔左 差异', 'Overlay: Base↔Left') }}
+              </span>
+            </div>
+            <div
+              v-if="threeWayLeftImg"
+              ref="vpLeftRef"
+              class="pic-viewport"
+              :class="{ panning: isPanning }"
+              @wheel="onViewportWheel($event, 'left')"
+              @pointerdown="onViewportPointerDown"
+              @pointermove="onViewportPointerMove($event, 'left')"
+              @pointerup="onViewportPointerUp($event, 'left')"
+              @pointercancel="onViewportPointerCancel"
+              @pointerleave="onViewportPointerLeave"
+            >
+              <div class="pic-transform-stage" :style="stageTransformStyle">
+                <img
+                  :src="threeWayPair === 'leftRight' ? displayLeftUrl : threeWayPair === 'baseLeft' ? displayRightUrl : threeWayLeftImg.dataUrl"
+                  class="stage-img"
+                  :class="{ pixelated: isPixelated }"
+                  :style="{ width: `${threeWayLeftImg.width}px`, height: `${threeWayLeftImg.height}px` }"
+                  draggable="false"
+                  alt="Left"
+                />
+                <img
+                  v-if="threeWayShowDiffOverlay && threeWayPair === 'baseLeft' && result.diffDataUrl"
+                  :src="result.diffDataUrl"
+                  class="stage-img pic-3w-diff-overlay"
+                  :class="{ pixelated: isPixelated }"
+                  :style="{
+                    width: `${stageW}px`,
+                    height: `${stageH}px`,
+                    opacity: threeWayDiffOpacity / 100,
+                  }"
+                  draggable="false"
+                  alt="Base-Left Diff Overlay"
+                />
+                <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                  <rect
+                    v-if="showBbox && effectiveBbox && (threeWayPair === 'baseLeft' || threeWayPair === 'leftRight')"
+                    class="bbox-rect"
+                    :x="effectiveBbox.x"
+                    :y="effectiveBbox.y"
+                    :width="effectiveBbox.width"
+                    :height="effectiveBbox.height"
+                    vector-effect="non-scaling-stroke"
+                  />
+                  <g v-if="activePixel" class="pixel-cursor">
+                    <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                    <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                    <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                  </g>
+                </svg>
+              </div>
+            </div>
+            <div v-else class="pic-3w-empty-card">
+              <button type="button" class="btn sm" @click="browseSide('left')">{{ t('pickLeftImage') }}</button>
+            </div>
+          </div>
+
+          <!-- Column 3: Right -->
+          <div
+            class="pic-card"
+            :class="{ focus: threeWayPair === 'baseRight' || threeWayPair === 'leftRight' }"
+          >
+            <div class="pic-card-title">
+              <span class="side-pill right pic-3w-pill">{{ t('rightSide') }}</span>
+              <span v-if="threeWayRightImg">{{ threeWayRightImg.width }}×{{ threeWayRightImg.height }} {{ threeWayRightImg.format }}</span>
+              <span v-if="threeWayShowDiffOverlay && (threeWayPair === 'baseRight' || threeWayPair === 'leftRight')" class="pic-3w-ov-tag">
+                {{ threeWayPair === 'baseRight' ? tr('叠加 基准↔右 差异', 'Overlay: Base↔Right') : tr('叠加 左↔右 差异', 'Overlay: Left↔Right') }}
+              </span>
+            </div>
+            <div
+              v-if="threeWayRightImg"
+              ref="vpRightRef"
+              class="pic-viewport"
+              :class="{ panning: isPanning }"
+              @wheel="onViewportWheel($event, 'right')"
+              @pointerdown="onViewportPointerDown"
+              @pointermove="onViewportPointerMove($event, 'right')"
+              @pointerup="onViewportPointerUp($event, 'right')"
+              @pointercancel="onViewportPointerCancel"
+              @pointerleave="onViewportPointerLeave"
+            >
+              <div class="pic-transform-stage" :style="stageTransformStyle">
+                <img
+                  :src="threeWayPair === 'leftRight' || threeWayPair === 'baseRight' ? displayRightUrl : threeWayRightImg.dataUrl"
+                  class="stage-img"
+                  :class="{ pixelated: isPixelated }"
+                  :style="{ width: `${threeWayRightImg.width}px`, height: `${threeWayRightImg.height}px` }"
+                  draggable="false"
+                  alt="Right"
+                />
+                <img
+                  v-if="threeWayShowDiffOverlay && (threeWayPair === 'baseRight' || threeWayPair === 'leftRight') && result.diffDataUrl"
+                  :src="result.diffDataUrl"
+                  class="stage-img pic-3w-diff-overlay"
+                  :class="{ pixelated: isPixelated }"
+                  :style="{
+                    width: `${stageW}px`,
+                    height: `${stageH}px`,
+                    opacity: threeWayDiffOpacity / 100,
+                  }"
+                  draggable="false"
+                  alt="Diff Overlay"
+                />
+                <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                  <rect
+                    v-if="showBbox && effectiveBbox && (threeWayPair === 'baseRight' || threeWayPair === 'leftRight')"
+                    class="bbox-rect"
+                    :x="effectiveBbox.x"
+                    :y="effectiveBbox.y"
+                    :width="effectiveBbox.width"
+                    :height="effectiveBbox.height"
+                    vector-effect="non-scaling-stroke"
+                  />
+                  <g v-if="activePixel" class="pixel-cursor">
+                    <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                    <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                    <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                  </g>
+                </svg>
+              </div>
+            </div>
+            <div v-else class="pic-3w-empty-card">
+              <button type="button" class="btn sm" @click="browseSide('right')">{{ t('pickRightImage') }}</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Optional Dedicated Synchronized Diff Map Card for Active 3-Way Pair -->
+        <div v-if="threeWayShowDiffCard" class="pic-card focus pic-three-way-diff-row">
+          <div class="pic-card-title">
+            {{ t('diffMapTitle') }} · {{ activePairLabel }}
+          </div>
+          <div
+            ref="vpDiffRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'diff')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'diff')"
+            @pointerup="onViewportPointerUp($event, 'diff')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                :src="result.diffDataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${stageW}px`, height: `${stageH}px` }"
+                draggable="false"
+                alt="Diff"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Mode 1: Tolerance Pixel Diff + Side Previews -->
-      <div v-if="viewMode === 'diff'" class="pic-triple">
+      <div v-else-if="viewMode === 'diff'" class="pic-triple">
         <div class="pic-card">
           <div class="pic-card-title">{{ t('leftOriginal') }} ({{ result.left.width }}×{{ result.left.height }})</div>
           <div
@@ -3320,5 +4145,93 @@ onUnmounted(() => {
 
 .pic-loupe-rgba {
   color: var(--text-secondary);
+}
+
+/* 3-Way Picture Compare Mode */
+.pic-three-way-paths {
+  gap: 6px;
+}
+@media (max-width: 980px) {
+  .pic-three-way-paths.three-col {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.pic-three-way-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+.pic-3w-label {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pic-3w-pair-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pic-3w-overlay-ctrl {
+  margin-inline-start: auto;
+  font-size: 11.5px;
+}
+.pic-3w-opacity-slider {
+  width: 72px;
+}
+.pic-three-way-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+.pic-three-way-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+}
+.pic-three-way-stage.with-diff-row .pic-three-way-grid {
+  flex: 1.35;
+}
+.pic-three-way-diff-row {
+  flex: 1;
+  min-height: 140px;
+}
+.pic-3w-pill {
+  margin-inline-end: 6px;
+  font-size: 10px;
+  padding: 1px 5px;
+}
+.pic-3w-ov-tag {
+  margin-inline-start: 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--diff-red);
+}
+.pic-3w-diff-overlay {
+  pointer-events: none;
+}
+.pic-3w-empty-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+}
+.pic-3w-empty-hint {
+  font-size: 12px;
+  max-width: 240px;
+  line-height: 1.45;
 }
 </style>

@@ -12,19 +12,24 @@ import type {
   AwsProfileCredentials,
   BatchRenameOptions,
   BatchRenameReport,
+  BatchScriptRunResult,
   BinaryStructureReport,
   CliLaunchArgs,
   CloudOAuthStartRequest,
   CloudOAuthTokenSet,
   ColorReplacementPair,
   ConvertedFileResult,
+  CopyStructureReport,
   CopyToFolderReport,
   DelimitedIgnoreRule,
   DemoPathsDto,
   DiffColorPalette,
   DirectoryPatchResult,
+  DuplicateFileEntry,
+  DuplicateFileGroup,
   DuplicateGroup,
   EffectivePolicyDto,
+  ExtensionSizeStat,
   ExternalImportSummaryDto,
   FileFormatConversionRule,
   FileInfoCompare,
@@ -32,6 +37,7 @@ import type {
   FolderCompareResult,
   FolderEntryNode,
   FolderFilterPreset,
+  FolderInsightsReport,
   FolderMergePlan,
   FolderMergeReport,
   GitActionResult,
@@ -46,17 +52,24 @@ import type {
   HexAlignedScan,
   HexAlignedScanOptions,
   HexBytePatch,
+  HexChecksumReport,
   HexDiffOnlyPage,
   HexDiffOnlyRow,
   HexDiffRange,
   HexDualSlice,
   HexEditOp,
   HexEditResult,
+  HexEntropyBin,
+  HexEntropyProfile,
+  HexExtractedString,
   HexPageResult,
   HexReplaceReport,
   HexScanOptions,
   HexScanSummary,
   HexSearchMode,
+  HexStringStatus,
+  HexStringsCompareResult,
+  HexTextEncoding,
   HuaweiIapProduct,
   HuaweiIapPurchaseResult,
   HuaweiIapQueryResult,
@@ -70,12 +83,15 @@ import type {
   ImageCompareResult,
   ImageDiffStats,
   ImageMetadataCompare,
+  ImageMetadataCompareResult,
   KnownHostEntry,
   LargeTextEditSummary,
   LargeTextLineEdit,
   LargeTextPatchSummary,
   LargeTextSearchResult,
   LargeTextWindowPair,
+  LargestDirEntry,
+  LargestFileEntry,
   LicenseImportIntent,
   LicenseStatusDto,
   LineDetailAlignment,
@@ -138,9 +154,15 @@ import type {
   SyncPlan,
   SyncPreset,
   TableCellEdit,
+  TableColumnSummary,
   TableCompareOptions,
   TableCompareResult,
   TableEditResult,
+  TableMergeCell,
+  TableMergeResult,
+  TableMergeRow,
+  TableMergeRowKind,
+  TableMergeSummary,
   TableStructuralEdit,
   TextDiffOptions,
   TextDiffResult,
@@ -165,20 +187,33 @@ export type {
   AlignmentOverrideRule,
   AppPreferences,
   ArchiveCompareMode,
+  BatchScriptRunResult,
   CloudOAuthStartRequest,
   CloudOAuthTokenSet,
   ColorReplacementPair,
   ConvertedFileResult,
+  CopyStructureReport,
   DelimitedIgnoreRule,
   DiffColorPalette,
+  DuplicateFileEntry,
+  DuplicateFileGroup,
+  ExtensionSizeStat,
   FileFormatConversionRule,
   FolderCompareOptions,
   FolderEntryNode,
+  FolderInsightsReport,
   GitActionResult,
+  HexChecksumReport,
   HexDiffOnlyPage,
   HexDiffOnlyRow,
+  HexEntropyBin,
+  HexEntropyProfile,
+  HexExtractedString,
   HexReplaceReport,
   HexSearchMode,
+  HexStringStatus,
+  HexStringsCompareResult,
+  HexTextEncoding,
   HuaweiIapProduct,
   HuaweiIapPurchaseResult,
   HuaweiIapQueryResult,
@@ -186,6 +221,9 @@ export type {
   HuaweiIapStatusDto,
   ImageCompareOptions,
   ImageDiffStats,
+  ImageMetadataCompareResult,
+  LargestDirEntry,
+  LargestFileEntry,
   LineDetailAlignment,
   LineDetailByte,
   LineDetailChar,
@@ -216,7 +254,13 @@ export type {
   StructuredFormat,
   StructuredMergeConflict,
   StructuredMergeResult,
+  TableColumnSummary,
   TableCompareOptions,
+  TableMergeCell,
+  TableMergeResult,
+  TableMergeRow,
+  TableMergeRowKind,
+  TableMergeSummary,
   TextDiffOptions,
   TextFileDocument,
   TextFileDto,
@@ -1425,6 +1469,7 @@ export async function executeFolderSync(
       permanentDelete: opts.permanentDelete ?? null,
       backupDir: opts.backupDir ?? null,
       syncPermissions: opts.syncPermissions ?? null,
+      verifyAfterCopy: opts.verifyAfterCopy ?? null,
     });
   }
   const web = await loadWebEngine();
@@ -4641,4 +4686,843 @@ export async function restoreHuaweiIapPurchases(): Promise<HuaweiIapRestoreResul
       'Huawei In-App Purchases are available on HarmonyOS PC only',
     ),
   };
+}
+
+// ============================================================================
+// ClearDiff v1.11.0 APIs: Redline HTML, Line Dedupe, Folder Insights &
+// Structure Copy, Sync Plan HTML, Batch Script Runner, 3-Way Table Merge &
+// Export, Image Diff HTML, Hex Checksums / Entropy / Strings / Text Decoder
+// ============================================================================
+
+export async function exportDocumentRedlineHtml(
+  leftTitle: string,
+  rightTitle: string,
+  leftText: string,
+  rightText: string,
+  options: TextDiffOptions,
+  locale?: string | null,
+): Promise<string> {
+  const effectiveLocale = locale ?? localeTag();
+  if (isTauriRuntime()) {
+    return invoke<string>('export_document_redline_html_cmd', {
+      leftTitle,
+      rightTitle,
+      leftText,
+      rightText,
+      options,
+      locale: effectiveLocale,
+    });
+  }
+  const web = await loadWebEngine();
+  const diff = web.diffTextsWeb(leftText, rightText, options);
+  return web.exportDocumentRedlineHtmlWeb(leftTitle, rightTitle, diff, effectiveLocale);
+}
+
+export async function dedupeTextLines(
+  text: string,
+  caseInsensitive = false,
+  preserveOrder = true,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('dedupe_text_lines_cmd', {
+      text,
+      caseInsensitive,
+      preserveOrder,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.dedupeLinesWeb(text, caseInsensitive, preserveOrder);
+}
+
+export async function analyzeFolderInsights(
+  leftRoot: string,
+  rightRoot: string,
+  maxFiles?: number | null,
+  hooks?: { signal?: AbortSignal },
+): Promise<FolderInsightsReport> {
+  if (isTauriRuntime()) {
+    return invoke<FolderInsightsReport>('analyze_folder_insights_cmd', {
+      leftRoot,
+      rightRoot,
+      maxFiles: maxFiles ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const report = await web.analyzeFolderRootsInsightsWeb(
+    leftRoot,
+    rightRoot,
+    maxFiles ?? 50_000,
+    hooks?.signal,
+  );
+  return { ...report, truncated: false };
+}
+
+export async function copyFolderStructureOnly(
+  srcRoot: string,
+  dstRoot: string,
+  maxDepth?: number | null,
+  hooks?: { signal?: AbortSignal },
+): Promise<CopyStructureReport> {
+  if (isTauriRuntime()) {
+    return invoke<CopyStructureReport>('copy_folder_structure_cmd', {
+      srcRoot,
+      dstRoot,
+      maxDepth: maxDepth ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.copyFolderStructureOnlyWeb(srcRoot, dstRoot, maxDepth ?? null, hooks?.signal);
+}
+
+export async function exportSyncPlanHtml(
+  plan: SyncPlan,
+  report?: SyncExecutionReport | null,
+  locale?: string | null,
+): Promise<string> {
+  const effectiveLocale = locale ?? localeTag();
+  if (isTauriRuntime()) {
+    return invoke<string>('export_sync_plan_html_cmd', {
+      plan,
+      report: report ?? null,
+      locale: effectiveLocale,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.exportSyncPlanHtmlWeb(plan, report ?? null, effectiveLocale);
+}
+
+function tokenizeBatchScriptLineWeb(line: string, args: string[]): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && line[i + 1] === quote) {
+        cur += quote;
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '#' && cur.length === 0) {
+      break;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens.map((tok) => {
+    let out = tok;
+    for (let idx = 0; idx < Math.min(args.length, 9); idx++) {
+      const needle = `%${idx + 1}`;
+      if (out.includes(needle)) out = out.split(needle).join(args[idx]);
+    }
+    return out;
+  });
+}
+
+function parseScriptBoolWeb(raw: string, directive: string, lineNo: number): boolean {
+  const norm = raw.trim().toLowerCase();
+  if (norm === 'on' || norm === 'true' || norm === '1' || norm === 'yes') return true;
+  if (norm === 'off' || norm === 'false' || norm === '0' || norm === 'no') return false;
+  throw new Error(`script line ${lineNo}: ${directive} expects <on|off>, got '${raw}'`);
+}
+
+function parseSyncPresetWeb(raw: string): SyncPreset {
+  const norm = raw.trim().toLowerCase().replace(/_/g, '-');
+  if (norm === 'update-lr' || norm === 'update-left-to-right' || norm === 'lr') {
+    return 'updateLeftToRight';
+  }
+  if (norm === 'update-rl' || norm === 'update-right-to-left' || norm === 'rl') {
+    return 'updateRightToLeft';
+  }
+  if (norm === 'mirror-lr' || norm === 'mirror-left-to-right') return 'mirrorLeftToRight';
+  if (norm === 'mirror-rl' || norm === 'mirror-right-to-left') return 'mirrorRightToLeft';
+  if (norm === 'two-way' || norm === 'twoway' || norm === 'two-way-update') return 'twoWayUpdate';
+  throw new Error(`unknown sync preset '${raw}'`);
+}
+
+export async function runBatchScript(
+  scriptText: string,
+  args: string[] = [],
+  dryRun = false,
+): Promise<BatchScriptRunResult> {
+  if (isTauriRuntime()) {
+    return invoke<BatchScriptRunResult>('run_batch_script_cmd', {
+      scriptText,
+      args,
+      dryRun,
+    });
+  }
+  const web = await loadWebEngine();
+  const logs: string[] = [];
+  const errors: string[] = [];
+  let executedSteps = 0;
+  let allIdentical = true;
+  let leftPath = '';
+  let rightPath = '';
+  let includeMasks: string[] = [];
+  let excludeMasks: string[] = [];
+  let criteria: FolderCompareOptions['criteria'] = 'timestampSize';
+  let ignoreDstOneHour = false;
+  let timezoneOffsetHours = 0;
+  let verifyAfterCopy = false;
+  let fixedWidths: number[] = [];
+  let lastSyncPlan: SyncPlan | null = null;
+  let lastSyncReport: SyncExecutionReport | null = null;
+  const textRules: TextDiffOptions = {
+    ignoreCase: false,
+    whitespace: 'exact',
+    ignoreBlankLines: false,
+    ignoreLineEndings: true,
+    ignoreComments: false,
+    unimportantRegexes: [],
+    algorithm: 'myers',
+    computeInline: true,
+  };
+
+  const lines = scriptText.replace(/\r\n/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+    const tokens = tokenizeBatchScriptLineWeb(trimmed, args);
+    if (tokens.length === 0) continue;
+    const cmd = tokens[0].toLowerCase();
+    const lineNo = i + 1;
+    try {
+      if (cmd === 'criteria') {
+        const c = (tokens[1] || '').toLowerCase();
+        if (!c) throw new Error(`script line ${lineNo}: criteria requires a mode`);
+        if (c === 'binary' || c === 'content') criteria = 'binary';
+        else if (c === 'crc32' || c === 'crc') criteria = 'crc32';
+        else if (c === 'sha256' || c === 'sha') criteria = 'sha256';
+        else if (c === 'rules' || c === 'rules-based') criteria = 'rulesBased';
+        else criteria = 'timestampSize';
+        logs.push(`line ${lineNo}: criteria ${c}`);
+      } else if (cmd === 'rules') {
+        for (const tok of tokens.slice(1)) {
+          for (const part of tok.split(/[,;]/).map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+            if (part === 'ignore-case') textRules.ignoreCase = true;
+            else if (part === 'ignore-ws' || part === 'ignore-whitespace') textRules.whitespace = 'ignoreAll';
+            else if (part === 'ignore-blank-lines') textRules.ignoreBlankLines = true;
+            else if (part === 'ignore-comments') textRules.ignoreComments = true;
+            else if (part === 'ignore-numbers') textRules.ignoreNumbers = true;
+            else if (part === 'ignore-strings') textRules.ignoreStrings = true;
+            else if (part === 'ignore-keywords') textRules.ignoreKeywords = true;
+            else if (part === 'ignore-identifiers') textRules.ignoreIdentifiers = true;
+          }
+        }
+        logs.push(`line ${lineNo}: rules updated`);
+      } else if (cmd === 'filter') {
+        includeMasks = [];
+        excludeMasks = [];
+        for (const tok of tokens.slice(1)) {
+          for (const part of tok.split(/[,;]/).map((s) => s.trim()).filter(Boolean)) {
+            if (part.startsWith('-')) {
+              const ex = part.slice(1).trim();
+              if (ex) excludeMasks.push(ex);
+            } else {
+              includeMasks.push(part);
+            }
+          }
+        }
+        logs.push(`line ${lineNo}: filter updated`);
+      } else if (cmd === 'fixed-widths') {
+        const raw = tokens[1];
+        if (!raw) throw new Error(`script line ${lineNo}: fixed-widths requires <w1,w2,...>`);
+        fixedWidths = raw
+          .split(/[,;]/)
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isInteger(n) && n > 0);
+        if (fixedWidths.length === 0) {
+          throw new Error(`script line ${lineNo}: invalid fixed-widths '${raw}'`);
+        }
+        logs.push(`line ${lineNo}: fixed-widths ${fixedWidths.join(',')}`);
+      } else if (cmd === 'ignore-dst') {
+        if (!tokens[1]) throw new Error(`script line ${lineNo}: ignore-dst requires <on|off>`);
+        ignoreDstOneHour = parseScriptBoolWeb(tokens[1], 'ignore-dst', lineNo);
+        logs.push(`line ${lineNo}: ignore-dst ${ignoreDstOneHour ? 'on' : 'off'}`);
+      } else if (cmd === 'tz-offset') {
+        const n = Number(tokens[1]);
+        if (!Number.isInteger(n) || n < -24 || n > 24) {
+          throw new Error(`script line ${lineNo}: tz-offset requires integer hours in -24..=24`);
+        }
+        timezoneOffsetHours = n;
+        logs.push(`line ${lineNo}: tz-offset ${n}`);
+      } else if (cmd === 'verify-copy') {
+        if (!tokens[1]) throw new Error(`script line ${lineNo}: verify-copy requires <on|off>`);
+        verifyAfterCopy = parseScriptBoolWeb(tokens[1], 'verify-copy', lineNo);
+        logs.push(`line ${lineNo}: verify-copy ${verifyAfterCopy ? 'on' : 'off'}`);
+      } else if (cmd === 'load') {
+        if (tokens.length < 3) {
+          throw new Error(`script line ${lineNo}: load expects <left> <right>`);
+        }
+        leftPath = tokens[1];
+        rightPath = tokens.length >= 4 ? tokens[3] : tokens[2];
+        lastSyncPlan = null;
+        lastSyncReport = null;
+        logs.push(`line ${lineNo}: load ${leftPath} <-> ${rightPath}`);
+      } else if (cmd === 'sync') {
+        if (!leftPath || !rightPath) throw new Error(`script line ${lineNo}: sync called before load`);
+        const preset = parseSyncPresetWeb(tokens[1] || 'update-lr');
+        const stepDry =
+          dryRun || tokens.slice(2).some((t) => t.toLowerCase() === 'dry-run' || t === '--dry-run');
+        const folderOpts: FolderCompareOptions = {
+          criteria,
+          timestampToleranceSecs: 2,
+          includeMasks,
+          excludeMasks,
+          ignoreEmptyDirs: false,
+          followSymlinks: false,
+          textRules,
+          ignoreDstOneHour,
+          timezoneOffsetHours,
+        };
+        const plan = await web.planFolderSyncWeb(leftPath, rightPath, preset, folderOpts);
+        lastSyncPlan = plan;
+        if (stepDry) {
+          lastSyncReport = null;
+          const actionable = plan.items.filter((it) => it.enabled).length;
+          if (actionable > 0 || plan.conflictCount > 0) allIdentical = false;
+          logs.push(`line ${lineNo}: [sync dry-run] ${actionable} planned action(s)`);
+        } else {
+          const exec = await web.executeFolderSyncWeb(leftPath, rightPath, plan.items, {
+            useTrash: true,
+          });
+          lastSyncReport = exec;
+          if (plan.conflictCount > 0) allIdentical = false;
+          logs.push(
+            `line ${lineNo}: [sync] copied ${exec.copiedFiles}, deleted ${exec.deletedItems}, skipped ${exec.skippedItems}`,
+          );
+          if (exec.errors.length > 0) throw new Error(exec.errors.join('; '));
+        }
+        executedSteps++;
+      } else if (cmd === 'sync-report') {
+        const outPath = tokens[1];
+        if (!outPath) throw new Error(`script line ${lineNo}: sync-report requires <out.html>`);
+        if (!leftPath || !rightPath) {
+          throw new Error(`script line ${lineNo}: sync-report called before load`);
+        }
+        const plan =
+          lastSyncPlan ??
+          (await web.planFolderSyncWeb(leftPath, rightPath, 'updateLeftToRight', {
+            criteria,
+            timestampToleranceSecs: 2,
+            includeMasks,
+            excludeMasks,
+            ignoreEmptyDirs: false,
+            followSymlinks: false,
+            textRules,
+            ignoreDstOneHour,
+            timezoneOffsetHours,
+          }));
+        const html = web.exportSyncPlanHtmlWeb(plan, lastSyncReport, localeTag());
+        await web.saveTextFileWeb(outPath, html, 'UTF-8', 'LF', false);
+        executedSteps++;
+        logs.push(`line ${lineNo}: [sync-report] ${plan.items.length} item(s) -> ${outPath}`);
+      } else if (cmd === 'redline-report') {
+        const outPath = tokens[1];
+        if (!outPath) throw new Error(`script line ${lineNo}: redline-report requires <out.html>`);
+        if (!leftPath || !rightPath) {
+          throw new Error(`script line ${lineNo}: redline-report called before load`);
+        }
+        const [ld, rd] = await Promise.all([
+          web.readTextFileWeb(leftPath),
+          web.readTextFileWeb(rightPath),
+        ]);
+        const diff = web.diffTextsWeb(ld.content, rd.content, textRules);
+        if (diff.stats.changedLines + diff.stats.leftOnlyLines + diff.stats.rightOnlyLines > 0) {
+          allIdentical = false;
+        }
+        const html = web.exportDocumentRedlineHtmlWeb(leftPath, rightPath, diff, localeTag());
+        await web.saveTextFileWeb(outPath, html, 'UTF-8', 'LF', false);
+        executedSteps++;
+        logs.push(`line ${lineNo}: [redline-report] ${diff.stats.totalHunks} hunk(s) -> ${outPath}`);
+      } else if (cmd === 'table-report') {
+        const outPath = tokens[1];
+        if (!outPath) {
+          throw new Error(`script line ${lineNo}: table-report requires <out.html|out.csv>`);
+        }
+        if (!leftPath || !rightPath) {
+          throw new Error(`script line ${lineNo}: table-report called before load`);
+        }
+        const res = await web.compareTableFilesWeb(leftPath, rightPath, {
+          hasHeader: true,
+          keyColumns: [],
+          ignoreCase: textRules.ignoreCase,
+          ignoreWhitespace: textRules.whitespace !== 'exact',
+          fixedWidths: fixedWidths.length > 0 ? fixedWidths : undefined,
+        });
+        if (res.stats.diffRows + res.stats.leftOnlyRows + res.stats.rightOnlyRows > 0) {
+          allIdentical = false;
+        }
+        const body = outPath.toLowerCase().endsWith('.csv')
+          ? serializeCsvTableWeb(
+              ['status', ...res.headers],
+              res.rows.map((r) => [r.status, ...r.cells.map((c) => c.right ?? c.left ?? '')]),
+              ',',
+            )
+          : web.exportTableDiffHtmlWeb(res, leftPath, rightPath, true);
+        await web.saveTextFileWeb(outPath, body, 'UTF-8', 'LF', false);
+        executedSteps++;
+        logs.push(`line ${lineNo}: [table-report] ${res.stats.totalRows} row(s) -> ${outPath}`);
+      } else if (cmd === 'log') {
+        logs.push(`line ${lineNo}: log ${tokens[1] || ''}`);
+      } else {
+        throw new Error(`script line ${lineNo}: unknown or desktop-only script directive '${cmd}'`);
+      }
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+      break;
+    }
+  }
+
+  const ok = errors.length === 0;
+  return {
+    ok,
+    exitCode: !ok ? 2 : allIdentical ? 0 : 1,
+    executedSteps,
+    logs,
+    errors,
+  };
+}
+
+function serializeCsvTableWeb(headers: string[], rows: string[][], delim: string): string {
+  const escCell = (cell: string): string => {
+    const s = String(cell ?? '');
+    if (s.includes('"') || s.includes(delim) || s.includes('\n') || s.includes('\r')) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const out: string[] = [];
+  if (headers.length > 0) {
+    out.push(headers.map(escCell).join(delim));
+  }
+  for (const row of rows) {
+    out.push(row.map(escCell).join(delim));
+  }
+  return out.join('\n') + (out.length > 0 ? '\n' : '');
+}
+
+async function loadTableMatrixForMergeWeb(
+  path: string,
+  requestedSheet: string | null | undefined,
+  options: TableCompareOptions,
+  web: WebEngineModule,
+): Promise<{ headers: string[]; rows: string[][]; sheets: string[]; activeSheet: string | null }> {
+  const gridToTable = (all: string[][], hasHeader: boolean) => {
+    if (all.length === 0) return { headers: [] as string[], rows: [] as string[][] };
+    if (hasHeader) return { headers: all[0], rows: all.slice(1) };
+    let cols = 0;
+    for (const r of all) if (r.length > cols) cols = r.length;
+    return { headers: Array.from({ length: cols }, (_, i) => `Col ${i + 1}`), rows: all };
+  };
+
+  if (web.isSqlitePathWeb(path)) {
+    const bytes = await web.readRawBytesWeb(path);
+    const parsed = web.parseSqlite3SheetWeb(bytes, requestedSheet);
+    return {
+      headers: parsed.headers,
+      rows: parsed.rows,
+      sheets: parsed.sheetNames,
+      activeSheet: parsed.activeSheet,
+    };
+  }
+  const zipXlsx = await import('./zipXlsxWeb');
+  if (zipXlsx.isXlsxPath(path)) {
+    const bytes = await web.readRawBytesWeb(path);
+    const parsed = await zipXlsx.parseXlsxSheet(bytes, requestedSheet);
+    const { headers, rows } = gridToTable(parsed.rows, options.hasHeader);
+    return {
+      headers,
+      rows,
+      sheets: parsed.sheetNames,
+      activeSheet: parsed.activeSheet,
+    };
+  }
+  if (web.isOdsPath(path)) {
+    const bytes = await web.readRawBytesWeb(path);
+    const parsed = await web.parseOdsSheet(bytes, requestedSheet);
+    const { headers, rows } = gridToTable(parsed.rows, options.hasHeader);
+    return {
+      headers,
+      rows,
+      sheets: parsed.sheetNames,
+      activeSheet: parsed.activeSheet,
+    };
+  }
+  try {
+    const raw = await web.readRawBytesWeb(path);
+    if (web.isSqlite3Bytes(raw)) {
+      const parsed = web.parseSqlite3SheetWeb(raw, requestedSheet);
+      return {
+        headers: parsed.headers,
+        rows: parsed.rows,
+        sheets: parsed.sheetNames,
+        activeSheet: parsed.activeSheet,
+      };
+    }
+  } catch {
+    // fall through to text reader
+  }
+  const doc = await web.readTextFileWeb(path);
+  const lower = path.toLowerCase();
+  if (options.fixedWidths && options.fixedWidths.length > 0 && !lower.endsWith('.json') && !web.isJsonlPathWeb(lower)) {
+    const parsed = web.parseFixedWidthTableWeb(doc.content, options.fixedWidths, options.hasHeader);
+    return { headers: parsed.headers, rows: parsed.rows, sheets: [], activeSheet: null };
+  }
+  if (web.isJsonlPathWeb(lower)) {
+    const parsed = web.parseJsonlTableWeb(doc.content);
+    return { headers: parsed.headers, rows: parsed.rows, sheets: [], activeSheet: null };
+  }
+  if (web.isMarkdownTablePathWeb(lower)) {
+    const tables = web.parseMarkdownTablesWeb(doc.content);
+    if (tables.length === 0) return { headers: [], rows: [], sheets: [], activeSheet: null };
+    const wanted = (requestedSheet ?? '').trim().toLowerCase();
+    const chosen =
+      (wanted ? tables.find((tbl) => tbl.name.toLowerCase() === wanted) : undefined) ?? tables[0];
+    return {
+      headers: chosen.headers,
+      rows: chosen.rows,
+      sheets: tables.map((tbl) => tbl.name),
+      activeSheet: chosen.name,
+    };
+  }
+  if (web.isHtmlTablePathWeb(lower)) {
+    const parsed = web.parseHtmlTablesWeb(doc.content, requestedSheet);
+    const { headers, rows } = gridToTable(parsed.rows, options.hasHeader);
+    return {
+      headers,
+      rows,
+      sheets: parsed.sheetNames,
+      activeSheet: parsed.activeSheet || null,
+    };
+  }
+  if (lower.endsWith('.json')) {
+    const cmp = web.compareTableTextsWeb(doc.content, doc.content, 'json', options);
+    return {
+      headers: cmp.headers,
+      rows: cmp.rows.map((r) => r.cells.map((c) => c.left ?? '')),
+      sheets: [],
+      activeSheet: null,
+    };
+  }
+  const cmp = web.compareTableTextsWeb(
+    doc.content,
+    doc.content,
+    lower.endsWith('.tsv') ? 'tsv' : 'csv',
+    { ...options, sortBeforeCompare: false },
+  );
+  return {
+    headers: cmp.headers,
+    rows: cmp.rows.map((r) => r.cells.map((c) => c.left ?? '')),
+    sheets: [],
+    activeSheet: null,
+  };
+}
+
+export async function mergeTablesThreeWay(
+  basePath: string,
+  leftPath: string,
+  rightPath: string,
+  options: TableCompareOptions,
+  archivePassword?: string | null,
+): Promise<TableMergeResult> {
+  if (isTauriRuntime()) {
+    return invoke<TableMergeResult>('merge_tables_three_way_cmd', {
+      basePath,
+      leftPath,
+      rightPath,
+      options,
+      archivePassword: archivePassword ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const baseSheet = options.leftSheet ?? null;
+  const leftSheet = options.leftSheet ?? null;
+  const rightSheet = options.rightSheet ?? options.leftSheet ?? null;
+  const [baseTbl, leftTbl, rightTbl] = await Promise.all([
+    loadTableMatrixForMergeWeb(basePath, baseSheet, options, web),
+    loadTableMatrixForMergeWeb(leftPath, leftSheet, options, web),
+    loadTableMatrixForMergeWeb(rightPath, rightSheet, options, web),
+  ]);
+  const raw = web.mergeTablesThreeWayWeb(
+    { headers: baseTbl.headers, rows: baseTbl.rows },
+    { headers: leftTbl.headers, rows: leftTbl.rows },
+    { headers: rightTbl.headers, rows: rightTbl.rows },
+    {
+      keyColumns: options.keyColumns,
+      ignoreCase: options.ignoreCase,
+      ignoreWhitespace: options.ignoreWhitespace,
+      numericTolerance: options.numericTolerance ?? null,
+      ignoredColumns: options.ignoredColumns,
+      alignByHeader: options.alignByHeader,
+    },
+  );
+  const rows: TableMergeRow[] = raw.rows.map((r) => {
+    const includeInOutput = r.kind !== 'deletedLeft' && r.kind !== 'deletedRight';
+    const cells: TableMergeCell[] = r.cells.map((c) => ({
+      base: c.base,
+      left: c.left,
+      right: c.right,
+      merged: c.merged ?? '',
+      status: c.status,
+      conflict: c.conflict,
+    }));
+    const conflictCount = cells.filter((c) => c.conflict).length;
+    return {
+      rowIndex: r.rowIndex,
+      baseRowNo: r.baseRowNo,
+      leftRowNo: r.leftRowNo,
+      rightRowNo: r.rightRowNo,
+      keyLabel: r.keyLabel,
+      kind: r.kind,
+      conflictCount,
+      includeInOutput,
+      cells,
+    };
+  });
+  const mergedRows = rows
+    .filter((r) => r.includeInOutput)
+    .map((r) => r.cells.map((c) => c.merged));
+  const summary: TableMergeSummary = {
+    totalRows: raw.summary.totalRows,
+    equalRows: raw.summary.equalRows,
+    autoLeftRows: raw.summary.autoLeftRows,
+    autoRightRows: raw.summary.autoRightRows,
+    autoBothSameRows: raw.summary.autoBothSameRows,
+    addedLeftRows: raw.summary.addedLeftRows,
+    addedRightRows: raw.summary.addedRightRows,
+    deletedLeftRows: raw.summary.deletedLeftRows,
+    deletedRightRows: raw.summary.deletedRightRows,
+    conflictRows: raw.summary.conflictRows,
+    conflictCells: raw.summary.conflictCells,
+    outputRows: mergedRows.length,
+  };
+  return {
+    headers: raw.headers,
+    rows,
+    mergedRows,
+    summary,
+    baseSheets: baseTbl.sheets,
+    leftSheets: leftTbl.sheets,
+    rightSheets: rightTbl.sheets,
+    activeBaseSheet: baseTbl.activeSheet,
+    activeLeftSheet: leftTbl.activeSheet,
+    activeRightSheet: rightTbl.activeSheet,
+  };
+}
+
+export async function exportMergedTable(
+  outputPath: string,
+  headers: string[],
+  rows: string[][],
+  sheetName?: string | null,
+): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>('export_merged_table_cmd', {
+      outputPath,
+      headers,
+      rows,
+      sheetName: sheetName ?? null,
+    });
+  }
+  const lower = outputPath.trim().toLowerCase();
+  if (lower.endsWith('.xlsx')) {
+    throw new Error(
+      trIpc(
+        '将合并表格导出为 .xlsx 工作簿仅在桌面客户端中提供，请改选 .csv / .tsv / .json',
+        'Exporting merged tables to .xlsx requires the desktop client; choose .csv, .tsv, or .json instead',
+      ),
+    );
+  }
+  const web = await loadWebEngine();
+  let serialized: string;
+  let mime = 'text/csv';
+  if (lower.endsWith('.json')) {
+    serialized = web.serializeJsonTableWeb(headers, rows, 'objects');
+    mime = 'application/json';
+  } else if (lower.endsWith('.tsv')) {
+    serialized = serializeCsvTableWeb(headers, rows, '\t');
+    mime = 'text/tab-separated-values';
+  } else {
+    serialized = serializeCsvTableWeb(headers, rows, ',');
+  }
+  const cleanOut = outputPath.trim();
+  if (cleanOut.startsWith('demo://') || cleanOut.includes('/') || cleanOut.includes('\\')) {
+    await web.saveTextFileWeb(cleanOut, serialized, 'UTF-8', 'LF', false);
+  } else {
+    await web.downloadOrSaveReportWeb(cleanOut || 'merged.csv', serialized, mime);
+  }
+  return rows.length;
+}
+
+export async function exportImageDiffHtml(
+  result: ImageCompareResult,
+  metadata?: ImageMetadataCompare | null,
+  locale?: string | null,
+): Promise<string> {
+  const effectiveLocale = locale ?? localeTag();
+  if (isTauriRuntime()) {
+    return invoke<string>('export_image_diff_html_cmd', {
+      result,
+      metadata: metadata ?? null,
+      locale: effectiveLocale,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.exportImageDiffHtmlWeb(result, metadata ?? null, effectiveLocale);
+}
+
+export async function computeHexChecksums(
+  path: string,
+  startOffset = 0,
+  length?: number | null,
+  archivePassword?: string | null,
+): Promise<HexChecksumReport> {
+  if (isTauriRuntime()) {
+    return invoke<HexChecksumReport>('compute_hex_checksums_cmd', {
+      path,
+      startOffset,
+      length: length ?? null,
+      archivePassword: archivePassword ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const bytes = await web.readAnyBytesWeb(path);
+  return web.computeHexChecksumsWeb(bytes, startOffset, length ?? null, path);
+}
+
+export async function computeHexEntropyProfile(
+  leftPath: string,
+  rightPath: string,
+  numBins?: number | null,
+  archivePassword?: string | null,
+): Promise<HexEntropyProfile> {
+  if (isTauriRuntime()) {
+    return invoke<HexEntropyProfile>('compute_hex_entropy_cmd', {
+      leftPath,
+      rightPath,
+      numBins: numBins ?? null,
+      archivePassword: archivePassword ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const [leftBytes, rightBytes] = await Promise.all([
+    web.readAnyBytesWeb(leftPath),
+    web.readAnyBytesWeb(rightPath),
+  ]);
+  return web.computeHexEntropyProfileWeb(leftBytes, rightBytes, numBins ?? 64);
+}
+
+export async function extractAndCompareHexStrings(
+  leftPath: string,
+  rightPath: string,
+  minLen?: number | null,
+  includeUtf16le?: boolean | null,
+  maxItems?: number | null,
+  archivePassword?: string | null,
+): Promise<HexStringsCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<HexStringsCompareResult>('extract_hex_strings_cmd', {
+      leftPath,
+      rightPath,
+      minLen: minLen ?? null,
+      includeUtf16le: includeUtf16le ?? null,
+      maxItems: maxItems ?? null,
+      archivePassword: archivePassword ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const [leftBytes, rightBytes] = await Promise.all([
+    web.readAnyBytesWeb(leftPath),
+    web.readAnyBytesWeb(rightPath),
+  ]);
+  return web.extractAndCompareStringsWeb(
+    leftBytes,
+    rightBytes,
+    minLen ?? 4,
+    includeUtf16le ?? true,
+    maxItems ?? 2000,
+  );
+}
+
+// Complete standard IBM EBCDIC CP037 (USA/Canada) 256-byte lookup table
+const IPC_EBCDIC_CP037_TABLE: readonly string[] = [
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.', '.',
+  ' ', '\u00A0', 'â', 'ä', 'à', 'á', 'ã', 'å', 'ç', 'ñ', '¢', '.', '<', '(', '+', '|',
+  '&', 'é', 'ê', 'ë', 'è', 'í', 'î', 'ï', 'ì', 'ß', '!', '$', '*', ')', ';', '¬',
+  '-', '/', 'Â', 'Ä', 'À', 'Á', 'Ã', 'Å', 'Ç', 'Ñ', '¦', ',', '%', '_', '>', '?',
+  'ø', 'É', 'Ê', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', '`', ':', '#', '@', "'", '=', '"',
+  'Ø', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', '«', '»', 'ð', 'ý', 'þ', '±',
+  '°', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 'ª', 'º', 'æ', '¸', 'Æ', '¤',
+  'µ', '~', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '¡', '¿', 'Ð', 'Ý', 'Þ', '®',
+  '^', '£', '¥', '·', '©', '§', '¶', '¼', '½', '¾', '[', ']', '¯', '¨', '´', '×',
+  '{', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', '\u00AD', 'ô', 'ö', 'ò', 'ó', 'õ',
+  '}', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', '¹', 'û', 'ü', 'ù', 'ú', 'ÿ',
+  '\\', '÷', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '²', 'Ô', 'Ö', 'Ò', 'Ó', 'Õ',
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '³', 'Û', 'Ü', 'Ù', 'Ú', '.',
+];
+
+/**
+ * Decodes raw binary bytes synchronously as ASCII, UTF-8, UTF-16LE, GBK/GB18030, or
+ * IBM EBCDIC CP037 (matching the offline engine byte-for-byte with zero IPC overhead).
+ */
+export function decodeHexBytesAsText(
+  bytes: Uint8Array | number[],
+  encoding: HexTextEncoding,
+): string {
+  const buf = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  if (buf.length === 0) return '';
+  if (encoding === 'ascii') {
+    let out = '';
+    for (let i = 0; i < buf.length; i++) {
+      const b = buf[i];
+      out += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+    }
+    return out;
+  }
+  if (encoding === 'ebcdic') {
+    let out = '';
+    for (let i = 0; i < buf.length; i++) {
+      out += IPC_EBCDIC_CP037_TABLE[buf[i]] ?? '.';
+    }
+    return out;
+  }
+  if (encoding === 'utf16le') {
+    const evenLen = buf.length & ~1;
+    if (evenLen === 0) return '';
+    try {
+      return new TextDecoder('utf-16le', { fatal: false }).decode(buf.subarray(0, evenLen));
+    } catch {
+      let out = '';
+      for (let i = 0; i + 1 < evenLen; i += 2) {
+        out += String.fromCharCode(buf[i] | (buf[i + 1] << 8));
+      }
+      return out;
+    }
+  }
+  if (encoding === 'gbk') {
+    for (const label of ['gbk', 'gb18030']) {
+      try {
+        return new TextDecoder(label, { fatal: false }).decode(buf);
+      } catch {
+        // try next label
+      }
+    }
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(buf);
 }

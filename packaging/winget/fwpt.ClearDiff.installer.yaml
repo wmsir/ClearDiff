@@ -2,7 +2,7 @@
 # Replace InstallerSha256 values with the published SHA-256 digests from:
 # https://fwpt.cn/downloads/cleardiff/SHA256SUMS.txt
 PackageIdentifier: fwpt.ClearDiff
-PackageVersion: 1.10.0
+PackageVersion: 1.11.0
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.17763.0
@@ -24,29 +24,29 @@ FileExtensions:
   - cdsnap
   - cdlic
   - reg
-ReleaseDate: 2026-12-29
+ReleaseDate: 2026-12-31
 Installers:
   - Architecture: x64
     Scope: user
-    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_x64-setup.exe
+    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.11.0_x64-setup.exe
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     InstallerSwitches:
       Custom: /CURRENTUSER
   - Architecture: x64
     Scope: machine
-    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_x64-setup.exe
+    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.11.0_x64-setup.exe
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     InstallerSwitches:
       Custom: /ALLUSERS
   - Architecture: arm64
     Scope: user
-    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_arm64-setup.exe
+    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.11.0_arm64-setup.exe
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     InstallerSwitches:
       Custom: /CURRENTUSER
   - Architecture: arm64
     Scope: machine
-    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_arm64-setup.exe
+    InstallerUrl: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.11.0_arm64-setup.exe
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     InstallerSwitches:
       Custom: /ALLUSERS
