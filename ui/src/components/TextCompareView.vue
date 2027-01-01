@@ -9,6 +9,7 @@ import TextRulesPopover from './text/TextRulesPopover.vue';
 import MarkdownDiffPreview from './text/MarkdownDiffPreview.vue';
 import { localeTag, localizeDisplayText, t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
+import { clampPopoverToViewport } from '../utils/popoverPosition';
 import {
   applyLargeTextWindowEdits,
   compareSemanticCode,
@@ -5277,6 +5278,26 @@ function handleDocumentClick(ev: MouseEvent) {
     activePopover.value = null;
   }
 }
+
+watch(activePopover, (kind) => {
+  if (!kind) return;
+  const containerMap: Record<ToolbarPopoverKind, HTMLElement | null> = {
+    format: formatMenuRef.value,
+    bookmarks: bookmarksMenuRef.value,
+    fold: foldMenuRef.value,
+    macros: macrosMenuRef.value,
+    multicursor: multiCursorMenuRef.value,
+    replacements: replacementsMenuRef.value,
+    export: exportMenuRef.value,
+  };
+  void nextTick(() => {
+    const container = containerMap[kind];
+    const panel = container?.querySelector<HTMLElement>(
+      '.pro-popover, .format-menu, [role="region"], [role="menu"]',
+    );
+    clampPopoverToViewport(panel ?? null);
+  });
+});
 
 watch(
   scrollContainer,

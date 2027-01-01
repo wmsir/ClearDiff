@@ -26,6 +26,7 @@ import type {
   ThreeWayMergeResult,
 } from '../api/types';
 import { basename, countLines, detectLanguage, highlightCodeLine } from '../utils/format';
+import { clampPopoverToViewport } from '../utils/popoverPosition';
 import { appConfirm } from '../composables/useAppDialog';
 import {
   clearDraftSnapshot,
@@ -123,6 +124,13 @@ const showLineNums = computed(() => props.showLineNumbers !== false);
 // ---------- Tree-Aware Structured 3-Way Semantic Merge (v1.10) ----------
 const showStructuredPopover = ref(false);
 const structuredPopoverRef = ref<HTMLElement | null>(null);
+watch(showStructuredPopover, (isOpen) => {
+  if (!isOpen) return;
+  void nextTick(() => {
+    const panel = structuredPopoverRef.value?.querySelector<HTMLElement>('.tm-struct-popover') ?? null;
+    clampPopoverToViewport(panel);
+  });
+});
 const structuredFormat = ref<StructuredFormat>('auto');
 const structuredRunning = ref(false);
 const structuredResult = shallowRef<StructuredMergeResult | null>(null);

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { nextTick, ref, watch } from 'vue';
 import Icon from '../Icon.vue';
 import { tr } from '../../i18n';
+import { clampPopoverToViewport } from '../../utils/popoverPosition';
 import type {
   AlignmentOverrideRule,
   ArchiveCompareMode,
@@ -50,6 +51,16 @@ const emit = defineEmits<{
 
 const newAlignLeftPattern = ref('');
 const newAlignRightPattern = ref('');
+const popoverEl = ref<HTMLElement | null>(null);
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) return;
+    void nextTick(() => clampPopoverToViewport(popoverEl.value));
+  },
+  { immediate: true },
+);
 
 function onToggleNormalizeUnicode(ev: Event) {
   emit('update:normalizeUnicodeFilenames', (ev.target as HTMLInputElement).checked);
@@ -144,6 +155,7 @@ function submitAlignmentOverride() {
 
     <div
       v-if="open"
+      ref="popoverEl"
       class="fc-rules-popover"
       data-testid="fc-rules-popover"
       role="region"
