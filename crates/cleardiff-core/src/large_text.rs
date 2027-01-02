@@ -21,7 +21,10 @@ use crate::encoding::{
     decode_bytes, decode_bytes_probe, encode_text, is_probably_binary,
     trim_incomplete_trailing_utf8, LineEnding,
 };
-use crate::{clean_display_path, detect_language_from_path, validate_path, CoreError, CoreResult};
+use crate::{
+    clean_display_path, create_bak_backup_if_enabled, detect_language_from_path, resolve_user_path,
+    validate_path, CoreError, CoreResult,
+};
 
 pub const DEFAULT_CHUNK_LINES: usize = 2_000;
 pub const MIN_CHUNK_LINES: usize = 200;
@@ -40,6 +43,8 @@ const MAX_REGEX_PATTERN_LEN: usize = 1_024;
 const MAX_NFA_STATES: usize = 2_048;
 const MAX_QUANTIFIER_REPEAT: usize = 256;
 const MAX_WINDOW_MYERS_D: usize = 1_024;
+const MAX_INLINE_DIFF_CHARS: usize = 2_048;
+const MAX_INLINE_MYERS_D: usize = 256;
 
 static STREAM_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -139,6 +144,83 @@ pub struct LargeTextPatchSummary {
     pub windows_compared: usize,
     pub differing_windows: usize,
     pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeTextReplaceReport {
+    pub path: String,
+    pub query: String,
+    pub replacement: String,
+    pub replacements_made: usize,
+    pub lines_modified: usize,
+    pub lines_scanned: usize,
+    pub truncated: bool,
+    pub new_byte_size: u64,
+    pub backup_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeInlineSpan {
+    /// `"equal"`, `"delete"`, or `"insert"`.
+    pub kind: String,
+    pub text: String,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LargeThreeWayRowStatus {
+    Equal,
+    LeftChanged,
+    RightChanged,
+    BothSame,
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeThreeWayRow {
+    pub row_index: usize,
+    pub base_line_no: Option<usize>,
+    pub left_line_no: Option<usize>,
+    pub right_line_no: Option<usize>,
+    pub base_text: String,
+    pub left_text: String,
+    pub right_text: String,
+    pub status: LargeThreeWayRowStatus,
+    pub is_conflict: bool,
+    pub left_inline_spans: Vec<LargeInlineSpan>,
+    pub right_inline_spans: Vec<LargeInlineSpan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeTextThreeWayWindow {
+    pub base_meta: LargeTextFileMeta,
+    pub left_meta: LargeTextFileMeta,
+    pub right_meta: LargeTextFileMeta,
+    pub window_index: usize,
+    pub total_windows: usize,
+    pub lines_per_window: usize,
+    pub base_start_line: usize,
+    pub left_start_line: usize,
+    pub right_start_line: usize,
+    pub left_resync_delta: i64,
+    pub right_resync_delta: i64,
+    pub base_lines: Vec<String>,
+    pub left_lines: Vec<String>,
+    pub right_lines: Vec<String>,
+    pub rows: Vec<LargeThreeWayRow>,
+    pub conflict_count: usize,
+    pub left_change_count: usize,
+    pub right_change_count: usize,
+    pub both_same_count: usize,
+    pub has_more_base: bool,
+    pub has_more_left: bool,
+    pub has_more_right: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1573,23 +1655,34 @@ impl ThompsonRegex {
     /// Finds the leftmost match `(char_col, char_len)` in `line` in strictly `O(line.len() * states)` time.
     fn find_first_match(&self, line: &str) -> Option<(usize, usize)> {
         let chars: Vec<char> = line.chars().collect();
+        self.find_first_match_from(&chars, 0)
+    }
+
+    /// Finds the leftmost match `(char_col, char_len)` starting at or after `from_pos` in `chars`
+    /// while preserving true start-of-line (`^`) and end-of-line (`$`) anchor semantics.
+    fn find_first_match_from(&self, chars: &[char], from_pos: usize) -> Option<(usize, usize)> {
+        if from_pos > chars.len() {
+            return None;
+        }
         let n_states = self.states.len();
         let mut curr: Vec<Option<usize>> = vec![None; n_states];
         let mut next: Vec<Option<usize>> = vec![None; n_states];
         let mut stack: Vec<(usize, usize)> = Vec::with_capacity(32);
         let mut best: Option<(usize, usize)> = None;
 
-        for pos in 0..=chars.len() {
+        for pos in from_pos..=chars.len() {
             // Only seed new match starts if we haven't already found an earlier leftmost match.
             if best.is_none() {
-                self.expand_epsilon(self.start, pos, &chars, pos, &mut curr, &mut stack);
+                self.expand_epsilon(self.start, pos, chars, pos, &mut curr, &mut stack);
             }
 
             if let Some(start_pos) = curr[0] {
                 let len = pos.saturating_sub(start_pos);
                 let replace = match best {
                     None => true,
-                    Some((b_start, b_len)) => start_pos < b_start || (start_pos == b_start && len > b_len),
+                    Some((b_start, b_len)) => {
+                        start_pos < b_start || (start_pos == b_start && len > b_len)
+                    }
                 };
                 if replace {
                     best = Some((start_pos, len));
@@ -1628,7 +1721,7 @@ impl ThompsonRegex {
                     _ => None,
                 };
                 if let Some(target) = target_opt {
-                    self.expand_epsilon(target, start_pos, &chars, pos + 1, &mut next, &mut stack);
+                    self.expand_epsilon(target, start_pos, chars, pos + 1, &mut next, &mut stack);
                     any_active = true;
                 }
             }
@@ -1650,6 +1743,7 @@ enum LineMatcher {
     },
     LiteralCaseInsensitive {
         needle_lower: String,
+        needle_folded: Vec<char>,
         needle_chars: usize,
     },
     Regex(ThompsonRegex),
@@ -1671,9 +1765,11 @@ impl LineMatcher {
             })
         } else {
             let lowered = query.to_lowercase();
-            let needle_chars = lowered.chars().count();
+            let needle_folded: Vec<char> = query.chars().map(fold_char).collect();
+            let needle_chars = needle_folded.len();
             Ok(Self::LiteralCaseInsensitive {
                 needle_lower: lowered,
+                needle_folded,
                 needle_chars,
             })
         }
@@ -1692,6 +1788,7 @@ impl LineMatcher {
             Self::LiteralCaseInsensitive {
                 needle_lower,
                 needle_chars,
+                ..
             } => {
                 let lower_line = line.to_lowercase();
                 let byte_pos = lower_line.find(needle_lower.as_str())?;
@@ -1699,6 +1796,131 @@ impl LineMatcher {
                 Some((col, *needle_chars))
             }
             Self::Regex(re) => re.find_first_match(line),
+        }
+    }
+
+    /// Replaces up to `remaining_budget` non-overlapping occurrences in `line`.
+    /// Returns `(replaced_line, count_applied, has_more_matches_beyond_budget)`.
+    fn replace_in_line(
+        &self,
+        line: &str,
+        replacement: &str,
+        remaining_budget: usize,
+    ) -> (String, usize, bool) {
+        match self {
+            Self::LiteralExact { needle, .. } => {
+                if !line.contains(needle.as_str()) {
+                    return (String::new(), 0, false);
+                }
+                if remaining_budget == 0 {
+                    return (String::new(), 0, true);
+                }
+                let mut out = String::with_capacity(line.len());
+                let mut rest = line;
+                let mut count = 0usize;
+                let mut has_more = false;
+                while let Some(pos) = rest.find(needle.as_str()) {
+                    if count >= remaining_budget {
+                        has_more = true;
+                        break;
+                    }
+                    out.push_str(&rest[..pos]);
+                    out.push_str(replacement);
+                    rest = &rest[pos + needle.len()..];
+                    count += 1;
+                }
+                out.push_str(rest);
+                (out, count, has_more)
+            }
+            Self::LiteralCaseInsensitive { needle_folded, .. } => {
+                let n_len = needle_folded.len();
+                let indexed: Vec<(usize, char)> = line.char_indices().collect();
+                if indexed.len() < n_len || n_len == 0 {
+                    return (String::new(), 0, false);
+                }
+                let mut out = String::with_capacity(line.len());
+                let mut copy_byte = 0usize;
+                let mut i = 0usize;
+                let mut count = 0usize;
+                let mut has_more = false;
+                while i + n_len <= indexed.len() {
+                    let mut matched = true;
+                    for k in 0..n_len {
+                        if fold_char(indexed[i + k].1) != needle_folded[k] {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched {
+                        if count >= remaining_budget {
+                            has_more = true;
+                            break;
+                        }
+                        let start_byte = indexed[i].0;
+                        let end_byte = if i + n_len < indexed.len() {
+                            indexed[i + n_len].0
+                        } else {
+                            line.len()
+                        };
+                        out.push_str(&line[copy_byte..start_byte]);
+                        out.push_str(replacement);
+                        copy_byte = end_byte;
+                        i += n_len;
+                        count += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if count == 0 {
+                    return (String::new(), 0, has_more);
+                }
+                out.push_str(&line[copy_byte..]);
+                (out, count, has_more)
+            }
+            Self::Regex(re) => {
+                let chars: Vec<char> = line.chars().collect();
+                let Some(first) = re.find_first_match_from(&chars, 0) else {
+                    return (String::new(), 0, false);
+                };
+                if remaining_budget == 0 {
+                    return (String::new(), 0, true);
+                }
+                let mut out = String::with_capacity(line.len());
+                let mut copied_char = 0usize;
+                let mut next_match = Some(first);
+                let mut count = 0usize;
+                let mut has_more = false;
+
+                while let Some((m_start, m_len)) = next_match {
+                    if count >= remaining_budget {
+                        has_more = true;
+                        break;
+                    }
+                    for &ch in &chars[copied_char..m_start] {
+                        out.push(ch);
+                    }
+                    out.push_str(replacement);
+                    copied_char = m_start + m_len;
+                    count += 1;
+
+                    let search_from = if m_len == 0 {
+                        if copied_char >= chars.len() {
+                            break;
+                        }
+                        out.push(chars[copied_char]);
+                        copied_char += 1;
+                        copied_char
+                    } else {
+                        copied_char
+                    };
+                    next_match = re.find_first_match_from(&chars, search_from);
+                }
+
+                for &ch in &chars[copied_char..] {
+                    out.push(ch);
+                }
+                (out, count, has_more)
+            }
         }
     }
 }
@@ -2561,6 +2783,876 @@ fn export_large_text_patch_with_window_size(
     })
 }
 
+// ============================================================================
+// Streaming Large-Text Search-and-Replace (Atomic Rewrite + Optional .bak)
+// ============================================================================
+
+fn split_raw_line_and_eol(raw: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(body) = raw.strip_suffix(b"\r\n") {
+        (body, b"\r\n")
+    } else if let Some(body) = raw.strip_suffix(b"\n") {
+        (body, b"\n")
+    } else if let Some(body) = raw.strip_suffix(b"\r") {
+        (body, b"\r")
+    } else {
+        (raw, b"")
+    }
+}
+
+/// Streams a large text file line-by-line into a sibling temporary file, applying literal or
+/// ReDoS-safe regex search-and-replace up to `max_replacements` (`0` = unlimited), and atomically
+/// swaps the result into place with an optional `<filename>.bak` backup.
+pub fn replace_in_large_text_file(
+    path: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    is_regex: bool,
+    max_replacements: usize,
+    create_bak: bool,
+) -> CoreResult<LargeTextReplaceReport> {
+    let target = resolve_user_path(path)?;
+    if !target.is_file() {
+        return Err(CoreError::NotFound(clean_display_path(&target)));
+    }
+    let matcher = LineMatcher::build(query, case_sensitive, is_regex)?;
+    let budget = if max_replacements == 0 {
+        usize::MAX
+    } else {
+        max_replacements
+    };
+
+    let display = clean_display_path(&target);
+    let meta_fs = fs::metadata(&target)?;
+    let byte_size = meta_fs.len();
+    let mut src_file = File::open(&target)?;
+    let probe = read_probe_prefix(&mut src_file, byte_size)?;
+    let is_eof = probe.len() as u64 == byte_size;
+    let (_, detected_enc, has_bom, detected_eol) = decode_bytes_probe(&probe, is_eof, None);
+    let eol_label = match detected_eol {
+        LineEnding::CrLf => "CRLF",
+        LineEnding::Cr => "CR",
+        LineEnding::Lf | LineEnding::Mixed => "LF",
+    };
+    let bom = bom_bytes_for(&detected_enc, has_bom);
+
+    let (tmp_path, tmp_file) = allocate_sibling_temp_file(&target)?;
+    let stream_res = (|| -> CoreResult<(usize, usize, usize, bool)> {
+        src_file.seek(SeekFrom::Start(bom.len() as u64))?;
+        let mut reader = BufReader::with_capacity(256 * 1024, src_file);
+        let mut writer = BufWriter::with_capacity(256 * 1024, tmp_file);
+        if !bom.is_empty() {
+            writer.write_all(bom)?;
+        }
+
+        let mut line_buf = Vec::with_capacity(4096);
+        let mut replacements_made = 0usize;
+        let mut lines_modified = 0usize;
+        let mut lines_scanned = 0usize;
+        let mut truncated = false;
+
+        loop {
+            line_buf.clear();
+            let mut total_line_bytes = 0usize;
+            let mut exceeded_line_cap = false;
+            loop {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
+                    break;
+                }
+                let nl_pos = avail.iter().position(|&b| b == b'\n');
+                let take_len = nl_pos.map_or(avail.len(), |p| p + 1);
+                if !exceeded_line_cap && line_buf.len() + take_len <= MAX_SEARCH_LINE_BYTES {
+                    line_buf.extend_from_slice(&avail[..take_len]);
+                } else {
+                    if !exceeded_line_cap {
+                        // Flush already-buffered prefix of oversized line verbatim to avoid OOM or truncation.
+                        writer.write_all(&line_buf)?;
+                        line_buf.clear();
+                        exceeded_line_cap = true;
+                    }
+                    writer.write_all(&avail[..take_len])?;
+                }
+                reader.consume(take_len);
+                total_line_bytes += take_len;
+                if nl_pos.is_some() {
+                    break;
+                }
+            }
+            if total_line_bytes == 0 {
+                break;
+            }
+            lines_scanned += 1;
+
+            if exceeded_line_cap {
+                continue;
+            }
+
+            let remaining = budget.saturating_sub(replacements_made);
+            let (raw_body, raw_eol) = split_raw_line_and_eol(&line_buf);
+            let (decoded, _, _, _) = decode_bytes(raw_body, Some(&detected_enc));
+            let (replaced_text, count, has_more) =
+                matcher.replace_in_line(&decoded, replacement, remaining);
+
+            if has_more {
+                truncated = true;
+            }
+            if count > 0 {
+                replacements_made += count;
+                lines_modified += 1;
+                let encoded = encode_text(&replaced_text, &detected_enc, eol_label, false);
+                writer.write_all(&encoded)?;
+                writer.write_all(raw_eol)?;
+            } else {
+                writer.write_all(&line_buf)?;
+            }
+
+            // Fast-copy untouched suffix once cap is reached and truncation is already confirmed.
+            if replacements_made >= budget && truncated {
+                loop {
+                    let avail = reader.fill_buf()?;
+                    if avail.is_empty() {
+                        break;
+                    }
+                    let chunk_len = avail.len();
+                    writer.write_all(avail)?;
+                    reader.consume(chunk_len);
+                }
+                break;
+            }
+        }
+
+        writer.flush()?;
+        let inner = writer
+            .into_inner()
+            .map_err(|e| CoreError::Io(e.into_error()))?;
+        inner.sync_all()?;
+        Ok((replacements_made, lines_modified, lines_scanned, truncated))
+    })();
+
+    let (replacements_made, lines_modified, lines_scanned, truncated) = match stream_res {
+        Ok(stats) => stats,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    if replacements_made == 0 {
+        let _ = fs::remove_file(&tmp_path);
+        return Ok(LargeTextReplaceReport {
+            path: display,
+            query: query.to_string(),
+            replacement: replacement.to_string(),
+            replacements_made: 0,
+            lines_modified: 0,
+            lines_scanned,
+            truncated,
+            new_byte_size: byte_size,
+            backup_path: None,
+        });
+    }
+
+    let backup_path = match create_bak_backup_if_enabled(&target, create_bak) {
+        Ok(opt) => opt.map(|p| clean_display_path(&p)),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    finalize_atomic_replace(&tmp_path, &target)?;
+    invalidate_index_cache_for(&display);
+    let new_byte_size = fs::metadata(&target)?.len();
+
+    Ok(LargeTextReplaceReport {
+        path: display,
+        query: query.to_string(),
+        replacement: replacement.to_string(),
+        replacements_made,
+        lines_modified,
+        lines_scanned,
+        truncated,
+        new_byte_size,
+        backup_path,
+    })
+}
+
+// ============================================================================
+// Bounded Per-Line Intra-Line Char Diff Helper for Large-Text Windows
+// ============================================================================
+
+fn push_inline_span(spans: &mut Vec<LargeInlineSpan>, kind: &str, text: &str, start_char: usize, end_char: usize) {
+    if text.is_empty() || start_char >= end_char {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.kind == kind && last.end_char == start_char {
+            last.text.push_str(text);
+            last.end_char = end_char;
+            return;
+        }
+    }
+    spans.push(LargeInlineSpan {
+        kind: kind.to_string(),
+        text: text.to_string(),
+        start_char,
+        end_char,
+    });
+}
+
+/// Computes bounded character-level inline diff spans for a single pair of lines inside a
+/// large-text window. Guarantees O(min(N+M, bound)) worst-case runtime with clean fallback on
+/// minified or heavily rewritten lines while preserving exact 0-based char spans.
+pub fn compute_window_inline_char_diffs(
+    left: &str,
+    right: &str,
+) -> (Vec<LargeInlineSpan>, Vec<LargeInlineSpan>) {
+    let l_chars: Vec<char> = left.chars().collect();
+    let r_chars: Vec<char> = right.chars().collect();
+    if l_chars.is_empty() && r_chars.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if l_chars == r_chars {
+        let len = l_chars.len();
+        return (
+            vec![LargeInlineSpan {
+                kind: "equal".into(),
+                text: left.to_string(),
+                start_char: 0,
+                end_char: len,
+            }],
+            vec![LargeInlineSpan {
+                kind: "equal".into(),
+                text: right.to_string(),
+                start_char: 0,
+                end_char: len,
+            }],
+        );
+    }
+
+    let min_len = l_chars.len().min(r_chars.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && l_chars[prefix] == r_chars[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < min_len
+        && l_chars[l_chars.len() - 1 - suffix] == r_chars[r_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut left_spans: Vec<LargeInlineSpan> = Vec::new();
+    let mut right_spans: Vec<LargeInlineSpan> = Vec::new();
+
+    if prefix > 0 {
+        let p_str: String = l_chars[..prefix].iter().collect();
+        push_inline_span(&mut left_spans, "equal", &p_str, 0, prefix);
+        push_inline_span(&mut right_spans, "equal", &p_str, 0, prefix);
+    }
+
+    let mid_l = &l_chars[prefix..l_chars.len() - suffix];
+    let mid_r = &r_chars[prefix..r_chars.len() - suffix];
+    let n = mid_l.len();
+    let m = mid_r.len();
+
+    if n == 0 {
+        let ins: String = mid_r.iter().collect();
+        push_inline_span(&mut right_spans, "insert", &ins, prefix, prefix + m);
+    } else if m == 0 {
+        let del: String = mid_l.iter().collect();
+        push_inline_span(&mut left_spans, "delete", &del, prefix, prefix + n);
+    } else if n + m <= MAX_INLINE_DIFF_CHARS {
+        let max_d = (n + m).min(MAX_INLINE_MYERS_D);
+        let offset = max_d as isize;
+        let width = 2 * max_d + 1;
+        let mut v = vec![0isize; width];
+        let mut trace: Vec<Vec<isize>> = Vec::new();
+        let mut solved_d: Option<usize> = None;
+
+        'search: for d in 0..=max_d {
+            trace.push(v.clone());
+            let d_i = d as isize;
+            let mut k = -d_i;
+            while k <= d_i {
+                let idx = (k + offset) as usize;
+                let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
+                    v[idx + 1]
+                } else {
+                    v[idx - 1] + 1
+                };
+                let mut y = x - k;
+                while (x as usize) < n && (y as usize) < m && mid_l[x as usize] == mid_r[y as usize]
+                {
+                    x += 1;
+                    y += 1;
+                }
+                v[idx] = x;
+                if (x as usize) >= n && (y as usize) >= m {
+                    solved_d = Some(d);
+                    break 'search;
+                }
+                k += 2;
+            }
+        }
+
+        if let Some(final_d) = solved_d {
+            #[derive(Clone, Copy)]
+            enum CharOp {
+                Eq(usize, usize),
+                Del(usize),
+                Ins(usize),
+            }
+            let mut ops = Vec::with_capacity(n + m);
+            let mut x = n as isize;
+            let mut y = m as isize;
+            for d in (1..=final_d).rev() {
+                let prev_v = &trace[d];
+                let d_i = d as isize;
+                let k = x - y;
+                let idx = (k + offset) as usize;
+                let prev_k = if k == -d_i || (k != d_i && prev_v[idx - 1] < prev_v[idx + 1]) {
+                    k + 1
+                } else {
+                    k - 1
+                };
+                let prev_x = prev_v[(prev_k + offset) as usize];
+                let prev_y = prev_x - prev_k;
+
+                while x > prev_x && y > prev_y {
+                    x -= 1;
+                    y -= 1;
+                    ops.push(CharOp::Eq(x as usize, y as usize));
+                }
+                if x == prev_x {
+                    y -= 1;
+                    ops.push(CharOp::Ins(y as usize));
+                } else {
+                    x -= 1;
+                    ops.push(CharOp::Del(x as usize));
+                }
+            }
+            while x > 0 && y > 0 {
+                x -= 1;
+                y -= 1;
+                ops.push(CharOp::Eq(x as usize, y as usize));
+            }
+            ops.reverse();
+
+            let mut buf = [0u8; 4];
+            for op in ops {
+                match op {
+                    CharOp::Eq(li, ri) => {
+                        let s = mid_l[li].encode_utf8(&mut buf);
+                        push_inline_span(&mut left_spans, "equal", s, prefix + li, prefix + li + 1);
+                        push_inline_span(
+                            &mut right_spans,
+                            "equal",
+                            s,
+                            prefix + ri,
+                            prefix + ri + 1,
+                        );
+                    }
+                    CharOp::Del(li) => {
+                        let s = mid_l[li].encode_utf8(&mut buf);
+                        push_inline_span(
+                            &mut left_spans,
+                            "delete",
+                            s,
+                            prefix + li,
+                            prefix + li + 1,
+                        );
+                    }
+                    CharOp::Ins(ri) => {
+                        let s = mid_r[ri].encode_utf8(&mut buf);
+                        push_inline_span(
+                            &mut right_spans,
+                            "insert",
+                            s,
+                            prefix + ri,
+                            prefix + ri + 1,
+                        );
+                    }
+                }
+            }
+        } else {
+            let del: String = mid_l.iter().collect();
+            let ins: String = mid_r.iter().collect();
+            push_inline_span(&mut left_spans, "delete", &del, prefix, prefix + n);
+            push_inline_span(&mut right_spans, "insert", &ins, prefix, prefix + m);
+        }
+    } else {
+        let del: String = mid_l.iter().collect();
+        let ins: String = mid_r.iter().collect();
+        push_inline_span(&mut left_spans, "delete", &del, prefix, prefix + n);
+        push_inline_span(&mut right_spans, "insert", &ins, prefix, prefix + m);
+    }
+
+    if suffix > 0 {
+        let l_tail = l_chars.len() - suffix;
+        let r_tail = r_chars.len() - suffix;
+        let s_str: String = l_chars[l_tail..].iter().collect();
+        push_inline_span(&mut left_spans, "equal", &s_str, l_tail, l_chars.len());
+        push_inline_span(&mut right_spans, "equal", &s_str, r_tail, r_chars.len());
+    }
+
+    (left_spans, right_spans)
+}
+
+// ============================================================================
+// Streaming 3-Way Synchronized Window Inspection for >64 MB Files
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct ThreeWayWindowSpan {
+    base_start: usize,
+    base_end: usize,
+    left_start: usize,
+    left_end: usize,
+    right_start: usize,
+    right_end: usize,
+    left_delta: i64,
+    right_delta: i64,
+}
+
+fn vote_side_starts(
+    base_idx: &LargeTextFileIndex,
+    side_idx: &LargeTextFileIndex,
+    lines_per: usize,
+) -> Vec<usize> {
+    let mut base_counts: HashMap<u64, u8> = HashMap::with_capacity(base_idx.anchors.len());
+    for &(_, h) in &base_idx.anchors {
+        let c = base_counts.entry(h).or_insert(0);
+        *c = c.saturating_add(1);
+    }
+    let mut side_map: HashMap<u64, RightAnchorBucket> =
+        HashMap::with_capacity(side_idx.anchors.len());
+    for &(s_line, h) in &side_idx.anchors {
+        let bucket = side_map.entry(h).or_default();
+        if bucket.saturated {
+            continue;
+        }
+        if bucket.positions.len() >= MAX_ANCHOR_DUP {
+            bucket.positions.clear();
+            bucket.saturated = true;
+        } else {
+            bucket.positions.push(s_line);
+        }
+    }
+
+    let base_wins = base_idx.checkpoints.len().max(1);
+    let mut starts = vec![0usize; base_wins];
+    let mut prev_delta = 0i64;
+    for w in 1..base_wins {
+        let b_start = base_idx.checkpoint_lines[w];
+        let b_end = base_idx
+            .checkpoint_lines
+            .get(w + 1)
+            .copied()
+            .unwrap_or(base_idx.line_records);
+        let voted = vote_window_delta(
+            &base_idx.anchors,
+            &base_counts,
+            &side_map,
+            b_start,
+            b_end,
+            prev_delta,
+        )
+        .or_else(|| {
+            vote_window_delta(
+                &base_idx.anchors,
+                &base_counts,
+                &side_map,
+                b_start.saturating_sub(lines_per),
+                b_end.saturating_add(lines_per).min(base_idx.line_records),
+                prev_delta,
+            )
+        });
+        let chosen = voted.unwrap_or(prev_delta);
+        prev_delta = chosen;
+        let raw_s = (b_start as i64 + chosen).clamp(0, side_idx.line_records as i64) as usize;
+        starts[w] = raw_s.max(starts[w - 1]);
+    }
+    starts
+}
+
+fn compute_three_way_window_spans(
+    base_idx: &LargeTextFileIndex,
+    left_idx: &LargeTextFileIndex,
+    right_idx: &LargeTextFileIndex,
+    lines_per: usize,
+) -> Vec<ThreeWayWindowSpan> {
+    let base_wins = base_idx.checkpoints.len().max(1);
+    let l_starts = vote_side_starts(base_idx, left_idx, lines_per);
+    let r_starts = vote_side_starts(base_idx, right_idx, lines_per);
+    let max_side_span = lines_per.saturating_mul(2).max(1);
+
+    let mut spans = Vec::with_capacity(base_wins);
+    for w in 0..base_wins {
+        let b_start = base_idx
+            .checkpoint_lines
+            .get(w)
+            .copied()
+            .unwrap_or(base_idx.line_records);
+        let b_end = base_idx
+            .checkpoint_lines
+            .get(w + 1)
+            .copied()
+            .unwrap_or(base_idx.line_records);
+        let l_start = l_starts[w];
+        let l_next = if w + 1 < base_wins {
+            l_starts[w + 1]
+        } else {
+            left_idx.line_records
+        };
+        let r_start = r_starts[w];
+        let r_next = if w + 1 < base_wins {
+            r_starts[w + 1]
+        } else {
+            right_idx.line_records
+        };
+
+        let first_l_end = if l_next > l_start.saturating_add(max_side_span) {
+            l_start.saturating_add(lines_per).min(l_next)
+        } else {
+            l_next
+        };
+        let first_r_end = if r_next > r_start.saturating_add(max_side_span) {
+            r_start.saturating_add(lines_per).min(r_next)
+        } else {
+            r_next
+        };
+
+        spans.push(ThreeWayWindowSpan {
+            base_start: b_start,
+            base_end: b_end,
+            left_start: l_start,
+            left_end: first_l_end,
+            right_start: r_start,
+            right_end: first_r_end,
+            left_delta: l_start as i64 - b_start as i64,
+            right_delta: r_start as i64 - b_start as i64,
+        });
+
+        let mut l_cur = first_l_end;
+        let mut r_cur = first_r_end;
+        while l_cur < l_next || r_cur < r_next {
+            let l_chunk_end = l_cur.saturating_add(lines_per).min(l_next);
+            let r_chunk_end = r_cur.saturating_add(lines_per).min(r_next);
+            spans.push(ThreeWayWindowSpan {
+                base_start: b_end,
+                base_end: b_end,
+                left_start: l_cur,
+                left_end: l_chunk_end,
+                right_start: r_cur,
+                right_end: r_chunk_end,
+                left_delta: l_cur as i64 - b_end as i64,
+                right_delta: r_cur as i64 - b_end as i64,
+            });
+            l_cur = l_chunk_end;
+            r_cur = r_chunk_end;
+        }
+    }
+
+    if spans.is_empty() {
+        spans.push(ThreeWayWindowSpan {
+            base_start: 0,
+            base_end: 0,
+            left_start: 0,
+            left_end: 0,
+            right_start: 0,
+            right_end: 0,
+            left_delta: 0,
+            right_delta: 0,
+        });
+    }
+    spans
+}
+
+fn decode_window_lines(
+    file: &mut File,
+    idx: &LargeTextFileIndex,
+    start: usize,
+    end: usize,
+) -> CoreResult<Vec<String>> {
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let mut raw = Vec::new();
+    let capped = read_line_range_from_file(file, idx, start, end, &mut raw)?;
+    if capped {
+        trim_capped_bytes_for_encoding(&mut raw, &idx.meta.encoding);
+    }
+    let (mut content, _, _, _) = decode_bytes(&raw, Some(&idx.meta.encoding));
+    if content.ends_with('\n') {
+        content.pop();
+    }
+    Ok(content.split('\n').map(str::to_string).collect())
+}
+
+fn align_three_way_window_rows(
+    base_lines: &[String],
+    left_lines: &[String],
+    right_lines: &[String],
+    base_start_1: usize,
+    left_start_1: usize,
+    right_start_1: usize,
+) -> (Vec<LargeThreeWayRow>, usize, usize, usize, usize) {
+    let b_refs: Vec<&str> = base_lines.iter().map(String::as_str).collect();
+    let l_refs: Vec<&str> = left_lines.iter().map(String::as_str).collect();
+    let r_refs: Vec<&str> = right_lines.iter().map(String::as_str).collect();
+
+    let ops_bl = diff_window_lines_myers(&b_refs, &l_refs);
+    let ops_br = diff_window_lines_myers(&b_refs, &r_refs);
+
+    let b_len = base_lines.len();
+    let mut left_match: Vec<Option<usize>> = vec![None; b_len];
+    let mut right_match: Vec<Option<usize>> = vec![None; b_len];
+    for &op in &ops_bl {
+        if let WindowEditOp::Equal(bi, li) = op {
+            left_match[bi] = Some(li);
+        }
+    }
+    for &op in &ops_br {
+        if let WindowEditOp::Equal(bi, ri) = op {
+            right_match[bi] = Some(ri);
+        }
+    }
+
+    let mut rows: Vec<LargeThreeWayRow> = Vec::with_capacity(b_len.max(left_lines.len()).max(right_lines.len()));
+    let mut conflict_count = 0usize;
+    let mut left_change_count = 0usize;
+    let mut right_change_count = 0usize;
+    let mut both_same_count = 0usize;
+
+    let mut b_cur = 0usize;
+    let mut l_cur = 0usize;
+    let mut r_cur = 0usize;
+
+    let emit_hunk = |rows: &mut Vec<LargeThreeWayRow>,
+                     conflict_count: &mut usize,
+                     left_change_count: &mut usize,
+                     right_change_count: &mut usize,
+                     both_same_count: &mut usize,
+                     b_range: std::ops::Range<usize>,
+                     l_range: std::ops::Range<usize>,
+                     r_range: std::ops::Range<usize>| {
+        let b_slice = &base_lines[b_range.clone()];
+        let l_slice = &left_lines[l_range.clone()];
+        let r_slice = &right_lines[r_range.clone()];
+        let max_len = b_slice.len().max(l_slice.len()).max(r_slice.len());
+        if max_len == 0 {
+            return;
+        }
+        let l_changed = l_slice != b_slice;
+        let r_changed = r_slice != b_slice;
+        let status = match (l_changed, r_changed) {
+            (false, false) => LargeThreeWayRowStatus::Equal,
+            (true, false) => LargeThreeWayRowStatus::LeftChanged,
+            (false, true) => LargeThreeWayRowStatus::RightChanged,
+            (true, true) if l_slice == r_slice => LargeThreeWayRowStatus::BothSame,
+            (true, true) => LargeThreeWayRowStatus::Conflict,
+        };
+        let is_conflict = status == LargeThreeWayRowStatus::Conflict;
+
+        for k in 0..max_len {
+            let base_line_no = (k < b_slice.len()).then_some(base_start_1 + b_range.start + k);
+            let left_line_no = (k < l_slice.len()).then_some(left_start_1 + l_range.start + k);
+            let right_line_no = (k < r_slice.len()).then_some(right_start_1 + r_range.start + k);
+            let base_text = b_slice.get(k).cloned().unwrap_or_default();
+            let left_text = l_slice.get(k).cloned().unwrap_or_default();
+            let right_text = r_slice.get(k).cloned().unwrap_or_default();
+
+            let (left_inline_spans, right_inline_spans) = match status {
+                LargeThreeWayRowStatus::Equal => (Vec::new(), Vec::new()),
+                LargeThreeWayRowStatus::Conflict => {
+                    compute_window_inline_char_diffs(&left_text, &right_text)
+                }
+                LargeThreeWayRowStatus::LeftChanged => {
+                    let (_, l_spans) = compute_window_inline_char_diffs(&base_text, &left_text);
+                    (l_spans, Vec::new())
+                }
+                LargeThreeWayRowStatus::RightChanged => {
+                    let (_, r_spans) = compute_window_inline_char_diffs(&base_text, &right_text);
+                    (Vec::new(), r_spans)
+                }
+                LargeThreeWayRowStatus::BothSame => {
+                    let (_, l_spans) = compute_window_inline_char_diffs(&base_text, &left_text);
+                    let r_spans = l_spans.clone();
+                    (l_spans, r_spans)
+                }
+            };
+
+            match status {
+                LargeThreeWayRowStatus::Equal => {}
+                LargeThreeWayRowStatus::LeftChanged => *left_change_count += 1,
+                LargeThreeWayRowStatus::RightChanged => *right_change_count += 1,
+                LargeThreeWayRowStatus::BothSame => *both_same_count += 1,
+                LargeThreeWayRowStatus::Conflict => *conflict_count += 1,
+            }
+
+            let row_index = rows.len();
+            rows.push(LargeThreeWayRow {
+                row_index,
+                base_line_no,
+                left_line_no,
+                right_line_no,
+                base_text,
+                left_text,
+                right_text,
+                status,
+                is_conflict,
+                left_inline_spans,
+                right_inline_spans,
+            });
+        }
+    };
+
+    // Walk synchronized 3-way anchor points where base[bi] matched both left[li] and right[ri].
+    for bi in 0..b_len {
+        if let (Some(li), Some(ri)) = (left_match[bi], right_match[bi]) {
+            if li >= l_cur && ri >= r_cur {
+                if bi > b_cur || li > l_cur || ri > r_cur {
+                    emit_hunk(
+                        &mut rows,
+                        &mut conflict_count,
+                        &mut left_change_count,
+                        &mut right_change_count,
+                        &mut both_same_count,
+                        b_cur..bi,
+                        l_cur..li,
+                        r_cur..ri,
+                    );
+                }
+                let row_index = rows.len();
+                let text = base_lines[bi].clone();
+                rows.push(LargeThreeWayRow {
+                    row_index,
+                    base_line_no: Some(base_start_1 + bi),
+                    left_line_no: Some(left_start_1 + li),
+                    right_line_no: Some(right_start_1 + ri),
+                    base_text: text.clone(),
+                    left_text: text.clone(),
+                    right_text: text,
+                    status: LargeThreeWayRowStatus::Equal,
+                    is_conflict: false,
+                    left_inline_spans: Vec::new(),
+                    right_inline_spans: Vec::new(),
+                });
+                b_cur = bi + 1;
+                l_cur = li + 1;
+                r_cur = ri + 1;
+            }
+        }
+    }
+
+    if b_cur < b_len || l_cur < left_lines.len() || r_cur < right_lines.len() {
+        emit_hunk(
+            &mut rows,
+            &mut conflict_count,
+            &mut left_change_count,
+            &mut right_change_count,
+            &mut both_same_count,
+            b_cur..b_len,
+            l_cur..left_lines.len(),
+            r_cur..right_lines.len(),
+        );
+    }
+
+    (
+        rows,
+        conflict_count,
+        left_change_count,
+        right_change_count,
+        both_same_count,
+    )
+}
+
+/// Reads a single anchor-synchronized 3-way inspection window across `base`, `left`, and `right`
+/// large text files (>64 MB up to multi-GB) in O(window_size) RAM, returning aligned rows,
+/// per-row conflict markers, and bounded inline char diff spans.
+pub fn read_large_text_three_way_window(
+    base_path: &str,
+    left_path: &str,
+    right_path: &str,
+    window_index: usize,
+    window_lines: usize,
+) -> CoreResult<LargeTextThreeWayWindow> {
+    let base_pb = resolve_user_path(base_path)?;
+    let left_pb = resolve_user_path(left_path)?;
+    let right_pb = resolve_user_path(right_path)?;
+    let lines_per = window_lines.clamp(MIN_CHUNK_LINES, MAX_CHUNK_LINES);
+
+    let (base_res, left_res, right_res) = std::thread::scope(|s| {
+        let bh = s.spawn(|| build_or_get_index(&base_pb, lines_per, None));
+        let lh = s.spawn(|| build_or_get_index(&left_pb, lines_per, None));
+        let r = build_or_get_index(&right_pb, lines_per, None);
+        let b = bh
+            .join()
+            .unwrap_or_else(|_| Err(CoreError::Internal("大文本三向索引线程异常".into())));
+        let l = lh
+            .join()
+            .unwrap_or_else(|_| Err(CoreError::Internal("大文本三向索引线程异常".into())));
+        (b, l, r)
+    });
+    let base_idx = base_res?;
+    let left_idx = left_res?;
+    let right_idx = right_res?;
+
+    let spans = compute_three_way_window_spans(&base_idx, &left_idx, &right_idx, lines_per);
+    let total_windows = spans.len().max(1);
+    let clamped_idx = window_index.min(total_windows - 1);
+    let span = spans[clamped_idx];
+
+    let mut bf = File::open(&base_pb)?;
+    let mut lf = File::open(&left_pb)?;
+    let mut rf = File::open(&right_pb)?;
+
+    let base_lines = decode_window_lines(&mut bf, &base_idx, span.base_start, span.base_end)?;
+    let left_lines = decode_window_lines(&mut lf, &left_idx, span.left_start, span.left_end)?;
+    let right_lines = decode_window_lines(&mut rf, &right_idx, span.right_start, span.right_end)?;
+
+    let base_start_line = span.base_start + 1;
+    let left_start_line = span.left_start + 1;
+    let right_start_line = span.right_start + 1;
+
+    let (rows, conflict_count, left_change_count, right_change_count, both_same_count) =
+        align_three_way_window_rows(
+            &base_lines,
+            &left_lines,
+            &right_lines,
+            base_start_line,
+            left_start_line,
+            right_start_line,
+        );
+
+    Ok(LargeTextThreeWayWindow {
+        base_meta: base_idx.meta,
+        left_meta: left_idx.meta,
+        right_meta: right_idx.meta,
+        window_index: clamped_idx,
+        total_windows,
+        lines_per_window: lines_per,
+        base_start_line,
+        left_start_line,
+        right_start_line,
+        left_resync_delta: span.left_delta,
+        right_resync_delta: span.right_delta,
+        base_lines,
+        left_lines,
+        right_lines,
+        rows,
+        conflict_count,
+        left_change_count,
+        right_change_count,
+        both_same_count,
+        has_more_base: span.base_end < base_idx.line_records,
+        has_more_left: span.left_end < left_idx.line_records,
+        has_more_right: span.right_end < right_idx.line_records,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2813,6 +3905,220 @@ mod tests {
         assert_eq!(lines[345], "# inserted-2");
         assert!(lines[346].contains("code=E0345"));
         assert!(lines[500].contains("OK0499"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_replace_handles_literal_regex_caps_bom_crlf_and_bak() {
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff-replace-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.log");
+
+        // Write UTF-8 BOM + CRLF file with multiple hits per line.
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(b"host=alpha.old backup=alpha.old\r\n");
+        raw.extend_from_slice(b"host=BETA.OLD\r\n");
+        raw.extend_from_slice(b"host=gamma.old\r\n");
+        fs::write(&path, &raw).unwrap();
+
+        // Case-insensitive literal replace capped at 3 replacements with `.bak` enabled.
+        let rep = replace_in_large_text_file(
+            path.to_str().unwrap(),
+            ".old",
+            ".new",
+            false,
+            false,
+            3,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements_made, 3);
+        assert_eq!(rep.lines_modified, 2);
+        assert!(rep.truncated);
+        let bak_path = rep.backup_path.expect("expected .bak path");
+        assert_eq!(fs::read(&bak_path).unwrap(), raw);
+
+        let after = fs::read(&path).unwrap();
+        assert!(after.starts_with(&[0xEF, 0xBB, 0xBF]), "BOM must be preserved");
+        let after_str = std::str::from_utf8(&after[3..]).unwrap();
+        assert_eq!(
+            after_str,
+            "host=alpha.new backup=alpha.new\r\nhost=BETA.new\r\nhost=gamma.old\r\n"
+        );
+
+        // Regex replace on remaining `.old` and `host=` without `.bak`.
+        let rx_rep = replace_in_large_text_file(
+            path.to_str().unwrap(),
+            r"[a-z]+\.old",
+            "delta.v2",
+            true,
+            true,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rx_rep.replacements_made, 1);
+        assert!(!rx_rep.truncated);
+        assert!(rx_rep.backup_path.is_none());
+        let after2 = fs::read_to_string(&path).unwrap();
+        assert!(after2.contains("host=delta.v2\r\n"));
+
+        // Zero-match replace leaves file untouched and skips backup.
+        let noop = replace_in_large_text_file(
+            path.to_str().unwrap(),
+            "DOES_NOT_EXIST",
+            "X",
+            true,
+            false,
+            10,
+            true,
+        )
+        .unwrap();
+        assert_eq!(noop.replacements_made, 0);
+        assert!(noop.backup_path.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_char_diffs_produce_exact_lossless_spans_and_bound_huge_lines() {
+        let (l_same, r_same) = compute_window_inline_char_diffs("hello", "hello");
+        assert_eq!(l_same.len(), 1);
+        assert_eq!(l_same[0].kind, "equal");
+        assert_eq!(l_same, r_same);
+
+        let (ls, rs) = compute_window_inline_char_diffs("付款期限：30工作日", "付款期限：15自然日");
+        let recon_l: String = ls.iter().map(|s| s.text.as_str()).collect();
+        let recon_r: String = rs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(recon_l, "付款期限：30工作日");
+        assert_eq!(recon_r, "付款期限：15自然日");
+        assert!(ls.iter().any(|s| s.kind == "delete" && s.text.contains("30")));
+        assert!(rs.iter().any(|s| s.kind == "insert" && s.text.contains("15")));
+        assert_eq!(ls.last().unwrap().end_char, "付款期限：30工作日".chars().count());
+        assert_eq!(rs.last().unwrap().end_char, "付款期限：15自然日".chars().count());
+
+        // Oversized line falls back cleanly in linear time without OOM or panic.
+        let big_l = format!("PREFIX_{}_SUFFIX", "A".repeat(4_000));
+        let big_r = format!("PREFIX_{}_SUFFIX", "B".repeat(4_000));
+        let (bl, br) = compute_window_inline_char_diffs(&big_l, &big_r);
+        assert_eq!(bl.len(), 3);
+        assert_eq!(br.len(), 3);
+        assert_eq!(bl[0].text, "PREFIX_");
+        assert_eq!(bl[1].kind, "delete");
+        assert_eq!(br[1].kind, "insert");
+        assert_eq!(bl[2].text, "_SUFFIX");
+    }
+
+    #[test]
+    fn three_way_large_window_synchronizes_anchors_and_marks_conflicts() {
+        let dir = std::env::temp_dir().join(format!("cleardiff-3way-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bp = dir.join("base.log");
+        let lp = dir.join("left.log");
+        let rp = dir.join("right.log");
+
+        // Build 600 lines across 3 windows (200 lines/window):
+        // - Window 0:
+        //   - line 5: Left inserts 10 extra lines (tests sparse-anchor resync in Window 1 & 2!)
+        //   - line 20: Left-only change
+        //   - line 30: Right-only change
+        //   - line 40: Both make identical change (BothSame)
+        //   - line 50: Left & Right make conflicting changes (Conflict!)
+        // - Window 2 (line 520): Conflicting change in later re-synced window
+        {
+            let mut bf = File::create(&bp).unwrap();
+            let mut lf = File::create(&lp).unwrap();
+            let mut rf = File::create(&rp).unwrap();
+            for i in 1..=600 {
+                let base_line = format!("2027-01-02 REC-{i:04} shard-{} ok", i * 13);
+                writeln!(bf, "{base_line}").unwrap();
+
+                if i == 5 {
+                    for ins in 1..=10 {
+                        writeln!(lf, "2027-01-02 LEFT-INSERT-{ins:02}").unwrap();
+                    }
+                }
+
+                match i {
+                    20 => {
+                        writeln!(lf, "2027-01-02 REC-0020 shard-260 LEFT-ONLY").unwrap();
+                        writeln!(rf, "{base_line}").unwrap();
+                    }
+                    30 => {
+                        writeln!(lf, "{base_line}").unwrap();
+                        writeln!(rf, "2027-01-02 REC-0030 shard-390 RIGHT-ONLY").unwrap();
+                    }
+                    40 => {
+                        writeln!(lf, "2027-01-02 REC-0040 shard-520 SAME-FIX").unwrap();
+                        writeln!(rf, "2027-01-02 REC-0040 shard-520 SAME-FIX").unwrap();
+                    }
+                    50 => {
+                        writeln!(lf, "2027-01-02 REC-0050 shard-650 LEFT-CONFLICT").unwrap();
+                        writeln!(rf, "2027-01-02 REC-0050 shard-650 RIGHT-CONFLICT").unwrap();
+                    }
+                    520 => {
+                        writeln!(lf, "2027-01-02 REC-0520 shard-6760 LEFT-WIN2").unwrap();
+                        writeln!(rf, "2027-01-02 REC-0520 shard-6760 RIGHT-WIN2").unwrap();
+                    }
+                    _ => {
+                        writeln!(lf, "{base_line}").unwrap();
+                        writeln!(rf, "{base_line}").unwrap();
+                    }
+                }
+            }
+        }
+
+        let w0 = read_large_text_three_way_window(
+            bp.to_str().unwrap(),
+            lp.to_str().unwrap(),
+            rp.to_str().unwrap(),
+            0,
+            200,
+        )
+        .unwrap();
+        assert_eq!(w0.total_windows, 3);
+        assert_eq!(w0.conflict_count, 1);
+        assert!(w0.left_change_count >= 11);
+        assert_eq!(w0.right_change_count, 1);
+        assert_eq!(w0.both_same_count, 1);
+        let c_row = w0.rows.iter().find(|r| r.is_conflict).expect("expected conflict row");
+        assert_eq!(c_row.base_line_no, Some(50));
+        assert_eq!(c_row.status, LargeThreeWayRowStatus::Conflict);
+        assert!(c_row.left_text.contains("LEFT-CONFLICT"));
+        assert!(c_row.right_text.contains("RIGHT-CONFLICT"));
+        assert!(!c_row.left_inline_spans.is_empty());
+        assert!(!c_row.right_inline_spans.is_empty());
+
+        // Window 1 must resync Left by +10 lines and have ZERO conflicts / changes!
+        let w1 = read_large_text_three_way_window(
+            bp.to_str().unwrap(),
+            lp.to_str().unwrap(),
+            rp.to_str().unwrap(),
+            1,
+            200,
+        )
+        .unwrap();
+        assert_eq!(w1.left_resync_delta, 10);
+        assert_eq!(w1.right_resync_delta, 0);
+        assert_eq!(w1.conflict_count, 0);
+        assert_eq!(w1.left_change_count, 0);
+        assert_eq!(w1.right_change_count, 0);
+
+        // Window 2 must stay resynced and detect the exact single conflict on base line 520!
+        let w2 = read_large_text_three_way_window(
+            bp.to_str().unwrap(),
+            lp.to_str().unwrap(),
+            rp.to_str().unwrap(),
+            2,
+            200,
+        )
+        .unwrap();
+        assert_eq!(w2.left_resync_delta, 10);
+        assert_eq!(w2.conflict_count, 1);
+        let c2 = w2.rows.iter().find(|r| r.is_conflict).unwrap();
+        assert_eq!(c2.base_line_no, Some(520));
 
         let _ = fs::remove_dir_all(&dir);
     }

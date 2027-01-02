@@ -1,29 +1,35 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
+import AudioWaveformPane from './media/AudioWaveformPane.vue';
 import { activeLocale, localeTag, t, tr } from '../i18n';
 import {
   autoAlignImages,
   compareImageMetadata,
   compareImagesEx,
+  composeThreeWayImageMerge,
   exportImageDiffHtml,
   pickFile,
   saveBinaryDataUrl,
   saveExportReport,
+  saveFileDialog,
 } from '../api/ipc';
 import type {
   ColorReplacementPair,
   DiffBoundingBox,
   ExifTagDto,
   ImageCompareResult,
+  ImageCompositeRegion,
   ImageDiffMode,
   ImageMetaDto,
   ImageMetadataCompare,
   ImageMetadataDto,
+  ImageRoiRect,
   MetadataRow,
 } from '../api/types';
 import { formatBytes } from '../utils/format';
+import { clampPopoverToViewport } from '../utils/popoverPosition';
 import {
   computeRgbHistogram,
   computeSsimPsnr,
@@ -138,6 +144,69 @@ const threeWayPairCache = shallowRef<Partial<Record<ThreeWayPair, CachedPairComp
 const exportingHtml = ref(false);
 const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
 
+const IMAGE_FILE_EXTENSIONS = [
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'bmp',
+  'ico',
+  'tif',
+  'tiff',
+  'svg',
+  'psd',
+  'heic',
+  'heif',
+  'avif',
+];
+const AUDIO_FILE_EXTENSIONS = ['wav', 'aiff', 'aif', 'mp3', 'flac', 'm4a', 'ogg', 'aac', 'opus'];
+
+function isAudioPath(p: string): boolean {
+  return /\.(?:wav|aiff|aif|mp3|flac|m4a|ogg|aac|opus)$/i.test((p || '').trim());
+}
+
+const audioWaveformMode = ref<boolean>(isAudioPath(props.leftPath) || isAudioPath(props.rightPath));
+const audioRefreshNonce = ref(0);
+
+// ROI Crop Compare state
+const roiModeOpen = ref(false);
+const roiDragSelect = ref(false);
+const useRightRoi = ref(false);
+const roiDraft = ref<{ x: number; y: number; width: number; height: number }>({ x: 0, y: 0, width: 0, height: 0 });
+const rightRoiDraft = ref<{ x: number; y: number; width: number; height: number }>({ x: 0, y: 0, width: 0, height: 0 });
+const appliedRoi = ref<ImageRoiRect | null>(null);
+const appliedRightRoi = ref<ImageRoiRect | null>(null);
+const roiDragState = ref<{
+  pane: PaneKind;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+} | null>(null);
+
+// Pixel Measurement Ruler state
+const rulerEnabled = ref(false);
+const rulerStart = ref<{ x: number; y: number } | null>(null);
+const rulerEnd = ref<{ x: number; y: number } | null>(null);
+
+// 3-Way Composite Export Modal state
+const composeModalTitleId = useId();
+const showComposeModal = ref(false);
+const composeDefaultSource = ref<'base' | 'left' | 'right'>('base');
+const composeRegions = ref<ImageCompositeRegion[]>([]);
+const composeNewRegion = ref<{ x: number; y: number; width: number; height: number; source: 'base' | 'left' | 'right' }>({
+  x: 0,
+  y: 0,
+  width: 64,
+  height: 64,
+  source: 'left',
+});
+const composeExporting = ref(false);
+
+const replacePopoverRef = ref<HTMLElement | null>(null);
+
 function pairPathsFor(pair: ThreeWayPair): [string, string] {
   const b = basePathIn.value.trim();
   const l = leftPathIn.value.trim();
@@ -167,6 +236,8 @@ function pairCacheOptionsSig(): string {
     diffMode.value,
     activeFrameIndex.value,
     replacedColors.value,
+    appliedRoi.value,
+    appliedRightRoi.value,
   ]);
 }
 
@@ -347,6 +418,293 @@ const replacedColors = ref<ColorReplacementPair[]>([]);
 const newReplaceLeftHex = ref('#ffffff');
 const newReplaceRightHex = ref('#f5f5f5');
 const newReplaceTol = ref(12);
+
+watch(showReplacedColors, (open) => {
+  if (!open) return;
+  void nextTick(() => clampPopoverToViewport(replacePopoverRef.value));
+});
+
+// ICC Profile & Bit-Depth metadata helpers
+const bitDepthBadgeInfo = computed<{ label: string; differs: boolean } | null>(() => {
+  const res = result.value;
+  if (!res) return null;
+  const lb = res.left.bitDepth ?? null;
+  const rb = res.right.bitDepth ?? null;
+  if (lb == null && rb == null) return null;
+  if (lb != null && rb != null && lb !== rb) {
+    return { label: `L:${lb}-bit / R:${rb}-bit`, differs: true };
+  }
+  const v = lb ?? rb;
+  return { label: `${v}-bit`, differs: false };
+});
+
+const iccProfileBadgeInfo = computed<{ label: string; title: string; differs: boolean } | null>(() => {
+  const res = result.value;
+  if (!res) return null;
+  const li = (res.left.iccProfile ?? '').trim();
+  const ri = (res.right.iccProfile ?? '').trim();
+  if (!li && !ri) return null;
+  if (li && ri && li === ri) {
+    return { label: `ICC: ${li}`, title: li, differs: false };
+  }
+  const label = `ICC: L:${li || '—'} / R:${ri || '—'}`;
+  return { label, title: label, differs: true };
+});
+
+// ROI Crop Compare helpers
+const hasActiveRoi = computed<boolean>(() => Boolean(appliedRoi.value || appliedRightRoi.value));
+
+function normalizeRoiRect(r: { x: number; y: number; width: number; height: number }): ImageRoiRect | null {
+  const x = Math.max(0, Math.round(Number(r.x) || 0));
+  const y = Math.max(0, Math.round(Number(r.y) || 0));
+  const width = Math.round(Number(r.width) || 0);
+  const height = Math.round(Number(r.height) || 0);
+  if (width <= 0 || height <= 0) return null;
+  return { x, y, width, height };
+}
+
+const activeRoiDraftRect = computed<ImageRoiRect | null>(() => {
+  if (roiDragState.value) {
+    const d = roiDragState.value;
+    const x = Math.max(0, Math.floor(Math.min(d.startX, d.curX)));
+    const y = Math.max(0, Math.floor(Math.min(d.startY, d.curY)));
+    const x2 = Math.min(stageW.value, Math.ceil(Math.max(d.startX, d.curX)));
+    const y2 = Math.min(stageH.value, Math.ceil(Math.max(d.startY, d.curY)));
+    if (x2 > x && y2 > y) {
+      return { x, y, width: x2 - x, height: y2 - y };
+    }
+    return null;
+  }
+  if (!roiModeOpen.value || appliedRoi.value) return null;
+  return normalizeRoiRect(roiDraft.value);
+});
+
+const activeRightRoiDraftRect = computed<ImageRoiRect | null>(() => {
+  if (roiDragState.value && useRightRoi.value && roiDragState.value.pane === 'right') {
+    return activeRoiDraftRect.value;
+  }
+  if (!roiModeOpen.value || !useRightRoi.value || appliedRightRoi.value) return null;
+  return normalizeRoiRect(rightRoiDraft.value);
+});
+
+function toggleRoiMode() {
+  const next = !roiModeOpen.value;
+  roiModeOpen.value = next;
+  if (next) {
+    roiDragSelect.value = true;
+    rulerEnabled.value = false;
+    if (result.value && roiDraft.value.width <= 0 && roiDraft.value.height <= 0) {
+      const defW = Math.max(1, Math.round(result.value.left.width / 2));
+      const defH = Math.max(1, Math.round(result.value.left.height / 2));
+      roiDraft.value = {
+        x: Math.max(0, Math.round((result.value.left.width - defW) / 2)),
+        y: Math.max(0, Math.round((result.value.left.height - defH) / 2)),
+        width: defW,
+        height: defH,
+      };
+    }
+  } else {
+    roiDragSelect.value = false;
+    roiDragState.value = null;
+  }
+}
+
+function toggleRoiDragSelect() {
+  roiDragSelect.value = !roiDragSelect.value;
+  if (roiDragSelect.value) {
+    rulerEnabled.value = false;
+  } else {
+    roiDragState.value = null;
+  }
+}
+
+function applyRoiCompare() {
+  const main = normalizeRoiRect(roiDraft.value);
+  if (!main) {
+    emit('notify', tr('请输入有效的 ROI 宽高（必须大于 0）', 'Please enter a valid ROI width and height (> 0)'), 'info');
+    return;
+  }
+  appliedRoi.value = main;
+  appliedRightRoi.value = useRightRoi.value ? normalizeRoiRect(rightRoiDraft.value) : null;
+  roiDragState.value = null;
+  threeWayPairCache.value = {};
+  if (canRunCompare.value) {
+    void runCompare();
+  }
+}
+
+function resetRoiCompare() {
+  const hadApplied = Boolean(appliedRoi.value || appliedRightRoi.value);
+  appliedRoi.value = null;
+  appliedRightRoi.value = null;
+  roiDraft.value = { x: 0, y: 0, width: 0, height: 0 };
+  rightRoiDraft.value = { x: 0, y: 0, width: 0, height: 0 };
+  roiDragState.value = null;
+  threeWayPairCache.value = {};
+  if (hadApplied && canRunCompare.value) {
+    void runCompare();
+  }
+}
+
+// Pixel Measurement Ruler helpers
+function toggleRuler() {
+  rulerEnabled.value = !rulerEnabled.value;
+  if (rulerEnabled.value) {
+    roiDragSelect.value = false;
+    roiDragState.value = null;
+  }
+}
+
+function clearRuler() {
+  rulerStart.value = null;
+  rulerEnd.value = null;
+}
+
+const activeRulerEnd = computed<{ x: number; y: number } | null>(() => {
+  if (rulerEnd.value) return rulerEnd.value;
+  if (rulerEnabled.value && rulerStart.value && hoverPixel.value) {
+    return { x: hoverPixel.value.x, y: hoverPixel.value.y };
+  }
+  return null;
+});
+
+const rulerMetrics = computed<{
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  dx: number;
+  dy: number;
+  absDx: number;
+  absDy: number;
+  distance: number;
+  angleDeg: number;
+  midX: number;
+  midY: number;
+} | null>(() => {
+  const s = rulerStart.value;
+  const e = activeRulerEnd.value;
+  if (!s || !e) return null;
+  const dx = e.x - s.x;
+  const dy = e.y - s.y;
+  return {
+    x1: s.x,
+    y1: s.y,
+    x2: e.x,
+    y2: e.y,
+    dx,
+    dy,
+    absDx: Math.abs(dx),
+    absDy: Math.abs(dy),
+    distance: Math.hypot(dx, dy),
+    angleDeg: (Math.atan2(dy, dx) * 180) / Math.PI,
+    midX: (s.x + e.x) / 2,
+    midY: (s.y + e.y) / 2,
+  };
+});
+
+// 3-Way Composite Export helpers
+function openComposeModal() {
+  if (!basePathIn.value.trim() || !leftPathIn.value.trim() || !rightPathIn.value.trim()) {
+    emit(
+      'notify',
+      tr('请先选择基准、左侧与右侧三张图片再执行三路合成导出', 'Please select Base, Left, and Right images before exporting a 3-way composite'),
+      'info',
+    );
+    return;
+  }
+  if (effectiveBbox.value && composeRegions.value.length === 0) {
+    composeNewRegion.value = {
+      x: effectiveBbox.value.x,
+      y: effectiveBbox.value.y,
+      width: effectiveBbox.value.width,
+      height: effectiveBbox.value.height,
+      source: 'right',
+    };
+  }
+  showComposeModal.value = true;
+}
+
+function addComposeRegion() {
+  const rect = normalizeRoiRect(composeNewRegion.value);
+  if (!rect) {
+    emit('notify', tr('覆盖区域的宽和高必须大于 0', 'Override region width and height must be > 0'), 'info');
+    return;
+  }
+  composeRegions.value = [
+    ...composeRegions.value,
+    { ...rect, source: composeNewRegion.value.source },
+  ];
+}
+
+function addComposeRegionFromBbox(source: 'left' | 'right') {
+  const box = effectiveBbox.value;
+  if (!box) return;
+  composeRegions.value = [
+    ...composeRegions.value,
+    { x: box.x, y: box.y, width: box.width, height: box.height, source },
+  ];
+}
+
+function addComposeRegionFromRoi(source: 'left' | 'right') {
+  const roi = appliedRoi.value ?? normalizeRoiRect(roiDraft.value);
+  if (!roi) return;
+  composeRegions.value = [...composeRegions.value, { ...roi, source }];
+}
+
+function removeComposeRegion(idx: number) {
+  composeRegions.value = composeRegions.value.filter((_, i) => i !== idx);
+}
+
+async function submitThreeWayCompositeExport() {
+  if (composeExporting.value) return;
+  const b = basePathIn.value.trim();
+  const l = leftPathIn.value.trim();
+  const r = rightPathIn.value.trim();
+  if (!b || !l || !r) return;
+  composeExporting.value = true;
+  try {
+    const outPath = await saveFileDialog(
+      tr('导出三路合成图像', 'Export 3-Way Composite Image'),
+      `cleardiff-3way-composite-${Date.now()}.png`,
+      'PNG Image',
+      ['png'],
+    );
+    if (!outPath) return;
+    const meta = await composeThreeWayImageMerge(
+      b,
+      l,
+      r,
+      composeDefaultSource.value,
+      composeRegions.value.map((reg) => ({
+        x: reg.x,
+        y: reg.y,
+        width: reg.width,
+        height: reg.height,
+        source: reg.source,
+      })),
+      outPath,
+    );
+    showComposeModal.value = false;
+    emit(
+      'notify',
+      tr('已导出三路合成图像：', 'Exported 3-way composite image: ') +
+        `${meta.path || outPath} (${meta.width}×${meta.height})`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    composeExporting.value = false;
+  }
+}
+
+function toggleAudioWaveformMode() {
+  audioWaveformMode.value = !audioWaveformMode.value;
+  if (!audioWaveformMode.value && canRunCompare.value && !result.value) {
+    void runCompare();
+  }
+}
 
 const loupeEnabled = ref(false);
 const loupeZoom = ref<8 | 16>(8);
@@ -848,12 +1206,31 @@ let panStartCenterX = 0;
 let panStartCenterY = 0;
 let panMoved = false;
 
-function onViewportPointerDown(e: PointerEvent) {
+function onViewportPointerDown(e: PointerEvent, pane: PaneKind) {
   if (!result.value) return;
   if (e.button !== 0 && e.button !== 1) return;
   const el = e.currentTarget as HTMLElement | null;
   if (!el) return;
   e.preventDefault();
+  if (roiModeOpen.value && roiDragSelect.value && e.button === 0) {
+    const { imgX, imgY } = clientToImageCoords(el, e.clientX, e.clientY);
+    const cx = Math.max(0, Math.min(stageW.value, imgX));
+    const cy = Math.max(0, Math.min(stageH.value, imgY));
+    roiDragState.value = {
+      pane,
+      pointerId: e.pointerId,
+      startX: cx,
+      startY: cy,
+      curX: cx,
+      curY: cy,
+    };
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+    return;
+  }
   panPointerId = e.pointerId;
   panStartClientX = e.clientX;
   panStartClientY = e.clientY;
@@ -876,6 +1253,16 @@ function flushPendingPointerMove() {
   const mv = pendingMove;
   pendingMove = null;
   if (!mv || !result.value) return;
+  if (roiDragState.value && roiDragState.value.pointerId === mv.pointerId) {
+    const { imgX, imgY } = clientToImageCoords(mv.el, mv.clientX, mv.clientY);
+    roiDragState.value = {
+      ...roiDragState.value,
+      curX: Math.max(0, Math.min(stageW.value, imgX)),
+      curY: Math.max(0, Math.min(stageH.value, imgY)),
+    };
+    updateHoverAtClient(mv.el, mv.clientX, mv.clientY, mv.pane);
+    return;
+  }
   if (isPanning.value && panPointerId === mv.pointerId) {
     const dx = mv.clientX - panStartClientX;
     const dy = mv.clientY - panStartClientY;
@@ -903,6 +1290,32 @@ function onViewportPointerMove(e: PointerEvent, pane: PaneKind) {
 
 function onViewportPointerUp(e: PointerEvent, pane: PaneKind) {
   const el = e.currentTarget as HTMLElement | null;
+  if (roiDragState.value && roiDragState.value.pointerId === e.pointerId) {
+    const d = roiDragState.value;
+    if (el) {
+      try {
+        if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const { imgX, imgY } = clientToImageCoords(el, e.clientX, e.clientY);
+      const cx = Math.max(0, Math.min(stageW.value, imgX));
+      const cy = Math.max(0, Math.min(stageH.value, imgY));
+      const x = Math.max(0, Math.floor(Math.min(d.startX, cx)));
+      const y = Math.max(0, Math.floor(Math.min(d.startY, cy)));
+      const w = Math.min(stageW.value - x, Math.ceil(Math.max(d.startX, cx)) - x);
+      const h = Math.min(stageH.value - y, Math.ceil(Math.max(d.startY, cy)) - y);
+      if (w >= 2 && h >= 2) {
+        if (useRightRoi.value && d.pane === 'right') {
+          rightRoiDraft.value = { x, y, width: w, height: h };
+        } else {
+          roiDraft.value = { x, y, width: w, height: h };
+        }
+      }
+    }
+    roiDragState.value = null;
+    return;
+  }
   if (panPointerId !== e.pointerId) return;
   const wasClick = !panMoved && e.button === 0;
   isPanning.value = false;
@@ -916,6 +1329,15 @@ function onViewportPointerUp(e: PointerEvent, pane: PaneKind) {
     if (wasClick) {
       const { px, py } = clientToImageCoords(el, e.clientX, e.clientY);
       if (px >= 0 && px < stageW.value && py >= 0 && py < stageH.value) {
+        if (rulerEnabled.value) {
+          if (!rulerStart.value || rulerEnd.value) {
+            rulerStart.value = { x: px, y: py };
+            rulerEnd.value = null;
+          } else {
+            rulerEnd.value = { x: px, y: py };
+          }
+          return;
+        }
         if (pinnedPixel.value && pinnedPixel.value.x === px && pinnedPixel.value.y === py) {
           pinnedPixel.value = null;
         } else {
@@ -929,6 +1351,7 @@ function onViewportPointerUp(e: PointerEvent, pane: PaneKind) {
 function onViewportPointerCancel() {
   isPanning.value = false;
   panPointerId = null;
+  roiDragState.value = null;
 }
 
 function onViewportPointerLeave() {
@@ -1422,6 +1845,26 @@ function buildFallbackMetadataCompare(res: ImageCompareResultExt): ImageMetadata
     makeRow('fileSize', 'File size', String(left.fileSize), String(right.fileSize)),
     makeRow('sha256', 'SHA-256', left.sha256, right.sha256),
   ];
+  if (res.left.bitDepth != null || res.right.bitDepth != null) {
+    rows.push(
+      makeRow(
+        'bitDepth',
+        'Bit depth',
+        res.left.bitDepth != null ? `${res.left.bitDepth}-bit` : '—',
+        res.right.bitDepth != null ? `${res.right.bitDepth}-bit` : '—',
+      ),
+    );
+  }
+  if (res.left.iccProfile || res.right.iccProfile) {
+    rows.push(
+      makeRow(
+        'iccProfile',
+        'ICC Profile',
+        res.left.iccProfile || '—',
+        res.right.iccProfile || '—',
+      ),
+    );
+  }
   return {
     left,
     right,
@@ -1487,6 +1930,7 @@ const displayedMetaRows = computed<MetadataRow[]>(() => {
 let compareSeq = 0;
 let lastLoadedKey = '';
 let lastLoadedFrameIndex = 0;
+let lastLoadedRoiSig = '';
 
 function clearVisualState() {
   result.value = null;
@@ -1545,6 +1989,8 @@ function buildCompareRequestOptions(includeSources: boolean, frameIndex: number)
             tolerance: p.tolerance ?? 0,
           }))
         : undefined,
+    ...(appliedRoi.value ? { roi: appliedRoi.value } : {}),
+    ...(appliedRightRoi.value ? { rightRoi: appliedRightRoi.value } : {}),
   };
 }
 
@@ -1701,6 +2147,15 @@ function toggleThreeWayMode() {
 }
 
 async function runCompare(opts?: { silentReloadNotify?: boolean }) {
+  if (audioWaveformMode.value) {
+    audioRefreshNonce.value++;
+    return;
+  }
+  if (!threeWayMode.value && (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value))) {
+    audioWaveformMode.value = true;
+    audioRefreshNonce.value++;
+    return;
+  }
   const [l, r] = activeComparePaths.value;
   if (!l || !r) return;
 
@@ -1714,6 +2169,8 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
   }
   const requestedFrame = activeFrameIndex.value;
   const isNewFrame = requestedFrame !== lastLoadedFrameIndex;
+  const roiSig = JSON.stringify([appliedRoi.value, appliedRightRoi.value]);
+  const isNewRoi = roiSig !== lastLoadedRoiSig;
 
   if (!threeWayMode.value || threeWayPair.value === 'leftRight') {
     emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
@@ -1723,6 +2180,7 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
     const canReuseSources =
       !isNewPair &&
       !isNewFrame &&
+      !isNewRoi &&
       Boolean(result.value?.left.dataUrl) &&
       Boolean(result.value?.right.dataUrl) &&
       !opts?.silentReloadNotify;
@@ -1765,8 +2223,9 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
     }
 
     applyPairCompareResult(cmpRes, finalMeta, finalMetaSource, pairKey, tol, ignAlpha, resolvedFrame);
+    lastLoadedRoiSig = roiSig;
 
-    if (isNewPair) {
+    if (isNewPair || isNewRoi) {
       await nextTick();
       if (seq !== compareSeq) return;
       fitToView(1);
@@ -1807,8 +2266,10 @@ async function browseSide(side: 'base' | 'left' | 'right') {
           : t('pickRightImage');
     const picked = await pickFile(
       title,
-      'Images',
-      ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'tif', 'tiff', 'svg', 'psd', 'heic', 'heif', 'avif'],
+      audioWaveformMode.value ? 'Audio Files' : 'Images & Audio',
+      audioWaveformMode.value
+        ? AUDIO_FILE_EXTENSIONS
+        : [...IMAGE_FILE_EXTENSIONS, ...AUDIO_FILE_EXTENSIONS],
     );
     if (!picked) return;
     if (side === 'base') {
@@ -1830,6 +2291,13 @@ async function browseSide(side: 'base' | 'left' | 'right') {
     }
     if (side !== 'base') {
       emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+    }
+    if (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value)) {
+      audioWaveformMode.value = true;
+      return;
+    }
+    if (audioWaveformMode.value && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      audioWaveformMode.value = false;
     }
     if (canRunCompare.value) {
       void runCompare();
@@ -1884,8 +2352,15 @@ watch(
     }
     if (changed) {
       threeWayPairCache.value = {};
-      if (canRunCompare.value) {
-        void runCompare();
+      if (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value)) {
+        audioWaveformMode.value = true;
+      } else {
+        if (audioWaveformMode.value && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+          audioWaveformMode.value = false;
+        }
+        if (canRunCompare.value) {
+          void runCompare();
+        }
       }
     }
   },
@@ -1912,15 +2387,24 @@ function onDocVisibilityChange() {
   restartBlinkTimer();
 }
 
+function onPicKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && showComposeModal.value) {
+    e.preventDefault();
+    showComposeModal.value = false;
+  }
+}
+
 onMounted(() => {
   document.addEventListener('visibilitychange', onDocVisibilityChange);
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+  window.addEventListener('keydown', onPicKeydown);
+  if (!audioWaveformMode.value && leftPathIn.value.trim() && rightPathIn.value.trim()) {
     void runCompare();
   }
 });
 
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', onDocVisibilityChange);
+  window.removeEventListener('keydown', onPicKeydown);
   stopBlinkTimer();
   if (moveRafId !== null) {
     cancelAnimationFrame(moveRafId);
@@ -1965,6 +2449,17 @@ onUnmounted(() => {
         @click="toggleThreeWayMode"
       >
         {{ tr('三路图片对比', '3-Way Compare') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: audioWaveformMode }"
+        :aria-pressed="audioWaveformMode"
+        data-testid="btn-pic-audio-wave"
+        :title="tr('切换到音频波形与响度差异可视化面板', 'Toggle audio waveform and loudness visual diff pane')"
+        @click="toggleAudioWaveformMode"
+      >
+        〰 {{ tr('音频波形对比', 'Audio Waveform') }}
       </button>
 
       <div class="toolbar-sep" />
@@ -2018,6 +2513,7 @@ onUnmounted(() => {
         </button>
         <div
           v-if="showReplacedColors"
+          ref="replacePopoverRef"
           class="pic-replace-popover"
           data-testid="pic-replaced-colors-popover"
           @click.stop
@@ -2241,6 +2737,30 @@ onUnmounted(() => {
       >
         {{ t('histogramBtn') }}
       </button>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: roiModeOpen || hasActiveRoi }"
+        :aria-pressed="roiModeOpen || hasActiveRoi"
+        :disabled="!result || audioWaveformMode"
+        data-testid="btn-pic-roi-mode"
+        :title="tr('划定矩形 ROI 区域局部对比（支持左右独立 ROI）', 'Crop & compare rectangular Region of Interest (supports independent Right ROI)')"
+        @click="toggleRoiMode"
+      >
+        ⬚ {{ tr('ROI 局部对比', 'ROI Crop') }}<span v-if="hasActiveRoi" class="meta-count-badge">✓</span>
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: rulerEnabled }"
+        :aria-pressed="rulerEnabled"
+        :disabled="!result || audioWaveformMode"
+        data-testid="btn-pic-ruler"
+        :title="tr('点击图像两点测量 ΔX、ΔY、欧氏距离与角度', 'Click two points on the image to measure ΔX, ΔY, distance, and angle')"
+        @click="toggleRuler"
+      >
+        📏 {{ tr('像素测距标尺', 'Pixel Ruler') }}
+      </button>
 
       <div style="flex: 1" />
       <button
@@ -2382,8 +2902,29 @@ onUnmounted(() => {
           {{ tr('独立差异图', 'Diff Map Pane') }}
         </button>
       </template>
+      <button
+        type="button"
+        class="btn xs primary"
+        data-testid="btn-pic-3way-compose"
+        :disabled="!basePathIn.trim() || !leftPathIn.trim() || !rightPathIn.trim()"
+        :title="tr('按默认底层与可选区域覆盖合成导出三路合并图像', 'Compose and export a 3-way merged image using default base and optional override regions')"
+        @click="openComposeModal"
+      >
+        <Icon name="export" :size="11" /> {{ tr('合成导出', 'Export Composite') }}
+      </button>
     </div>
 
+    <!-- Audio Waveform & Loudness Visual Diff Mode -->
+    <AudioWaveformPane
+      v-if="audioWaveformMode"
+      :left-path="leftPathIn"
+      :right-path="rightPathIn"
+      :refresh-nonce="audioRefreshNonce"
+      @notify="(m, lv) => emit('notify', m, lv)"
+      @status="(s) => emit('status', s)"
+    />
+
+    <template v-else>
     <!-- Metadata & Pixel Stats Bar -->
     <div v-if="result" class="pic-stats">
       <span class="stat-pill" :class="result.stats.identical ? 'green' : 'red'">
@@ -2424,6 +2965,25 @@ onUnmounted(() => {
         data-testid="pic-ignored-replaced-pixels"
       >
         {{ tr('已忽略替换像素', 'Ignored Replaced Pixels') }}: {{ result.stats.ignoredReplacedPixels!.toLocaleString() }}
+      </span>
+
+      <span
+        v-if="bitDepthBadgeInfo"
+        class="stat-pill mono"
+        :class="bitDepthBadgeInfo.differs ? 'amber' : 'blue'"
+        data-testid="pic-bitdepth-badge"
+        :title="tr('图像通道位深度', 'Image color bit depth')"
+      >
+        {{ bitDepthBadgeInfo.label }}
+      </span>
+      <span
+        v-if="iccProfileBadgeInfo"
+        class="stat-pill mono"
+        :class="iccProfileBadgeInfo.differs ? 'amber' : 'purple'"
+        data-testid="pic-icc-badge"
+        :title="iccProfileBadgeInfo.title"
+      >
+        {{ iccProfileBadgeInfo.label }}
       </span>
 
       <span
@@ -2516,6 +3076,83 @@ onUnmounted(() => {
         </button>
         <button v-if="offsetX !== 0 || offsetY !== 0" class="btn xs ghost" @click="resetOffset">0,0</button>
       </div>
+    </div>
+
+    <!-- ROI Crop Compare Bar -->
+    <div v-if="result && roiModeOpen" class="pic-roi-bar" data-testid="pic-roi-bar">
+      <strong class="pic-roi-title">⬚ {{ tr('ROI 局部裁剪对比', 'ROI Crop Compare') }}</strong>
+      <button
+        type="button"
+        class="btn xs"
+        :class="{ active: roiDragSelect }"
+        :aria-pressed="roiDragSelect"
+        data-testid="btn-pic-roi-drag"
+        @click="toggleRoiDragSelect"
+      >
+        {{ tr('画布框选', 'Drag Select') }}
+      </button>
+      <div class="pic-roi-fields mono">
+        <span class="pic-roi-side-lbl">{{ useRightRoi ? tr('左 ROI', 'Left ROI') : 'ROI' }}:</span>
+        <label class="pic-roi-kv">X <input v-model.number="roiDraft.x" type="number" min="0" class="input mono pic-roi-num" data-testid="input-pic-roi-x" @keydown.enter="applyRoiCompare" /></label>
+        <label class="pic-roi-kv">Y <input v-model.number="roiDraft.y" type="number" min="0" class="input mono pic-roi-num" data-testid="input-pic-roi-y" @keydown.enter="applyRoiCompare" /></label>
+        <label class="pic-roi-kv">W <input v-model.number="roiDraft.width" type="number" min="1" class="input mono pic-roi-num" data-testid="input-pic-roi-w" @keydown.enter="applyRoiCompare" /></label>
+        <label class="pic-roi-kv">H <input v-model.number="roiDraft.height" type="number" min="1" class="input mono pic-roi-num" data-testid="input-pic-roi-h" @keydown.enter="applyRoiCompare" /></label>
+      </div>
+      <label class="pic-ctrl">
+        <input v-model="useRightRoi" type="checkbox" data-testid="chk-pic-right-roi" />
+        {{ tr('独立右侧 ROI', 'Independent Right ROI') }}
+      </label>
+      <div v-if="useRightRoi" class="pic-roi-fields mono">
+        <span class="pic-roi-side-lbl">{{ tr('右 ROI', 'Right ROI') }}:</span>
+        <label class="pic-roi-kv">X <input v-model.number="rightRoiDraft.x" type="number" min="0" class="input mono pic-roi-num" data-testid="input-pic-right-roi-x" @keydown.enter="applyRoiCompare" /></label>
+        <label class="pic-roi-kv">Y <input v-model.number="rightRoiDraft.y" type="number" min="0" class="input mono pic-roi-num" data-testid="input-pic-right-roi-y" @keydown.enter="applyRoiCompare" /></label>
+        <label class="pic-roi-kv">W <input v-model.number="rightRoiDraft.width" type="number" min="1" class="input mono pic-roi-num" data-testid="input-pic-right-roi-w" @keydown.enter="applyRoiCompare" /></label>
+        <label class="pic-roi-kv">H <input v-model.number="rightRoiDraft.height" type="number" min="1" class="input mono pic-roi-num" data-testid="input-pic-right-roi-h" @keydown.enter="applyRoiCompare" /></label>
+      </div>
+      <button type="button" class="btn xs primary" data-testid="btn-pic-roi-apply" @click="applyRoiCompare">
+        {{ tr('应用 ROI', 'Apply ROI') }}
+      </button>
+      <button type="button" class="btn xs" data-testid="btn-pic-roi-reset" @click="resetRoiCompare">
+        {{ tr('重置 ROI', 'Reset ROI') }}
+      </button>
+      <span v-if="appliedRoi" class="stat-pill blue mono" data-testid="pic-roi-active-pill">
+        {{ tr('已生效', 'Active') }}: ({{ appliedRoi.x }}, {{ appliedRoi.y }}) {{ appliedRoi.width }}×{{ appliedRoi.height }}
+        <template v-if="appliedRightRoi">
+          | R: ({{ appliedRightRoi.x }}, {{ appliedRightRoi.y }}) {{ appliedRightRoi.width }}×{{ appliedRightRoi.height }}
+        </template>
+      </span>
+    </div>
+
+    <!-- Pixel Measurement Ruler Readout Bar -->
+    <div v-if="result && (rulerEnabled || rulerMetrics)" class="pic-ruler-bar" data-testid="pic-ruler-readout">
+      <strong class="pic-ruler-title">📏 {{ tr('像素测距标尺', 'Pixel Ruler') }}</strong>
+      <template v-if="rulerMetrics">
+        <span class="stat-pill mono">
+          ({{ rulerMetrics.x1 }}, {{ rulerMetrics.y1 }}) → ({{ rulerMetrics.x2 }}, {{ rulerMetrics.y2 }})
+        </span>
+        <span class="stat-pill blue mono" data-testid="pic-ruler-dx">
+          ΔX: {{ rulerMetrics.absDx }} px ({{ rulerMetrics.dx >= 0 ? '+' : '' }}{{ rulerMetrics.dx }})
+        </span>
+        <span class="stat-pill blue mono" data-testid="pic-ruler-dy">
+          ΔY: {{ rulerMetrics.absDy }} px ({{ rulerMetrics.dy >= 0 ? '+' : '' }}{{ rulerMetrics.dy }})
+        </span>
+        <span class="stat-pill green mono" data-testid="pic-ruler-dist">
+          {{ tr('距离', 'Dist') }}: {{ rulerMetrics.distance.toFixed(2) }} px
+        </span>
+        <span class="stat-pill purple mono" data-testid="pic-ruler-angle">
+          {{ tr('角度', 'Angle') }}: {{ rulerMetrics.angleDeg.toFixed(1) }}°
+        </span>
+        <button type="button" class="btn xs ghost" data-testid="btn-pic-ruler-clear" @click="clearRuler">
+          {{ tr('清除标尺', 'Clear') }}
+        </button>
+      </template>
+      <span v-else class="insp-hint">
+        {{
+          rulerStart
+            ? tr('已选起点，请点击第二个点完成测距', 'Start point set — click a second point to complete measurement')
+            : tr('在画布上依次点击两点，测量 ΔX、ΔY、欧氏距离与角度', 'Click two points on the image to measure ΔX, ΔY, distance, and angle')
+        }}
+      </span>
     </div>
 
     <!-- Dual-Side Pixel Inspector Bar -->
@@ -2654,9 +3291,9 @@ onUnmounted(() => {
               v-if="threeWayBaseImg"
               ref="vpBaseRef"
               class="pic-viewport"
-              :class="{ panning: isPanning }"
+              :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
               @wheel="onViewportWheel($event, 'base')"
-              @pointerdown="onViewportPointerDown"
+              @pointerdown="onViewportPointerDown($event, 'base')"
               @pointermove="onViewportPointerMove($event, 'base')"
               @pointerup="onViewportPointerUp($event, 'base')"
               @pointercancel="onViewportPointerCancel"
@@ -2681,6 +3318,23 @@ onUnmounted(() => {
                     :height="effectiveBbox.height"
                     vector-effect="non-scaling-stroke"
                   />
+                  <rect
+                    v-if="activeRoiDraftRect"
+                    class="roi-draft-rect"
+                    :x="activeRoiDraftRect.x"
+                    :y="activeRoiDraftRect.y"
+                    :width="activeRoiDraftRect.width"
+                    :height="activeRoiDraftRect.height"
+                    vector-effect="non-scaling-stroke"
+                  />
+                  <g v-if="rulerMetrics" class="ruler-overlay">
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                    <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                    <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  </g>
                   <g v-if="activePixel" class="pixel-cursor">
                     <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                     <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -2713,9 +3367,9 @@ onUnmounted(() => {
               v-if="threeWayLeftImg"
               ref="vpLeftRef"
               class="pic-viewport"
-              :class="{ panning: isPanning }"
+              :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
               @wheel="onViewportWheel($event, 'left')"
-              @pointerdown="onViewportPointerDown"
+              @pointerdown="onViewportPointerDown($event, 'left')"
               @pointermove="onViewportPointerMove($event, 'left')"
               @pointerup="onViewportPointerUp($event, 'left')"
               @pointercancel="onViewportPointerCancel"
@@ -2753,6 +3407,23 @@ onUnmounted(() => {
                     :height="effectiveBbox.height"
                     vector-effect="non-scaling-stroke"
                   />
+                  <rect
+                    v-if="activeRoiDraftRect"
+                    class="roi-draft-rect"
+                    :x="activeRoiDraftRect.x"
+                    :y="activeRoiDraftRect.y"
+                    :width="activeRoiDraftRect.width"
+                    :height="activeRoiDraftRect.height"
+                    vector-effect="non-scaling-stroke"
+                  />
+                  <g v-if="rulerMetrics" class="ruler-overlay">
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                    <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                    <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  </g>
                   <g v-if="activePixel" class="pixel-cursor">
                     <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                     <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -2782,9 +3453,9 @@ onUnmounted(() => {
               v-if="threeWayRightImg"
               ref="vpRightRef"
               class="pic-viewport"
-              :class="{ panning: isPanning }"
+              :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
               @wheel="onViewportWheel($event, 'right')"
-              @pointerdown="onViewportPointerDown"
+              @pointerdown="onViewportPointerDown($event, 'right')"
               @pointermove="onViewportPointerMove($event, 'right')"
               @pointerup="onViewportPointerUp($event, 'right')"
               @pointercancel="onViewportPointerCancel"
@@ -2822,6 +3493,23 @@ onUnmounted(() => {
                     :height="effectiveBbox.height"
                     vector-effect="non-scaling-stroke"
                   />
+                  <rect
+                    v-if="useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect"
+                    class="roi-draft-rect"
+                    :x="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.x"
+                    :y="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.y"
+                    :width="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.width"
+                    :height="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.height"
+                    vector-effect="non-scaling-stroke"
+                  />
+                  <g v-if="rulerMetrics" class="ruler-overlay">
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                    <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                    <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                    <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  </g>
                   <g v-if="activePixel" class="pixel-cursor">
                     <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                     <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -2844,9 +3532,9 @@ onUnmounted(() => {
           <div
             ref="vpDiffRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'diff')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'diff')"
             @pointermove="onViewportPointerMove($event, 'diff')"
             @pointerup="onViewportPointerUp($event, 'diff')"
             @pointercancel="onViewportPointerCancel"
@@ -2871,6 +3559,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="activeRoiDraftRect.x"
+                  :y="activeRoiDraftRect.y"
+                  :width="activeRoiDraftRect.width"
+                  :height="activeRoiDraftRect.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -2889,9 +3594,9 @@ onUnmounted(() => {
           <div
             ref="vpLeftRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'left')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'left')"
             @pointermove="onViewportPointerMove($event, 'left')"
             @pointerup="onViewportPointerUp($event, 'left')"
             @pointercancel="onViewportPointerCancel"
@@ -2916,6 +3621,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="activeRoiDraftRect.x"
+                  :y="activeRoiDraftRect.y"
+                  :width="activeRoiDraftRect.width"
+                  :height="activeRoiDraftRect.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -2931,9 +3653,9 @@ onUnmounted(() => {
           <div
             ref="vpDiffRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'diff')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'diff')"
             @pointermove="onViewportPointerMove($event, 'diff')"
             @pointerup="onViewportPointerUp($event, 'diff')"
             @pointercancel="onViewportPointerCancel"
@@ -2958,6 +3680,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="activeRoiDraftRect.x"
+                  :y="activeRoiDraftRect.y"
+                  :width="activeRoiDraftRect.width"
+                  :height="activeRoiDraftRect.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -2973,9 +3712,9 @@ onUnmounted(() => {
           <div
             ref="vpRightRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'right')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'right')"
             @pointermove="onViewportPointerMove($event, 'right')"
             @pointerup="onViewportPointerUp($event, 'right')"
             @pointercancel="onViewportPointerCancel"
@@ -3000,6 +3739,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.x"
+                  :y="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.y"
+                  :width="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.width"
+                  :height="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -3018,9 +3774,9 @@ onUnmounted(() => {
           <div
             ref="vpLeftRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'left')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'left')"
             @pointermove="onViewportPointerMove($event, 'left')"
             @pointerup="onViewportPointerUp($event, 'left')"
             @pointercancel="onViewportPointerCancel"
@@ -3045,6 +3801,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="activeRoiDraftRect.x"
+                  :y="activeRoiDraftRect.y"
+                  :width="activeRoiDraftRect.width"
+                  :height="activeRoiDraftRect.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -3060,9 +3833,9 @@ onUnmounted(() => {
           <div
             ref="vpRightRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'right')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'right')"
             @pointermove="onViewportPointerMove($event, 'right')"
             @pointerup="onViewportPointerUp($event, 'right')"
             @pointercancel="onViewportPointerCancel"
@@ -3087,6 +3860,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.x"
+                  :y="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.y"
+                  :width="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.width"
+                  :height="(useRightRoi ? activeRightRoiDraftRect : activeRoiDraftRect)!.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -3105,9 +3895,9 @@ onUnmounted(() => {
           <div
             ref="vpOverlayRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'swipe')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'swipe')"
             @pointermove="onViewportPointerMove($event, 'swipe')"
             @pointerup="onViewportPointerUp($event, 'swipe')"
             @pointercancel="onViewportPointerCancel"
@@ -3144,6 +3934,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="activeRoiDraftRect.x"
+                  :y="activeRoiDraftRect.y"
+                  :width="activeRoiDraftRect.width"
+                  :height="activeRoiDraftRect.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <line
                   :x1="(stageW * swipePercent) / 100"
                   y1="0"
@@ -3178,9 +3985,9 @@ onUnmounted(() => {
           <div
             ref="vpOverlayRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'blend')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'blend')"
             @pointermove="onViewportPointerMove($event, 'blend')"
             @pointerup="onViewportPointerUp($event, 'blend')"
             @pointercancel="onViewportPointerCancel"
@@ -3231,6 +4038,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="activeRoiDraftRect.x"
+                  :y="activeRoiDraftRect.y"
+                  :width="activeRoiDraftRect.width"
+                  :height="activeRoiDraftRect.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -3255,9 +4079,9 @@ onUnmounted(() => {
           <div
             ref="vpOverlayRef"
             class="pic-viewport"
-            :class="{ panning: isPanning }"
+            :class="{ panning: isPanning, crosshair: rulerEnabled || (roiModeOpen && roiDragSelect) }"
             @wheel="onViewportWheel($event, 'blend')"
-            @pointerdown="onViewportPointerDown"
+            @pointerdown="onViewportPointerDown($event, 'blend')"
             @pointermove="onViewportPointerMove($event, 'blend')"
             @pointerup="onViewportPointerUp($event, 'blend')"
             @pointercancel="onViewportPointerCancel"
@@ -3309,6 +4133,23 @@ onUnmounted(() => {
                   :height="effectiveBbox.height"
                   vector-effect="non-scaling-stroke"
                 />
+                <rect
+                  v-if="activeRoiDraftRect"
+                  class="roi-draft-rect"
+                  :x="activeRoiDraftRect.x"
+                  :y="activeRoiDraftRect.y"
+                  :width="activeRoiDraftRect.width"
+                  :height="activeRoiDraftRect.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="rulerMetrics" class="ruler-overlay">
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y1 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x2 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-leg" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line-halo" vector-effect="non-scaling-stroke" />
+                  <line :x1="rulerMetrics.x1 + 0.5" :y1="rulerMetrics.y1 + 0.5" :x2="rulerMetrics.x2 + 0.5" :y2="rulerMetrics.y2 + 0.5" class="ruler-line" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x1 + 0.5" :cy="rulerMetrics.y1 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                  <circle :cx="rulerMetrics.x2 + 0.5" :cy="rulerMetrics.y2 + 0.5" :r="Math.max(1.5, 4 / scale)" class="ruler-pt" vector-effect="non-scaling-stroke" />
+                </g>
                 <g v-if="activePixel" class="pixel-cursor">
                   <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
                   <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
@@ -3438,6 +4279,129 @@ onUnmounted(() => {
             </template>
             <span v-else>—</span>
           </div>
+        </div>
+      </div>
+    </div>
+    </template>
+
+    <!-- 3-Way Composite Export Modal -->
+    <div
+      v-if="showComposeModal"
+      class="pic-compose-overlay"
+      role="dialog"
+      aria-modal="true"
+      :aria-labelledby="composeModalTitleId"
+      data-testid="pic-3way-compose-modal"
+      @click.self="showComposeModal = false"
+    >
+      <div class="pic-compose-card modal-card">
+        <div class="pic-compose-head">
+          <Icon name="export" :size="14" />
+          <strong :id="composeModalTitleId">{{ tr('三路图像合成导出', '3-Way Composite Image Export') }}</strong>
+          <div style="flex: 1" />
+          <button type="button" class="btn xs ghost" :aria-label="t('close')" @click="showComposeModal = false">×</button>
+        </div>
+        <div class="pic-compose-body">
+          <div class="pic-compose-row">
+            <label class="pic-compose-lbl" :for="`${composeModalTitleId}-def`">
+              {{ tr('默认底层来源', 'Default Base Source') }}:
+            </label>
+            <select
+              :id="`${composeModalTitleId}-def`"
+              v-model="composeDefaultSource"
+              class="select"
+              data-testid="select-pic-compose-default"
+            >
+              <option value="base">{{ tr('基准图片 (Base)', 'Base') }}</option>
+              <option value="left">{{ tr('左侧图片 (Left)', 'Left') }}</option>
+              <option value="right">{{ tr('右侧图片 (Right)', 'Right') }}</option>
+            </select>
+          </div>
+
+          <div class="pic-compose-section-head">
+            <strong>{{ tr('可选区域覆盖规则', 'Optional Override Regions') }}</strong>
+            <div class="pic-compose-quick">
+              <button
+                v-if="effectiveBbox"
+                type="button"
+                class="btn xs"
+                @click="addComposeRegionFromBbox('left')"
+              >
+                + {{ tr('差异框(左)', 'Diff BBox (L)') }}
+              </button>
+              <button
+                v-if="effectiveBbox"
+                type="button"
+                class="btn xs"
+                @click="addComposeRegionFromBbox('right')"
+              >
+                + {{ tr('差异框(右)', 'Diff BBox (R)') }}
+              </button>
+              <button
+                v-if="appliedRoi || (roiDraft.width > 0 && roiDraft.height > 0)"
+                type="button"
+                class="btn xs"
+                @click="addComposeRegionFromRoi('right')"
+              >
+                + {{ tr('当前 ROI', 'Current ROI') }}
+              </button>
+            </div>
+          </div>
+
+          <div class="pic-compose-add-form mono">
+            <label class="pic-roi-kv">X <input v-model.number="composeNewRegion.x" type="number" min="0" class="input mono pic-roi-num" /></label>
+            <label class="pic-roi-kv">Y <input v-model.number="composeNewRegion.y" type="number" min="0" class="input mono pic-roi-num" /></label>
+            <label class="pic-roi-kv">W <input v-model.number="composeNewRegion.width" type="number" min="1" class="input mono pic-roi-num" /></label>
+            <label class="pic-roi-kv">H <input v-model.number="composeNewRegion.height" type="number" min="1" class="input mono pic-roi-num" /></label>
+            <select v-model="composeNewRegion.source" class="select sm-select">
+              <option value="base">base</option>
+              <option value="left">left</option>
+              <option value="right">right</option>
+            </select>
+            <button
+              type="button"
+              class="btn xs primary"
+              data-testid="btn-pic-compose-add-region"
+              @click="addComposeRegion"
+            >
+              + {{ tr('添加区域', 'Add Region') }}
+            </button>
+          </div>
+
+          <div v-if="composeRegions.length === 0" class="pic-compose-empty">
+            {{ tr('未添加覆盖区域，将按所选默认底层整图导出', 'No override regions — full image will export from the default source') }}
+          </div>
+          <div v-else class="pic-compose-list">
+            <div v-for="(reg, idx) in composeRegions" :key="`creg-${idx}`" class="pic-compose-item mono">
+              <span class="stat-pill blue">#{{ idx + 1 }}</span>
+              <span>({{ reg.x }}, {{ reg.y }}) {{ reg.width }}×{{ reg.height }}</span>
+              <span class="stat-pill purple">{{ reg.source }}</span>
+              <button
+                type="button"
+                class="btn xs ghost"
+                style="margin-inline-start: auto"
+                :aria-label="tr('移除区域', 'Remove region')"
+                @click="removeComposeRegion(idx)"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="pic-compose-foot">
+          <button type="button" class="btn sm" @click="showComposeModal = false">
+            {{ tr('取消', 'Cancel') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm primary"
+            data-testid="btn-pic-compose-submit"
+            :disabled="composeExporting"
+            @click="submitThreeWayCompositeExport"
+          >
+            <Icon name="export" :size="12" />
+            {{ composeExporting ? tr('导出中…', 'Exporting…') : tr('选择路径并合成导出', 'Export Composite PNG') }}
+          </button>
         </div>
       </div>
     </div>
@@ -4233,5 +5197,185 @@ onUnmounted(() => {
   font-size: 12px;
   max-width: 240px;
   line-height: 1.45;
+}
+
+/* ROI Crop Compare Bar & Overlay */
+.pic-roi-bar,
+.pic-ruler-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+.pic-roi-title,
+.pic-ruler-title {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.pic-roi-fields {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pic-roi-side-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pic-roi-kv {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.pic-roi-num {
+  width: 56px;
+  height: 22px;
+  font-size: 11px;
+  padding: 0 5px;
+}
+.pic-viewport.crosshair {
+  cursor: crosshair;
+}
+.roi-draft-rect {
+  fill: rgba(14, 165, 233, 0.14);
+  stroke: #0284c7;
+  stroke-width: 2;
+  stroke-dasharray: 5 3;
+}
+
+/* Pixel Measurement Ruler Overlay */
+.ruler-leg {
+  stroke: rgba(245, 158, 11, 0.72);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+.ruler-line-halo {
+  stroke: rgba(15, 23, 42, 0.75);
+  stroke-width: 3.5;
+}
+.ruler-line {
+  stroke: #f59e0b;
+  stroke-width: 2;
+}
+.ruler-pt {
+  fill: #ffffff;
+  stroke: #d97706;
+  stroke-width: 2;
+}
+
+/* 3-Way Composite Export Modal */
+.pic-compose-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overscroll-behavior: contain;
+}
+.pic-compose-card {
+  width: min(560px, 94vw);
+  max-height: 82vh;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.pic-compose-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+}
+.pic-compose-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+}
+.pic-compose-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pic-compose-lbl {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pic-compose-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.pic-compose-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.pic-compose-add-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+.pic-compose-empty {
+  padding: 10px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+}
+.pic-compose-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  overflow: auto;
+}
+.pic-compose-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+}
+.pic-compose-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-toolbar);
+  border-top: 1px solid var(--border);
 }
 </style>

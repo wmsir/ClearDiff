@@ -7,6 +7,7 @@ const {
   writeSafeTempFile,
   cleanupTempFiles,
   extractGitHeadToTempFile,
+  extractGitConflictStagesToTempFiles,
   launchClearDiff,
 } = require('./launcher');
 
@@ -205,6 +206,34 @@ function activate(context) {
     }
   );
 
+  const mergeConflict3Way = vscode.commands.registerCommand(
+    'cleardiff.mergeConflict3Way',
+    async (uri) => {
+      // Support both Explorer/Editor URIs and SCM SourceControlResourceState objects
+      const resolvedUri = (uri && uri.resourceUri) ? uri.resourceUri : uri;
+      const targetPath = resolveLocalPath(resolvedUri);
+      if (!targetPath) {
+        await vscode.window.showWarningMessage('Open or select a conflicted local file inside a Git repository.');
+        return;
+      }
+      try {
+        const extracted = await extractGitConflictStagesToTempFiles(targetPath);
+        for (const tempPath of extracted.tempFiles) {
+          createdTempFiles.add(tempPath);
+        }
+        await openInClearDiff([
+          extracted.oursPath,
+          extracted.theirsPath,
+          extracted.basePath,
+          extracted.outputPath,
+        ]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await vscode.window.showErrorMessage(`Unable to launch 3-way Git merge: ${msg}`);
+      }
+    }
+  );
+
   const openSettings = vscode.commands.registerCommand('cleardiff.openSettings', async () => {
     await vscode.commands.executeCommand('workbench.action.openSettings', 'cleardiff');
   });
@@ -216,6 +245,7 @@ function activate(context) {
     compareWithActiveEditor,
     compareWithClipboard,
     compareWithGitHead,
+    mergeConflict3Way,
     openSettings
   );
 }

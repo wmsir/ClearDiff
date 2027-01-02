@@ -55,6 +55,7 @@ import {
 } from './bridgeDemo';
 import {
   compareFilesChunkedWeb,
+  computeMd5HexWeb,
   copyPathWeb,
   createDirPathWeb,
   decodeTextWithEncoding,
@@ -4120,6 +4121,708 @@ ${itemsBody}
 </body>
 </html>`;
 }
+
+// ============================================================================
+// Stateful 2-Way Folder Sync Database & Planner (`.cdsyncdb` parity)
+// ============================================================================
+
+export const SYNC_STATE_DB_VERSION_WEB = 1;
+export const DEFAULT_STATE_MTIME_TOLERANCE_MS_WEB = 2_000;
+
+export interface SyncStateEntryWeb {
+  relPath: string;
+  isDir: boolean;
+  size: number;
+  mtimeMs: number;
+  sha256?: string | null;
+}
+
+export interface SyncStateDbWeb {
+  version: number;
+  leftRoot: string;
+  rightRoot: string;
+  updatedAtMs: number;
+  entries: Record<string, SyncStateEntryWeb>;
+}
+
+function syncEntryMatchesMetaWeb(
+  prev: SyncStateEntryWeb,
+  meta: { isDir: boolean; size: number; modifiedMs: number },
+  toleranceMs = DEFAULT_STATE_MTIME_TOLERANCE_MS_WEB,
+): boolean {
+  if (prev.isDir !== meta.isDir) return false;
+  if (prev.isDir) return true;
+  if (prev.size !== meta.size) return false;
+  const tol = Math.max(0, toleranceMs);
+  return Math.abs(meta.modifiedMs - prev.mtimeMs) <= tol;
+}
+
+/**
+ * Builds a fresh `SyncStateDbWeb` baseline snapshot from all paired synchronized entries
+ * in `compare` (all paired directories and paired files with `status === 'same'`).
+ */
+export function buildSyncStateDbFromCompareWeb(compare: FolderCompareResult): SyncStateDbWeb {
+  const collected: SyncStateEntryWeb[] = [];
+  for (const node of compare.entries) {
+    if (node.manuallyIgnored) continue;
+    const left = node.left;
+    const right = node.right;
+    if (!left || !right) continue;
+    if (left.isDir !== right.isDir) continue;
+
+    if (left.isDir) {
+      collected.push({
+        relPath: node.relPath,
+        isDir: true,
+        size: 0,
+        mtimeMs: Math.max(left.modifiedMs, right.modifiedMs),
+      });
+    } else if (node.status === 'same') {
+      collected.push({
+        relPath: node.relPath,
+        isDir: false,
+        size: left.size,
+        mtimeMs: Math.max(left.modifiedMs, right.modifiedMs),
+      });
+    }
+  }
+
+  collected.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+  const entries: Record<string, SyncStateEntryWeb> = {};
+  for (const item of collected) {
+    entries[item.relPath] = item;
+  }
+
+  return {
+    version: SYNC_STATE_DB_VERSION_WEB,
+    leftRoot: compare.leftRoot,
+    rightRoot: compare.rightRoot,
+    updatedAtMs: Date.now(),
+    entries,
+  };
+}
+
+/**
+ * Plans a stateful two-way folder synchronization against an optional persisted baseline
+ * (`prevDb`). Distinguishes deletions from new creations (propagating deletions instead of
+ * resurrecting deleted files) and flags delete-vs-modify or dual-modify conflicts.
+ */
+export function planStatefulTwoWaySyncWeb(
+  compare: FolderCompareResult,
+  prevDb?: SyncStateDbWeb | null,
+): SyncPlan {
+  const items: SyncActionItem[] = [];
+  let copyToRightCount = 0;
+  let copyToLeftCount = 0;
+  let deleteLeftCount = 0;
+  let deleteRightCount = 0;
+  let conflictCount = 0;
+  let totalTransferBytes = 0;
+  const isTruncated = Boolean(compare.truncated);
+
+  const recordAction = (
+    relPath: string,
+    isDir: boolean,
+    action: SyncActionKind,
+    size: number,
+    reason: string,
+  ) => {
+    if (action === 'copyLeftToRight') {
+      copyToRightCount++;
+      totalTransferBytes += size;
+    } else if (action === 'copyRightToLeft') {
+      copyToLeftCount++;
+      totalTransferBytes += size;
+    } else if (action === 'deleteLeft') {
+      deleteLeftCount++;
+    } else if (action === 'deleteRight') {
+      deleteRightCount++;
+    } else if (action === 'conflict') {
+      conflictCount++;
+    }
+    items.push({
+      relPath,
+      isDir,
+      action,
+      enabled: action !== 'conflict' && action !== 'skip',
+      size,
+      reason,
+    });
+  };
+
+  for (const entry of compare.entries) {
+    if (entry.manuallyIgnored) continue;
+
+    if (entry.left && entry.right && entry.left.isDir !== entry.right.isDir) {
+      recordAction(
+        entry.relPath,
+        false,
+        'conflict',
+        Math.max(entry.left.size, entry.right.size),
+        '类型冲突（文件 vs 文件夹）/ Type conflict (file vs folder)',
+      );
+      continue;
+    }
+
+    const prevEntry =
+      prevDb && prevDb.entries && Object.prototype.hasOwnProperty.call(prevDb.entries, entry.relPath)
+        ? prevDb.entries[entry.relPath]
+        : null;
+
+    if (entry.isDir) {
+      if (prevEntry && prevEntry.isDir) {
+        if (entry.status === 'leftOrphan') {
+          recordAction(
+            entry.relPath,
+            true,
+            'deleteLeft',
+            0,
+            '右侧已删除目录 → 双向同步清理左侧空目录 / Deleted on right -> remove left empty folder',
+          );
+        } else if (entry.status === 'rightOrphan') {
+          recordAction(
+            entry.relPath,
+            true,
+            'deleteRight',
+            0,
+            '左侧已删除目录 → 双向同步清理右侧空目录 / Deleted on left -> remove right empty folder',
+          );
+        }
+      }
+      continue;
+    }
+
+    const lSize = entry.left?.size ?? 0;
+    const rSize = entry.right?.size ?? 0;
+
+    const effectiveStatus: FolderDiffStatus =
+      entry.status === 'renamed'
+        ? entry.left
+          ? 'leftOrphan'
+          : 'rightOrphan'
+        : entry.status;
+
+    if (effectiveStatus === 'same' || effectiveStatus === 'error') continue;
+
+    if (!prevDb) {
+      if (effectiveStatus === 'leftOrphan' || effectiveStatus === 'leftNewer') {
+        recordAction(entry.relPath, false, 'copyLeftToRight', lSize, '双向同步 → 左侧较新复制到右侧');
+      } else if (effectiveStatus === 'rightOrphan' || effectiveStatus === 'rightNewer') {
+        recordAction(entry.relPath, false, 'copyRightToLeft', rSize, '双向同步 → 右侧较新复制到左侧');
+      } else {
+        recordAction(
+          entry.relPath,
+          false,
+          'conflict',
+          Math.max(lSize, rSize),
+          '时间戳相近但内容不同（冲突）',
+        );
+      }
+      continue;
+    }
+
+    if (effectiveStatus === 'leftOrphan') {
+      if (prevEntry && entry.left) {
+        if (syncEntryMatchesMetaWeb(prevEntry, entry.left)) {
+          recordAction(
+            entry.relPath,
+            false,
+            'deleteLeft',
+            lSize,
+            '右侧已删除且左侧未变更 → 同步删除左侧 / Deleted on right (left unchanged) -> delete left',
+          );
+        } else {
+          recordAction(
+            entry.relPath,
+            false,
+            'conflict',
+            lSize,
+            '删除与修改冲突（右侧已删除，左侧已修改）/ Delete-vs-modify conflict (deleted on right, modified on left)',
+          );
+        }
+      } else {
+        recordAction(
+          entry.relPath,
+          false,
+          'copyLeftToRight',
+          lSize,
+          '双向同步 → 左侧新增复制到右侧 / New on left -> copy to right',
+        );
+      }
+    } else if (effectiveStatus === 'rightOrphan') {
+      if (prevEntry && entry.right) {
+        if (syncEntryMatchesMetaWeb(prevEntry, entry.right)) {
+          recordAction(
+            entry.relPath,
+            false,
+            'deleteRight',
+            rSize,
+            '左侧已删除且右侧未变更 → 同步删除右侧 / Deleted on left (right unchanged) -> delete right',
+          );
+        } else {
+          recordAction(
+            entry.relPath,
+            false,
+            'conflict',
+            rSize,
+            '删除与修改冲突（左侧已删除，右侧已修改）/ Delete-vs-modify conflict (deleted on left, modified on right)',
+          );
+        }
+      } else {
+        recordAction(
+          entry.relPath,
+          false,
+          'copyRightToLeft',
+          rSize,
+          '双向同步 → 右侧新增复制到左侧 / New on right -> copy to left',
+        );
+      }
+    } else if (
+      effectiveStatus === 'leftNewer' ||
+      effectiveStatus === 'rightNewer' ||
+      effectiveStatus === 'diff'
+    ) {
+      if (prevEntry && entry.left && entry.right) {
+        const lSame = syncEntryMatchesMetaWeb(prevEntry, entry.left);
+        const rSame = syncEntryMatchesMetaWeb(prevEntry, entry.right);
+        if (!lSame && rSame) {
+          recordAction(
+            entry.relPath,
+            false,
+            'copyLeftToRight',
+            lSize,
+            '双向同步 → 仅左侧已修改，更新右侧 / Modified on left only -> copy to right',
+          );
+        } else if (lSame && !rSame) {
+          recordAction(
+            entry.relPath,
+            false,
+            'copyRightToLeft',
+            rSize,
+            '双向同步 → 仅右侧已修改，更新左侧 / Modified on right only -> copy to left',
+          );
+        } else if (!lSame && !rSame) {
+          recordAction(
+            entry.relPath,
+            false,
+            'conflict',
+            Math.max(lSize, rSize),
+            '双向修改冲突（上次同步后两侧均有变更）/ Dual-modify conflict (both sides modified since last sync)',
+          );
+        } else if (effectiveStatus === 'leftNewer') {
+          recordAction(entry.relPath, false, 'copyLeftToRight', lSize, '双向同步 → 左侧较新复制到右侧');
+        } else if (effectiveStatus === 'rightNewer') {
+          recordAction(entry.relPath, false, 'copyRightToLeft', rSize, '双向同步 → 右侧较新复制到左侧');
+        } else {
+          recordAction(
+            entry.relPath,
+            false,
+            'conflict',
+            Math.max(lSize, rSize),
+            '时间戳相近但内容不同（冲突）',
+          );
+        }
+      } else if (effectiveStatus === 'leftNewer') {
+        recordAction(entry.relPath, false, 'copyLeftToRight', lSize, '双向同步 → 左侧较新复制到右侧');
+      } else if (effectiveStatus === 'rightNewer') {
+        recordAction(entry.relPath, false, 'copyRightToLeft', rSize, '双向同步 → 右侧较新复制到左侧');
+      } else {
+        recordAction(
+          entry.relPath,
+          false,
+          'conflict',
+          Math.max(lSize, rSize),
+          '时间戳相近但内容不同（冲突）',
+        );
+      }
+    }
+  }
+
+  return {
+    preset: 'twoWayUpdate',
+    leftRoot: compare.leftRoot,
+    rightRoot: compare.rightRoot,
+    items,
+    copyToRightCount,
+    copyToLeftCount,
+    deleteLeftCount,
+    deleteRightCount,
+    conflictCount,
+    totalTransferBytes,
+    ...(isTruncated ? { truncated: true } : {}),
+  };
+}
+
+// ============================================================================
+// Checksum Manifest Generator & Verifier (SHA-256, MD5, CRC32)
+// ============================================================================
+
+export type ChecksumManifestAlgorithmWeb = 'sha256' | 'md5' | 'crc32';
+
+export interface ChecksumInputEntryWeb {
+  relPath: string;
+  bytes: Uint8Array | string;
+}
+
+export interface ChecksumManifestEntryWeb {
+  relPath: string;
+  hash: string;
+  size: number;
+}
+
+export interface ChecksumManifestResultWeb {
+  root: string;
+  algorithm: ChecksumManifestAlgorithmWeb;
+  fileCount: number;
+  totalBytes: number;
+  truncated: boolean;
+  manifestText: string;
+  entries: ChecksumManifestEntryWeb[];
+}
+
+export interface ChecksumVerifyItemWeb {
+  relPath: string;
+  expected: string;
+  actual?: string | null;
+  status: 'ok' | 'mismatch' | 'missing' | 'error';
+  message?: string | null;
+}
+
+export interface ChecksumVerifyReportWeb {
+  root: string;
+  total: number;
+  okCount: number;
+  mismatchCount: number;
+  missingCount: number;
+  errorCount: number;
+  items: ChecksumVerifyItemWeb[];
+}
+
+const DEFAULT_MANIFEST_MAX_FILES_WEB = 50_000;
+const HARD_MANIFEST_MAX_FILES_WEB = 500_000;
+const MAX_VERIFY_MANIFEST_LINES_WEB = 500_000;
+
+function parseChecksumAlgorithmWeb(raw: string): ChecksumManifestAlgorithmWeb {
+  const norm = String(raw ?? '')
+    .trim()
+    .replace(/[-_]/g, '')
+    .toLowerCase();
+  if (norm === 'sha256') return 'sha256';
+  if (norm === 'md5') return 'md5';
+  if (norm === 'crc32') return 'crc32';
+  throw new Error(
+    `不支持的校验算法（支持 sha256、md5、crc32）/ Unsupported checksum algorithm (supported: sha256, md5, crc32): ${raw}`,
+  );
+}
+
+function detectChecksumAlgorithmFromHexWeb(hex: string): ChecksumManifestAlgorithmWeb | null {
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+  if (hex.length === 64) return 'sha256';
+  if (hex.length === 32) return 'md5';
+  if (hex.length === 8) return 'crc32';
+  return null;
+}
+
+function computeChecksumSyncWeb(bytes: Uint8Array, algo: ChecksumManifestAlgorithmWeb): string {
+  if (algo === 'sha256') {
+    const h = new StreamingSha256();
+    h.update(bytes);
+    return h.digestHex();
+  }
+  if (algo === 'md5') {
+    return computeMd5HexWeb(bytes);
+  }
+  return (computeCrc32Web(bytes) >>> 0).toString(16).padStart(8, '0');
+}
+
+function toBytesWeb(data: Uint8Array | string): Uint8Array {
+  return typeof data === 'string' ? encUtf8(data) : data;
+}
+
+function normalizeChecksumEntriesInput(
+  input:
+    | Iterable<ChecksumInputEntryWeb>
+    | Map<string, Uint8Array | string>
+    | Record<string, Uint8Array | string>,
+): Array<{ relPath: string; bytes: Uint8Array }> {
+  const out: Array<{ relPath: string; bytes: Uint8Array }> = [];
+  if (input instanceof Map) {
+    for (const [k, v] of input.entries()) {
+      out.push({ relPath: k, bytes: toBytesWeb(v) });
+    }
+  } else if (Symbol.iterator in Object(input)) {
+    for (const item of input as Iterable<ChecksumInputEntryWeb>) {
+      if (item && typeof item.relPath === 'string') {
+        out.push({ relPath: item.relPath, bytes: toBytesWeb(item.bytes) });
+      }
+    }
+  } else if (input && typeof input === 'object') {
+    for (const [k, v] of Object.entries(input as Record<string, Uint8Array | string>)) {
+      out.push({ relPath: k, bytes: toBytesWeb(v) });
+    }
+  }
+  return out;
+}
+
+function validateSafeManifestRelPathWeb(raw: string): string | null {
+  if (!raw || raw.includes('\0')) return null;
+  if (raw.startsWith('/') || raw.startsWith('\\')) return null;
+  if (/^[A-Za-z]:/.test(raw)) return null;
+  const norm = raw.replace(/\\/g, '/');
+  const segs = norm.split('/');
+  const clean: string[] = [];
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return null;
+    clean.push(seg);
+  }
+  return clean.length > 0 ? clean.join('/') : null;
+}
+
+function stripSafeDotSlashWeb(raw: string): string {
+  let cur = raw;
+  while (cur.startsWith('./') || cur.startsWith('.\\')) {
+    cur = cur.slice(2);
+  }
+  return cur;
+}
+
+/**
+ * Generates a standard `<HEX>  <rel/path>` checksum manifest for in-memory file entries
+ * using `'sha256'`, `'md5'`, or `'crc32'`.
+ */
+export function generateChecksumManifestWeb(
+  entries:
+    | Iterable<ChecksumInputEntryWeb>
+    | Map<string, Uint8Array | string>
+    | Record<string, Uint8Array | string>,
+  algorithm: ChecksumManifestAlgorithmWeb | string = 'sha256',
+  options?: { root?: string; maxFiles?: number },
+): ChecksumManifestResultWeb {
+  const algo = parseChecksumAlgorithmWeb(algorithm);
+  const rawMax = Math.floor(Number(options?.maxFiles) || 0);
+  const limit =
+    rawMax <= 0
+      ? DEFAULT_MANIFEST_MAX_FILES_WEB
+      : Math.min(rawMax, HARD_MANIFEST_MAX_FILES_WEB);
+
+  const normalized = normalizeChecksumEntriesInput(entries)
+    .map((e) => ({
+      relPath: validateSafeManifestRelPathWeb(stripSafeDotSlashWeb(e.relPath)),
+      bytes: e.bytes,
+    }))
+    .filter((e): e is { relPath: string; bytes: Uint8Array } => e.relPath !== null)
+    .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+
+  const truncated = normalized.length > limit;
+  const selected = truncated ? normalized.slice(0, limit) : normalized;
+
+  const manifestEntries: ChecksumManifestEntryWeb[] = [];
+  let totalBytes = 0;
+  let manifestText = '';
+
+  for (const item of selected) {
+    const hash = computeChecksumSyncWeb(item.bytes, algo);
+    const size = item.bytes.byteLength;
+    totalBytes += size;
+    manifestEntries.push({ relPath: item.relPath, hash, size });
+    manifestText += `${hash}  ${item.relPath}\n`;
+  }
+
+  return {
+    root: options?.root ?? '',
+    algorithm: algo,
+    fileCount: manifestEntries.length,
+    totalBytes,
+    truncated,
+    manifestText,
+    entries: manifestEntries,
+  };
+}
+
+type ParsedManifestLineWeb =
+  | {
+      kind: 'entry';
+      expected: string;
+      rawRel: string;
+      declaredAlgo: ChecksumManifestAlgorithmWeb | null;
+    }
+  | { kind: 'malformed'; raw: string };
+
+function parseManifestLineWeb(line: string): ParsedManifestLineWeb | null {
+  const trimmedEnd = line.replace(/[\r\n]+$/, '');
+  const trimmed = trimmedEnd.trimStart();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) return null;
+
+  // BSD-style: `SHA256 (rel/path) = <HEX>` / `MD5 (...) = ...` / `CRC32 (...) = ...`
+  const bsdEq = trimmed.indexOf(') = ');
+  if (bsdEq > 0) {
+    const prefix = trimmed.slice(0, bsdEq);
+    const rhs = trimmed.slice(bsdEq + 4).trim().toLowerCase();
+    const openParen = prefix.indexOf(' (');
+    if (openParen > 0 && rhs) {
+      const algRaw = prefix.slice(0, openParen);
+      const pathRaw = prefix.slice(openParen + 2);
+      try {
+        const alg = parseChecksumAlgorithmWeb(algRaw);
+        if (pathRaw) {
+          return { kind: 'entry', expected: rhs, rawRel: pathRaw, declaredAlgo: alg };
+        }
+      } catch {
+        // fall through to standard parser
+      }
+    }
+  }
+
+  // Standard format: `<HEX>  <path>`, `<HEX> *<path>`, `<HEX>\t<path>`, `<HEX> <path>`
+  let splitPos = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed[i];
+    if (c === ' ' || c === '\t') {
+      splitPos = i;
+      break;
+    }
+  }
+  if (splitPos < 0) return { kind: 'malformed', raw: trimmed };
+
+  const hashPart = trimmed.slice(0, splitPos);
+  const rest = trimmed.slice(splitPos);
+  let pathAfterSep: string;
+  if (rest.startsWith('  ')) pathAfterSep = rest.slice(2);
+  else if (rest.startsWith(' *')) pathAfterSep = rest.slice(2);
+  else if (rest.startsWith('\t')) pathAfterSep = rest.slice(1);
+  else pathAfterSep = rest.replace(/^[ \t]+/, '');
+
+  const pathPart = pathAfterSep.startsWith('*') ? pathAfterSep.slice(1) : pathAfterSep;
+  if (!hashPart || !pathPart) return { kind: 'malformed', raw: trimmed };
+  return {
+    kind: 'entry',
+    expected: hashPart.toLowerCase(),
+    rawRel: pathPart,
+    declaredAlgo: null,
+  };
+}
+
+/**
+ * Verifies every entry in `manifestText` against an in-memory set of files.
+ * Auto-detects SHA-256 (64 hex), MD5 (32 hex), and CRC32 (8 hex) digests per line and
+ * strictly rejects path-traversal / absolute / NUL escape paths as `'error'`.
+ */
+export function verifyChecksumManifestWeb(
+  entries:
+    | Iterable<ChecksumInputEntryWeb>
+    | Map<string, Uint8Array | string>
+    | Record<string, Uint8Array | string>,
+  manifestText: string,
+  options?: { root?: string },
+): ChecksumVerifyReportWeb {
+  const fileMap = new Map<string, Uint8Array>();
+  for (const item of normalizeChecksumEntriesInput(entries)) {
+    const safeRel = validateSafeManifestRelPathWeb(stripSafeDotSlashWeb(item.relPath));
+    if (safeRel) fileMap.set(safeRel, item.bytes);
+  }
+
+  const lines = String(manifestText ?? '').split('\n');
+  const parsed: ParsedManifestLineWeb[] = [];
+  for (const line of lines) {
+    const p = parseManifestLineWeb(line);
+    if (!p) continue;
+    if (parsed.length >= MAX_VERIFY_MANIFEST_LINES_WEB) {
+      throw new Error(
+        `校验清单行数超出安全上限 (${MAX_VERIFY_MANIFEST_LINES_WEB}) / Checksum manifest exceeds safety line limit`,
+      );
+    }
+    parsed.push(p);
+  }
+
+  const items: ChecksumVerifyItemWeb[] = [];
+  let okCount = 0;
+  let mismatchCount = 0;
+  let missingCount = 0;
+  let errorCount = 0;
+
+  for (const entry of parsed) {
+    if (entry.kind === 'malformed') {
+      errorCount++;
+      items.push({
+        relPath: entry.raw,
+        expected: '',
+        actual: null,
+        status: 'error',
+        message: '无法解析校验行格式 / Malformed checksum line',
+      });
+      continue;
+    }
+
+    const detected = detectChecksumAlgorithmFromHexWeb(entry.expected);
+    const algo =
+      entry.declaredAlgo !== null
+        ? detected === entry.declaredAlgo
+          ? entry.declaredAlgo
+          : null
+        : detected;
+    if (!algo) {
+      errorCount++;
+      items.push({
+        relPath: entry.rawRel,
+        expected: entry.expected,
+        actual: null,
+        status: 'error',
+        message: '无法识别的摘要长度或非十六进制格式 / Unrecognized or invalid hex digest',
+      });
+      continue;
+    }
+
+    const safeRel = validateSafeManifestRelPathWeb(stripSafeDotSlashWeb(entry.rawRel));
+    if (!safeRel) {
+      errorCount++;
+      items.push({
+        relPath: entry.rawRel,
+        expected: entry.expected,
+        actual: null,
+        status: 'error',
+        message: '拒绝越界或非法相对路径 / Refusing unsafe or escaping relative path',
+      });
+      continue;
+    }
+
+    const bytes = fileMap.get(safeRel);
+    if (!bytes) {
+      missingCount++;
+      items.push({
+        relPath: entry.rawRel,
+        expected: entry.expected,
+        actual: null,
+        status: 'missing',
+        message: null,
+      });
+      continue;
+    }
+
+    const actual = computeChecksumSyncWeb(bytes, algo);
+    const matched = actual.toLowerCase() === entry.expected.toLowerCase();
+    if (matched) okCount++;
+    else mismatchCount++;
+    items.push({
+      relPath: entry.rawRel,
+      expected: entry.expected,
+      actual,
+      status: matched ? 'ok' : 'mismatch',
+      message: null,
+    });
+  }
+
+  return {
+    root: options?.root ?? '',
+    total: items.length,
+    okCount,
+    mismatchCount,
+    missingCount,
+    errorCount,
+    items,
+  };
+}
+
 
 
 

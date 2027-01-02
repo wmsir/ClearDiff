@@ -970,7 +970,7 @@ fn encode_rle_zlib(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn encode_raw_pixels_to_png(
+pub(crate) fn encode_raw_pixels_to_png(
     width: u32,
     height: u32,
     channels: usize,
@@ -1414,14 +1414,14 @@ fn build_unicode_glyph_rows(ch: char) -> (usize, [u16; 16]) {
 
 // ---------- Pure-Rust RGBA Page Canvas & Graphics Primitives ----------
 
-struct RgbaCanvas {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
+pub(crate) struct RgbaCanvas {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>,
 }
 
 impl RgbaCanvas {
-    fn new_white(width: u32, height: u32) -> Self {
+    pub(crate) fn new_white(width: u32, height: u32) -> Self {
         let len = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
@@ -1433,7 +1433,7 @@ impl RgbaCanvas {
     }
 
     #[inline]
-    fn blend_pixel(&mut self, x: i32, y: i32, rgba: [u8; 4]) {
+    pub(crate) fn blend_pixel(&mut self, x: i32, y: i32, rgba: [u8; 4]) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
@@ -1462,7 +1462,7 @@ impl RgbaCanvas {
         self.pixels[idx + 3] = 255;
     }
 
-    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, rgba: [u8; 4]) {
+    pub(crate) fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, rgba: [u8; 4]) {
         let min_x = x0.min(x1).max(0);
         let max_x = x0.max(x1).min(self.width as i32);
         let min_y = y0.min(y1).max(0);
@@ -1477,7 +1477,7 @@ impl RgbaCanvas {
         }
     }
 
-    fn draw_rect_border(&mut self, x: i32, y: i32, w: i32, h: i32, thickness: i32, rgba: [u8; 4]) {
+    pub(crate) fn draw_rect_border(&mut self, x: i32, y: i32, w: i32, h: i32, thickness: i32, rgba: [u8; 4]) {
         let t = thickness.max(1);
         if w <= 0 || h <= 0 {
             return;
@@ -1488,7 +1488,7 @@ impl RgbaCanvas {
         self.fill_rect(x + w - t, y, x + w, y + h, rgba);
     }
 
-    fn draw_line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, line_width: f64, rgba: [u8; 4]) {
+    pub(crate) fn draw_line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, line_width: f64, rgba: [u8; 4]) {
         let dx = x1 - x0;
         let dy = y1 - y0;
         let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 8192.0) as i32;
@@ -1647,7 +1647,7 @@ impl RgbaCanvas {
         }
     }
 
-    fn draw_text(
+    pub(crate) fn draw_text(
         &mut self,
         start_x: f64,
         baseline_y: f64,

@@ -1,20 +1,28 @@
 mod extra_formats;
 mod html_table;
 mod ods_json_edit;
+mod query;
 mod sqlite_reader;
 mod table_merge;
 
 pub use extra_formats::{
     load_fixed_width_table_from_text, load_jsonl_table_from_text, load_markdown_table_from_text,
-    looks_like_markdown_table, parse_markdown_tables, ParsedMarkdownTable,
+    load_sql_dump_table_from_text, load_sql_dump_tables_from_text, looks_like_markdown_table,
+    parse_markdown_tables, ParsedMarkdownTable, ParsedSqlTable,
 };
 pub use html_table::{
     decode_html_entities, load_html_table_from_text, parse_html_tables, ParsedHtmlTable,
 };
 pub use ods_json_edit::export_table_as_xlsx;
+pub use query::{
+    compile_table_filter_expr, compute_table_group_by, evaluate_table_filter_expr,
+    CompiledTableFilter, TableGroupByEntry, TableGroupByResult, MAX_GROUP_BY_GROUPS,
+};
 pub use sqlite_reader::{
-    is_sqlite_magic, list_sqlite_tables, load_sqlite_table_from_bytes, parse_create_table_columns,
-    SqliteDatabase, SqliteTableSchema, SqliteTextEncoding,
+    compare_sqlite_database_schemas, compare_sqlite_schemas, is_sqlite_magic, list_sqlite_tables,
+    load_sqlite_table_from_bytes, parse_create_table_columns, SqliteDatabase,
+    SqliteSchemaDiffItem, SqliteSchemaDiffKind, SqliteSchemaDiffResult, SqliteSchemaObject,
+    SqliteTableSchema, SqliteTextEncoding,
 };
 pub use table_merge::{
     export_merged_table_file, merge_loaded_tables_three_way, merge_tables_three_way,
@@ -57,6 +65,15 @@ pub struct TableColumnRule {
     pub numeric_tolerance: Option<f64>,
     pub ignore_case: Option<bool>,
     pub hidden: bool,
+}
+
+/// One column sort priority entry used by [`TableCompareOptions::sort_specs`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSortSpec {
+    pub col_index: usize,
+    #[serde(default)]
+    pub descending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +120,17 @@ pub struct TableCompareOptions {
     /// character width safely on UTF-8 boundaries instead of delimiter-based parsing.
     #[serde(default)]
     pub fixed_widths: Vec<usize>,
+    /// Canonicalizes common date strings (`2026/1/2`, `2026-01-02`, `2026.01.02`, `01/02/2026`)
+    /// to `YYYY-MM-DD` during cell comparison.
+    #[serde(default)]
+    pub normalize_dates: bool,
+    /// Ignores currency symbols (`$`/`¥`/`￥`/`€`/`£`), `%`, and thousands commas when comparing
+    /// numeric cells.
+    #[serde(default)]
+    pub normalize_currency: bool,
+    /// Multi-column priority sort specifications applied to both sides before comparison.
+    #[serde(default)]
+    pub sort_specs: Vec<TableSortSpec>,
 }
 
 fn default_true() -> bool {
@@ -127,6 +155,9 @@ impl Default for TableCompareOptions {
             compare_formulas: false,
             sort_before_compare: false,
             fixed_widths: Vec::new(),
+            normalize_dates: false,
+            normalize_currency: false,
+            sort_specs: Vec::new(),
         }
     }
 }
@@ -930,6 +961,9 @@ pub fn load_table_file_with_options(
     if extra_formats::is_markdown_ext(&ext) {
         return extra_formats::load_markdown_table_from_text(&text, sheet_opt, has_header);
     }
+    if extra_formats::is_sql_ext(&ext) {
+        return extra_formats::load_sql_dump_table_from_text(&text, sheet_opt);
+    }
     load_table_from_text(&text, ext == "json", delimiter, has_header)
 }
 
@@ -978,49 +1012,96 @@ pub fn load_table_file_with_compare_options(
     )
 }
 
-fn parse_flexible_number(s: &str) -> Option<f64> {
+pub(crate) fn parse_flexible_number(s: &str) -> Option<f64> {
     let t = s.trim();
     if t.is_empty() {
         return None;
     }
-    let first_b = t.as_bytes()[0];
-    let maybe_num = first_b.is_ascii_digit()
-        || matches!(first_b, b'+' | b'-' | b'.' | b'$' | 0xC2 | 0xE2);
-    if !maybe_num {
-        return None;
-    }
     if let Ok(v) = t.parse::<f64>() {
-        return v.is_finite().then_some(v);
+        return v.is_finite().then_some(if v == 0.0 { 0.0 } else { v });
     }
-    // Strip common currency prefixes, thousands commas, and trailing `%` using a stack buffer.
-    let stripped = t
-        .trim_start_matches(['$', '¥', '€', '£', '₹'])
-        .trim_end_matches('%')
-        .trim();
-    if stripped.is_empty() || stripped.len() > 64 || !stripped.is_ascii() {
+
+    let mut rest = t;
+    let mut neg = false;
+    if let Some(after) = rest.strip_prefix('-') {
+        neg = true;
+        rest = after.trim_start();
+    } else if let Some(after) = rest.strip_prefix('+') {
+        rest = after.trim_start();
+    }
+
+    // Strip optional leading currency symbol (`$`, `¥`, `￥`, `€`, `£`, `₹`)
+    let mut chars = rest.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, '$' | '¥' | '￥' | '€' | '£' | '₹') {
+            rest = chars.as_str().trim_start();
+            if !neg {
+                if let Some(after) = rest.strip_prefix('-') {
+                    neg = true;
+                    rest = after.trim_start();
+                } else if let Some(after) = rest.strip_prefix('+') {
+                    rest = after.trim_start();
+                }
+            }
+        }
+    }
+
+    // Strip optional trailing `%` or currency symbol
+    rest = rest.trim_end();
+    if let Some(before) = rest.strip_suffix('%') {
+        rest = before.trim_end();
+    } else if let Some(last) = rest.chars().next_back() {
+        if matches!(last, '$' | '¥' | '￥' | '€' | '£' | '₹') {
+            rest = rest[..rest.len() - last.len_utf8()].trim_end();
+        }
+    }
+
+    if rest.is_empty() || rest.len() > 64 || !rest.is_ascii() {
         return None;
     }
+
+    // Validate thousands grouping if commas are present (e.g. `1,234,567.89`)
+    if rest.contains(',') {
+        let int_part = rest.split(['.', 'e', 'E']).next().unwrap_or(rest);
+        if rest[int_part.len()..].contains(',') {
+            return None;
+        }
+        let mut groups = int_part.split(',');
+        let first_grp = groups.next()?;
+        if first_grp.is_empty()
+            || first_grp.len() > 3
+            || !first_grp.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        for grp in groups {
+            if grp.len() != 3 || !grp.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+    }
+
     let mut stack_buf = [0u8; 64];
     let mut len = 0usize;
-    for &b in stripped.as_bytes() {
+    for &b in rest.as_bytes() {
         if b == b',' || b == b'_' {
             continue;
         }
         stack_buf[len] = b;
         len += 1;
     }
-    std::str::from_utf8(&stack_buf[..len])
+    let parsed = std::str::from_utf8(&stack_buf[..len])
         .ok()
         .and_then(|compact| compact.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite())?;
+    let val = if neg { -parsed } else { parsed };
+    Some(if val == 0.0 { 0.0 } else { val })
 }
 
-fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
-    let t = s.trim();
-    if t.len() < 8 || !t.as_bytes()[0].is_ascii_digit() {
+fn parse_date_parts(date_part: &str) -> Option<(i32, u32, u32)> {
+    if date_part.len() < 8 || !date_part.as_bytes()[0].is_ascii_digit() {
         return None;
     }
-    let date_part = t.split(['T', ' ']).next().unwrap_or(t);
     let sep = if date_part.contains('-') {
         '-'
     } else if date_part.contains('/') {
@@ -1037,17 +1118,52 @@ fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
     if it.next().is_some() {
         return None;
     }
+    if s0.is_empty()
+        || s1.is_empty()
+        || s2.is_empty()
+        || !s0.bytes().all(|b| b.is_ascii_digit())
+        || !s1.bytes().all(|b| b.is_ascii_digit())
+        || !s2.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let p0 = s0.parse::<i32>().ok()?;
     let p1 = s1.parse::<u32>().ok()?;
     let p2 = s2.parse::<u32>().ok()?;
     if s0.len() == 4 && (1..=12).contains(&p1) && (1..=31).contains(&p2) {
         return Some((p0, p1, p2));
     }
-    // MM/DD/YYYY
+    // MM/DD/YYYY (or M/D/YYYY)
     if s2.len() == 4 && (1..=12).contains(&p0) && (1..=31).contains(&p1) {
         return Some((p2 as i32, p0 as u32, p1));
     }
     None
+}
+
+fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
+    let t = s.trim();
+    if t.len() < 8 || !t.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let date_part = t.split(['T', ' ']).next().unwrap_or(t);
+    parse_date_parts(date_part)
+}
+
+fn canonicalize_date_string(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.len() < 8 || !t.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let split_pos = t.find(['T', ' ']);
+    let (date_part, time_part) = match split_pos {
+        Some(idx) => (&t[..idx], Some(t[idx + 1..].trim())),
+        None => (t, None),
+    };
+    let (y, m, d) = parse_date_parts(date_part)?;
+    match time_part {
+        Some(tp) if !tp.is_empty() => Some(format!("{y:04}-{m:02}-{d:02} {tp}")),
+        _ => Some(format!("{y:04}-{m:02}-{d:02}")),
+    }
 }
 
 fn parse_summary_number(s: &str) -> Option<f64> {
@@ -1282,7 +1398,24 @@ pub(crate) fn cells_equal_with_rule(
             }
         }
         TableColumnType::Auto => {
-            if let Some(t) = tol {
+            if opts.normalize_dates {
+                if let (Some(da), Some(db)) =
+                    (canonicalize_date_string(sa), canonicalize_date_string(sb))
+                {
+                    if da == db {
+                        return true;
+                    }
+                }
+            }
+            if opts.normalize_currency {
+                if let (Some(fa), Some(fb)) = (parse_flexible_number(sa), parse_flexible_number(sb))
+                {
+                    let effective_tol = tol.filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0);
+                    if (fa - fb).abs() <= effective_tol {
+                        return true;
+                    }
+                }
+            } else if let Some(t) = tol {
                 if t.is_finite() && t >= 0.0 {
                     if let (Some(fa), Some(fb)) =
                         (parse_flexible_number(sa), parse_flexible_number(sb))
@@ -1311,6 +1444,37 @@ fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
     cells_equal_with_rule(a, b, opts, None)
 }
 
+fn normalize_cell_for_signature(raw: &str, opts: &TableCompareOptions) -> String {
+    let trimmed = if opts.ignore_whitespace {
+        raw.trim()
+    } else {
+        raw
+    };
+    if opts.normalize_dates {
+        if let Some(canon) = canonicalize_date_string(trimmed) {
+            return canon;
+        }
+    }
+    if opts.normalize_currency {
+        if let Some(num) = parse_flexible_number(trimmed) {
+            return if num == 0.0 {
+                "0".to_string()
+            } else {
+                num.to_string()
+            };
+        }
+    }
+    if opts.ignore_case {
+        if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(crate) fn make_row_key(
     row: &[String],
     key_cols: &[Option<usize>],
@@ -1323,16 +1487,7 @@ pub(crate) fn make_row_key(
                 .and_then(|i| row.get(i))
                 .map(String::as_str)
                 .unwrap_or("");
-            let trimmed = if opts.ignore_whitespace {
-                raw.trim()
-            } else {
-                raw
-            };
-            if opts.ignore_case {
-                trimmed.to_lowercase()
-            } else {
-                trimmed.to_string()
-            }
+            normalize_cell_for_signature(raw, opts)
         })
         .collect::<Vec<_>>()
         .join("\u{1F}")
@@ -1501,20 +1656,7 @@ fn make_row_signature(
             .and_then(|i| row.get(i))
             .map(String::as_str)
             .unwrap_or("");
-        let trimmed = if opts.ignore_whitespace {
-            raw.trim()
-        } else {
-            raw
-        };
-        if opts.ignore_case {
-            if trimmed.is_ascii() {
-                sig.push_str(&trimmed.to_ascii_lowercase());
-            } else {
-                sig.push_str(&trimmed.to_lowercase());
-            }
-        } else {
-            sig.push_str(trimmed);
-        }
+        sig.push_str(&normalize_cell_for_signature(raw, opts));
         sig.push('\u{1F}');
     }
     sig
@@ -1582,6 +1724,165 @@ fn build_row_sort_key(
         }
     }
     key
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SortKeyValue {
+    Empty,
+    Date(i32, u32, u32),
+    Number(f64),
+    Text(String),
+}
+
+impl Eq for SortKeyValue {}
+
+impl PartialOrd for SortKeyValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SortKeyValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |v: &Self| -> u8 {
+            match v {
+                Self::Empty => 0,
+                Self::Date(..) => 1,
+                Self::Number(_) => 2,
+                Self::Text(_) => 3,
+            }
+        };
+        match (self, other) {
+            (Self::Empty, Self::Empty) => std::cmp::Ordering::Equal,
+            (Self::Date(y1, m1, d1), Self::Date(y2, m2, d2)) => {
+                (y1, m1, d1).cmp(&(y2, m2, d2))
+            }
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            _ => rank(self).cmp(&rank(other)),
+        }
+    }
+}
+
+fn build_typed_sort_value(
+    raw: &str,
+    col_type: TableColumnType,
+    ic: bool,
+    opts: &TableCompareOptions,
+) -> SortKeyValue {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SortKeyValue::Empty;
+    }
+    if col_type == TableColumnType::Date || (col_type == TableColumnType::Auto && opts.normalize_dates)
+    {
+        if let Some((y, m, d)) = parse_canonical_date(trimmed) {
+            return SortKeyValue::Date(y, m, d);
+        }
+    }
+    if col_type != TableColumnType::Text {
+        let num = if col_type == TableColumnType::Number || opts.normalize_currency {
+            parse_flexible_number(trimmed)
+        } else {
+            trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+        };
+        if let Some(n) = num {
+            return SortKeyValue::Number(if n == 0.0 { 0.0 } else { n });
+        }
+    }
+    let val = if opts.ignore_whitespace { trimmed } else { raw };
+    if ic {
+        if val.is_ascii() {
+            SortKeyValue::Text(val.to_ascii_lowercase())
+        } else {
+            SortKeyValue::Text(val.to_lowercase())
+        }
+    } else {
+        SortKeyValue::Text(val.to_string())
+    }
+}
+
+type MultiColSortKey = (Vec<SortKeyValue>, Vec<String>);
+
+fn build_multi_col_sort_key(
+    row: &[String],
+    columns: &[TableColumnInfo],
+    rule_lut: &[Option<&TableColumnRule>],
+    is_left: bool,
+    opts: &TableCompareOptions,
+) -> MultiColSortKey {
+    let mut primary = Vec::with_capacity(opts.sort_specs.len());
+    for spec in &opts.sort_specs {
+        if let Some(col) = columns.get(spec.col_index) {
+            let idx = if is_left {
+                col.left_index
+            } else {
+                col.right_index
+            };
+            let raw = idx
+                .and_then(|i| row.get(i))
+                .map(String::as_str)
+                .unwrap_or("");
+            let rule = rule_lut.get(spec.col_index).copied().flatten();
+            let col_type = rule.map(|r| r.col_type).unwrap_or(TableColumnType::Auto);
+            let ic = rule.and_then(|r| r.ignore_case).unwrap_or(opts.ignore_case);
+            primary.push(build_typed_sort_value(raw, col_type, ic, opts));
+        } else {
+            primary.push(SortKeyValue::Empty);
+        }
+    }
+
+    let mut tie_breaker = Vec::with_capacity(columns.len());
+    for col in columns {
+        if col.ignored {
+            continue;
+        }
+        let idx = if is_left {
+            col.left_index
+        } else {
+            col.right_index
+        };
+        let raw = idx
+            .and_then(|i| row.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        tie_breaker.push(normalize_cell_for_signature(raw, opts));
+    }
+
+    (primary, tie_breaker)
+}
+
+fn cmp_multi_col_sort_keys(
+    a: &MultiColSortKey,
+    b: &MultiColSortKey,
+    specs: &[TableSortSpec],
+) -> std::cmp::Ordering {
+    for (idx, spec) in specs.iter().enumerate() {
+        let ord = a.0[idx].cmp(&b.0[idx]);
+        let directed = if spec.descending { ord.reverse() } else { ord };
+        if directed != std::cmp::Ordering::Equal {
+            return directed;
+        }
+    }
+    a.1.cmp(&b.1)
+}
+
+fn sort_indexed_rows_by_specs<'a>(
+    rows: &mut Vec<IndexedRow<'a>>,
+    columns: &[TableColumnInfo],
+    rule_lut: &[Option<&TableColumnRule>],
+    is_left: bool,
+    opts: &TableCompareOptions,
+) {
+    let mut keyed: Vec<(MultiColSortKey, IndexedRow<'a>)> = rows
+        .drain(..)
+        .map(|item| {
+            let k = build_multi_col_sort_key(item.1, columns, rule_lut, is_left, opts);
+            (k, item)
+        })
+        .collect();
+    keyed.sort_by(|a, b| cmp_multi_col_sort_keys(&a.0, &b.0, &opts.sort_specs));
+    rows.extend(keyed.into_iter().map(|(_, item)| item));
 }
 
 fn sort_indexed_rows<'a>(
@@ -1805,7 +2106,10 @@ pub fn compare_tables(
         .map(|(idx, row)| (idx + 1, row))
         .collect();
 
-    if opts.sort_before_compare {
+    if !opts.sort_specs.is_empty() {
+        sort_indexed_rows_by_specs(&mut left_indexed, &columns, &rule_lut, true, opts);
+        sort_indexed_rows_by_specs(&mut right_indexed, &columns, &rule_lut, false, opts);
+    } else if opts.sort_before_compare {
         sort_indexed_rows(
             &mut left_indexed,
             &columns,
@@ -1849,7 +2153,26 @@ pub fn compare_tables(
             right_buckets.entry(k).or_default().push((orig_no, row));
         }
 
-        if opts.sort_before_compare {
+        if !opts.sort_specs.is_empty() {
+            let mut keyed_order: Vec<(MultiColSortKey, String)> = key_order
+                .into_iter()
+                .map(|k| {
+                    let sort_key = if let Some(first_l) = left_buckets.get(&k).and_then(|v| v.first()) {
+                        build_multi_col_sort_key(first_l.1, &columns, &rule_lut, true, opts)
+                    } else if let Some(first_r) = right_buckets.get(&k).and_then(|v| v.first()) {
+                        build_multi_col_sort_key(first_r.1, &columns, &rule_lut, false, opts)
+                    } else {
+                        (
+                            vec![SortKeyValue::Empty; opts.sort_specs.len()],
+                            Vec::new(),
+                        )
+                    };
+                    (sort_key, k)
+                })
+                .collect();
+            keyed_order.sort_by(|a, b| cmp_multi_col_sort_keys(&a.0, &b.0, &opts.sort_specs));
+            key_order = keyed_order.into_iter().map(|(_, k)| k).collect();
+        } else if opts.sort_before_compare {
             key_order.sort_by(|a, b| a.split('\u{1F}').cmp(b.split('\u{1F}')));
         }
 
@@ -2022,6 +2345,10 @@ enum WorkbookHandle {
         sheets: Vec<String>,
         tables: Vec<ParsedMarkdownTable>,
     },
+    SqlTables {
+        sheets: Vec<String>,
+        tables: Vec<ParsedSqlTable>,
+    },
     Single {
         sheet_name: String,
         table: LoadedTable,
@@ -2077,6 +2404,12 @@ impl WorkbookHandle {
             let tables = extra_formats::parse_markdown_tables(&text)?;
             let sheets = tables.iter().map(|t| t.name.clone()).collect();
             Ok(Self::MarkdownTables { sheets, tables })
+        } else if extra_formats::is_sql_ext(&ext) && opts.fixed_widths.is_empty() {
+            let raw = read_table_file_bounded(path, "对比")?;
+            let (text, _, _, _) = decode_bytes(&raw, None);
+            let tables = extra_formats::load_sql_dump_tables_from_text(&text)?;
+            let sheets = tables.iter().map(|t| t.name.clone()).collect();
+            Ok(Self::SqlTables { sheets, tables })
         } else {
             let raw = read_table_file_bounded(path, "对比")?;
             if sqlite_reader::is_sqlite_magic(&raw) {
@@ -2100,7 +2433,8 @@ impl WorkbookHandle {
             Self::Spreadsheet { sheets, .. }
             | Self::Sqlite { sheets, .. }
             | Self::HtmlTables { sheets, .. }
-            | Self::MarkdownTables { sheets, .. } => sheets.clone(),
+            | Self::MarkdownTables { sheets, .. }
+            | Self::SqlTables { sheets, .. } => sheets.clone(),
             Self::Single { sheet_name, .. } => vec![sheet_name.clone()],
         }
     }
@@ -2110,7 +2444,8 @@ impl WorkbookHandle {
             Self::Spreadsheet { sheets, .. }
             | Self::Sqlite { sheets, .. }
             | Self::HtmlTables { sheets, .. }
-            | Self::MarkdownTables { sheets, .. } => sheets.iter().any(|s| s == name),
+            | Self::MarkdownTables { sheets, .. }
+            | Self::SqlTables { sheets, .. } => sheets.iter().any(|s| s == name),
             Self::Single { sheet_name, .. } => sheet_name == name,
         }
     }
@@ -2135,6 +2470,9 @@ impl WorkbookHandle {
                 Some(name),
                 opts.has_header,
             )),
+            Self::SqlTables { tables, .. } => {
+                Ok(extra_formats::table_from_parsed_sql(tables, Some(name)))
+            }
             Self::Single { table, .. } => Ok(table.clone()),
         }
     }
@@ -2227,7 +2565,7 @@ fn is_xlsx_path(path: &Path) -> bool {
 }
 
 /// Returns true when `path` is an editable table file (`csv`, `tsv`, `txt`, `xlsx`, `xlsm`, `ods`,
-/// or `json`) that can be edited and saved in place.
+/// `json`, `jsonl`, `ndjson`, `md`, or `markdown`) that can be edited and saved in place.
 pub fn is_table_editable(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -2236,7 +2574,17 @@ pub fn is_table_editable(path: &Path) -> bool {
         .to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "csv" | "tsv" | "txt" | "xlsx" | "xlsm" | "ods" | "json"
+        "csv"
+            | "tsv"
+            | "txt"
+            | "xlsx"
+            | "xlsm"
+            | "ods"
+            | "json"
+            | "jsonl"
+            | "ndjson"
+            | "md"
+            | "markdown"
     )
 }
 
@@ -3740,7 +4088,7 @@ pub fn save_table_cell_edits_for_sheet(
     }
     if !is_table_editable(path) {
         return Err(CoreError::InvalidInput(
-            "仅支持将编辑保存回 CSV / TSV / TXT / XLSX / XLSM / ODS / JSON 表格 (Only CSV/TSV/TXT/XLSX/XLSM/ODS/JSON files can be saved in place)"
+            "仅支持将编辑保存回 CSV / TSV / TXT / XLSX / XLSM / ODS / JSON / JSONL / NDJSON / MD 表格 (Only CSV/TSV/TXT/XLSX/XLSM/ODS/JSON/JSONL/NDJSON/MD files can be saved in place)"
                 .into(),
         ));
     }
@@ -3762,6 +4110,12 @@ pub fn save_table_cell_edits_for_sheet(
     }
     if ods_json_edit::is_json_path(path) {
         return ods_json_edit::save_json_cell_edits(path, edits);
+    }
+    if extra_formats::is_jsonl_path(path) {
+        return extra_formats::save_jsonl_cell_edits(path, edits);
+    }
+    if extra_formats::is_markdown_path(path) {
+        return extra_formats::save_markdown_cell_edits(path, sheet_name, has_header, edits);
     }
 
     let raw = read_table_file_bounded(path, "编辑")?;
@@ -3856,7 +4210,7 @@ pub fn apply_table_structural_edits(
     }
     if !is_table_editable(path) {
         return Err(CoreError::InvalidInput(
-            "仅支持对 CSV / TSV / TXT / XLSX / XLSM / ODS / JSON 表格执行结构化编辑 (Only CSV/TSV/TXT/XLSX/XLSM/ODS/JSON files support structural edits)"
+            "仅支持对 CSV / TSV / TXT / XLSX / XLSM / ODS / JSON / JSONL / NDJSON / MD 表格执行结构化编辑 (Only CSV/TSV/TXT/XLSX/XLSM/ODS/JSON/JSONL/NDJSON/MD files support structural edits)"
                 .into(),
         ));
     }
@@ -3875,6 +4229,12 @@ pub fn apply_table_structural_edits(
     }
     if ods_json_edit::is_json_path(path) {
         return ods_json_edit::apply_structural_edits_to_json(path, edits);
+    }
+    if extra_formats::is_jsonl_path(path) {
+        return extra_formats::apply_structural_edits_to_jsonl(path, edits);
+    }
+    if extra_formats::is_markdown_path(path) {
+        return extra_formats::apply_structural_edits_to_markdown(path, sheet_name, edits);
     }
 
     let raw = read_table_file_bounded(path, "编辑")?;
@@ -5564,5 +5924,142 @@ mod tests {
         assert!(json.contains("\"columnSummaries\""));
         assert!(json.contains("\"sumDelta\""));
         assert!(json.contains("\"leftNumericCount\""));
+    }
+
+    #[test]
+    fn normalizes_dates_and_currency_cells_during_comparison() {
+        let l = load(
+            "id,date,amount,rate\n\
+             1,2026/1/2,\"$1,200.50\",12.5%\n\
+             2,2026.01.02,\"￥850.00\",-5%\n\
+             3,2026-03-15,\"€3,400.00\",100%\n\
+             4,2026-05-01,\"£99.95\",0%\n",
+        );
+        let r = load(
+            "id,date,amount,rate\n\
+             1,2026-01-02,1200.5,12.50\n\
+             2,01/02/2026,\"¥850\",-5.0\n\
+             3,03/15/2026,\"3,400\",100\n\
+             4,2026-05-02,\"£100.00\",0.5%\n",
+        );
+
+        // Without normalization, all 4 rows differ
+        let raw_cmp = compare_tables(
+            &l,
+            &r,
+            &TableCompareOptions {
+                key_columns: vec![0],
+                ..Default::default()
+            },
+        );
+        assert_eq!(raw_cmp.stats.same_rows, 0);
+        assert_eq!(raw_cmp.stats.diff_rows, 4);
+
+        // With normalize_dates + normalize_currency, rows 1..3 match and row 4 still reports real diffs
+        let norm_cmp = compare_tables(
+            &l,
+            &r,
+            &TableCompareOptions {
+                key_columns: vec![0],
+                normalize_dates: true,
+                normalize_currency: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(norm_cmp.stats.same_rows, 3);
+        assert_eq!(norm_cmp.stats.diff_rows, 1);
+        assert_eq!(norm_cmp.rows[3].status, TableRowStatus::Diff);
+        assert!(!norm_cmp.rows[3].cells[1].equal);
+        assert!(!norm_cmp.rows[3].cells[2].equal);
+        assert!(!norm_cmp.rows[3].cells[3].equal);
+
+        // Keyless alignment also aligns cleanly with normalization enabled
+        let keyless_norm = compare_tables(
+            &l,
+            &r,
+            &TableCompareOptions {
+                normalize_dates: true,
+                normalize_currency: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(keyless_norm.stats.same_rows, 3);
+        assert_eq!(keyless_norm.stats.diff_rows, 1);
+    }
+
+    #[test]
+    fn multi_column_priority_sort_specs_order_rows_and_align_diffs() {
+        let l = load(
+            "dept,salary,name\n\
+             Sales,20,Bob\n\
+             Eng,100,Alice\n\
+             Sales,100,Dan\n\
+             Eng,5,Carol\n",
+        );
+        let r = load(
+            "dept,salary,name\n\
+             Eng,5,Carol\n\
+             Sales,100,Dan\n\
+             Sales,20,Bob\n\
+             Eng,100,Alice\n",
+        );
+
+        let opts = TableCompareOptions {
+            sort_specs: vec![
+                TableSortSpec {
+                    col_index: 0,
+                    descending: false, // dept ASC: Eng before Sales
+                },
+                TableSortSpec {
+                    col_index: 1,
+                    descending: true, // numeric salary DESC: 100 before 5, 100 before 20
+                },
+            ],
+            ..Default::default()
+        };
+
+        let cmp = compare_tables(&l, &r, &opts);
+        assert_eq!(cmp.stats.same_rows, 4);
+        assert_eq!(cmp.stats.diff_rows, 0);
+
+        let ordered_names: Vec<&str> = cmp
+            .rows
+            .iter()
+            .map(|row| row.cells[2].left.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(ordered_names, vec!["Alice", "Carol", "Dan", "Bob"]);
+
+        // Keyed mode with sort_specs also places rows in priority order including right-only rows
+        let r2 = load(
+            "dept,salary,name\n\
+             Eng,5,Carol\n\
+             Sales,100,Dan\n\
+             Sales,20,Bob\n\
+             Eng,100,Alice\n\
+             Eng,250,Eve\n",
+        );
+        let keyed_cmp = compare_tables(
+            &l,
+            &r2,
+            &TableCompareOptions {
+                key_columns: vec![2],
+                sort_specs: opts.sort_specs,
+                ..Default::default()
+            },
+        );
+        let keyed_names: Vec<&str> = keyed_cmp
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells[2]
+                    .left
+                    .as_deref()
+                    .or(row.cells[2].right.as_deref())
+                    .unwrap_or("")
+            })
+            .collect();
+        assert_eq!(keyed_names, vec!["Eve", "Alice", "Carol", "Dan", "Bob"]);
+        assert_eq!(keyed_cmp.stats.same_rows, 4);
+        assert_eq!(keyed_cmp.stats.right_only_rows, 1);
     }
 }

@@ -19,11 +19,11 @@
       明镜比对 ClearDiff 是由 fwpt.cn 独立研发的纯本地离线专业文件与目录对比合并工作台，所有比对与合并操作均在本机完成，零文件上传。
     </p>
     <ul>
-      <li>Folder Compare, Folder Sync, and 3-Way Folder Merge with DST/timezone tolerance, duplicate finder and disk size breakdown, copy structure only, post-copy SHA-256 verification, visual batch script runner, alignment overrides, linked HTML report packages, snapshots, and xattr comparison.</li>
-      <li>Text Compare, 2-Way/3-Way Merge, grammar element importance rules, line/selection copy &amp; deduplication, rendered Markdown diff preview, Redline HTML reports, Line Details character/hex inspector, and JSON/YAML/XML/TOML 3-way semantic merge.</li>
-      <li>Spreadsheet, table, and SQLite 3 database comparison for CSV, TSV, Fixed-Width, JSON, JSONL, SQLite (.db/.sqlite/.sqlite3), Markdown, HTML, Excel, and OpenDocument with numeric column summaries, 3-way table merge, and in-place formula write-back.</li>
-      <li>Streaming Hex Binary Compare with multi-encoding text column, Binary Analysis Drawer (checksums, Shannon entropy profile, readable strings diff), find/replace, and structure templates, plus 2-Way/3-Way Picture Compare with SSIM/PSNR metrics, HTML report, PSD multi-layer compositing, HEIC/AVIF, Loupe, and Blink modes.</li>
-      <li>Office and PDF document text and visual page comparison with local offline OCR, built-in Git workbench with interactive multi-lane Commit Topology Graph and packfile reading, Windows Registry (.reg) compare, and 12-protocol remote/archive comparison.</li>
+      <li>Folder Compare, Folder Sync, and 3-Way Folder Merge with stateful two-way deletion propagation, real-time watch &amp; scheduled auto-sync, speed/concurrency throttling, Windows RHSA attributes, checksum manifests (SHA-256/MD5/CRC32), DST/timezone tolerance, duplicate finder and disk size breakdown, visual batch scripts, linked HTML reports, snapshots, and .tar.xz atomic write-back.</li>
+      <li>Text &amp; Office Compare, 2-Way/3-Way Merge with OFD/EPUB support, native Word (.docx) tracked-changes redline export, Office visual page diff, word-level 3-way auto-merge &amp; Bezier ribbons, inline review comments, same-file two-range &amp; selection-vs-clipboard diff, streaming replace &amp; large 3-way windows, multi-line string grammar, and structured JSON/YAML/XML/TOML semantic merge.</li>
+      <li>Spreadsheet, table, and SQLite 3 database comparison (CSV/TSV/Fixed-Width/JSON/JSONL/SQLite/SQL dumps/Markdown/HTML/Excel/ODS) with SQLite Schema DDL diff &amp; migration SQL generation, filter expressions, Group-By pivot, date/currency normalization, multi-column priority sort, 3-way table merge, and in-place editing.</li>
+      <li>Streaming Hex Binary Compare with 3-way Hex merge, IPS/BPS binary patches, 14 binary format parsers, custom JSON struct templates, x86_64/ARM64/WASM disassembler, offset bookmarks, and Binary Analysis Drawer, plus Picture Compare (ROI crop, pixel ruler, ICC/bit-depth, SSIM/PSNR, 3-way composite export) and dual-side audio waveform &amp; loudness diff.</li>
+      <li>Built-in Git Advanced Workbench (Amend, Interactive Rebase, Reflog, Worktrees, PR diff URL, Commit Topology Graph) &amp; SVN Workbench (Log/Diff/Blame), Windows Registry (.reg) compare, 12-protocol remote compare with S3 multipart streaming upload, tear-off windows, and dual-session split workbench.</li>
     </ul>
   </description>
   <launchable type="desktop-id">cn.fwpt.ClearDiff.desktop</launchable>
@@ -52,6 +52,12 @@
   </keywords>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.12.0" date="2027-01-02">
+      <url type="details">https://fwpt.cn/cleardiff-changelog.html</url>
+      <description>
+        <p>Major v1.12.0 release adding OFD &amp; EPUB document support, native Word (.docx) tracked-changes redline export with embedded review comments, Office visual page diff, word-level 3-way auto-merge &amp; 3-way SVG Bezier ribbons, multi-line string grammar, inline review comments, same-file two-range &amp; selection-vs-clipboard diff, &gt;64MB streaming replace &amp; 3-way windowing, 12 new syntax languages, stateful two-way sync with deletion propagation, real-time watch &amp; scheduled auto-sync, speed/concurrency throttling, Windows RHSA attributes, checksum manifests, .tar.xz atomic write-back, SQLite Schema DDL diff &amp; migration SQL, SQL INSERT dump loader, table filter expressions / Group-By pivot / date &amp; currency normalization / multi-column sort / JSONL &amp; Markdown editing, image ROI crop / pixel ruler / ICC &amp; bit-depth / 3-way composite export, WAV/AIFF audio waveform diff, 3-way Hex merge, IPS/BPS binary patches, 7 new binary format parsers, custom JSON struct templates, x86_64/ARM64/WASM disassembler &amp; offset bookmarks, Git Amend/Interactive Rebase/Reflog/Worktrees/PR diff URL, SVN Log/Diff/Blame, S3 multipart streaming upload, tear-off detached windows, dual-session split workbench, Windows 11 modern context menu export, and 17-locale full parity (3,376 keys).</p>
+      </description>
+    </release>
     <release version="1.11.0" date="2026-12-31">
       <url type="details">https://fwpt.cn/cleardiff-changelog.html</url>
       <description>

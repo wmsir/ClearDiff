@@ -7,13 +7,25 @@ import type {
   AppPreferences,
   ArchiveCompareMode,
   ArchiveWriteSummary,
+  AudioDiffRegion,
+  AudioWaveformBin,
+  AudioWaveformCompareResult,
+  AudioWaveformMeta,
   AuditLogEntry,
   AuditVerifyReport,
   AwsProfileCredentials,
   BatchRenameOptions,
   BatchRenameReport,
   BatchScriptRunResult,
+  BinaryPatchApplyReport,
+  BinaryPatchFormat,
+  BinaryPatchReport,
   BinaryStructureReport,
+  ChecksumManifestAlgorithm,
+  ChecksumManifestEntry,
+  ChecksumManifestResult,
+  ChecksumVerifyItem,
+  ChecksumVerifyReport,
   CliLaunchArgs,
   CloudOAuthStartRequest,
   CloudOAuthTokenSet,
@@ -24,7 +36,10 @@ import type {
   DelimitedIgnoreRule,
   DemoPathsDto,
   DiffColorPalette,
+  DiffReviewComment,
   DirectoryPatchResult,
+  DisasmArch,
+  DisasmInstruction,
   DuplicateFileEntry,
   DuplicateFileGroup,
   DuplicateGroup,
@@ -46,9 +61,12 @@ import type {
   GitCommitResult,
   GitCompareResult,
   GitConflictStages,
+  GitRebaseStep,
+  GitReflogEntry,
   GitRepoInfo,
   GitStatusEntry,
   GitSubmoduleStatus,
+  GitWorktreeEntry,
   HexAlignedScan,
   HexAlignedScanOptions,
   HexBytePatch,
@@ -70,6 +88,9 @@ import type {
   HexStringStatus,
   HexStringsCompareResult,
   HexTextEncoding,
+  HexThreeWayByteStatus,
+  HexThreeWayMergeReport,
+  HexThreeWayPage,
   HuaweiIapProduct,
   HuaweiIapPurchaseResult,
   HuaweiIapQueryResult,
@@ -81,15 +102,23 @@ import type {
   ImageAlignResult,
   ImageCompareOptions,
   ImageCompareResult,
+  ImageCompositeRegion,
   ImageDiffStats,
+  ImageMetaDto,
   ImageMetadataCompare,
   ImageMetadataCompareResult,
+  ImageRoiRect,
   KnownHostEntry,
+  LargeInlineSpan,
   LargeTextEditSummary,
   LargeTextLineEdit,
   LargeTextPatchSummary,
+  LargeTextReplaceReport,
   LargeTextSearchResult,
+  LargeTextThreeWayWindow,
   LargeTextWindowPair,
+  LargeThreeWayRow,
+  LargeThreeWayRowStatus,
   LargestDirEntry,
   LargestFileEntry,
   LicenseImportIntent,
@@ -103,6 +132,8 @@ import type {
   NestedArchiveEntry,
   OcrEngineInfo,
   OcrResult,
+  OfficeVisualPageCompare,
+  OfficeVisualPageResult,
   PatchApplyOptions,
   PatchApplyResult,
   PatchVisualFile,
@@ -114,6 +145,9 @@ import type {
   PdfPageVisualDiff,
   PdfRenderBackend,
   PortableDeviceInfo,
+  PrDiffPatchResult,
+  PrDiffUrlTarget,
+  RealtimeSyncEventPayload,
   RegCompareResult,
   RegDiffStatus,
   RegDocument,
@@ -131,6 +165,7 @@ import type {
   RemoteTestResult,
   RemoteToRemoteSyncResult,
   RenderedPdfPage,
+  ReportReviewComment,
   SavedSession,
   SavedWorkspace,
   SeatLeaseMode,
@@ -141,6 +176,9 @@ import type {
   SheetDiffSummary,
   ShellMenuStatus,
   SignedCrlPayload,
+  SqliteSchemaDiffItem,
+  SqliteSchemaDiffKind,
+  SqliteSchemaDiffResult,
   SshConfigHint,
   StoreKitEntitlementStatus,
   StoreKitProduct,
@@ -148,6 +186,8 @@ import type {
   StructuredFormat,
   StructuredMergeConflict,
   StructuredMergeResult,
+  SvnBlameLine,
+  SvnLogEntry,
   SyncActionItem,
   SyncExecutionReport,
   SyncOptions,
@@ -158,11 +198,14 @@ import type {
   TableCompareOptions,
   TableCompareResult,
   TableEditResult,
+  TableGroupByEntry,
+  TableGroupByResult,
   TableMergeCell,
   TableMergeResult,
   TableMergeRow,
   TableMergeRowKind,
   TableMergeSummary,
+  TableSortSpec,
   TableStructuralEdit,
   TextDiffOptions,
   TextDiffResult,
@@ -187,7 +230,19 @@ export type {
   AlignmentOverrideRule,
   AppPreferences,
   ArchiveCompareMode,
+  AudioDiffRegion,
+  AudioWaveformBin,
+  AudioWaveformCompareResult,
+  AudioWaveformMeta,
   BatchScriptRunResult,
+  BinaryPatchApplyReport,
+  BinaryPatchFormat,
+  BinaryPatchReport,
+  ChecksumManifestAlgorithm,
+  ChecksumManifestEntry,
+  ChecksumManifestResult,
+  ChecksumVerifyItem,
+  ChecksumVerifyReport,
   CloudOAuthStartRequest,
   CloudOAuthTokenSet,
   ColorReplacementPair,
@@ -195,6 +250,9 @@ export type {
   CopyStructureReport,
   DelimitedIgnoreRule,
   DiffColorPalette,
+  DiffReviewComment,
+  DisasmArch,
+  DisasmInstruction,
   DuplicateFileEntry,
   DuplicateFileGroup,
   ExtensionSizeStat,
@@ -203,6 +261,9 @@ export type {
   FolderEntryNode,
   FolderInsightsReport,
   GitActionResult,
+  GitRebaseStep,
+  GitReflogEntry,
+  GitWorktreeEntry,
   HexChecksumReport,
   HexDiffOnlyPage,
   HexDiffOnlyRow,
@@ -214,14 +275,25 @@ export type {
   HexStringStatus,
   HexStringsCompareResult,
   HexTextEncoding,
+  HexThreeWayByteStatus,
+  HexThreeWayMergeReport,
+  HexThreeWayPage,
   HuaweiIapProduct,
   HuaweiIapPurchaseResult,
   HuaweiIapQueryResult,
   HuaweiIapRestoreResult,
   HuaweiIapStatusDto,
   ImageCompareOptions,
+  ImageCompositeRegion,
   ImageDiffStats,
+  ImageMetaDto,
   ImageMetadataCompareResult,
+  ImageRoiRect,
+  LargeInlineSpan,
+  LargeTextReplaceReport,
+  LargeTextThreeWayWindow,
+  LargeThreeWayRow,
+  LargeThreeWayRowStatus,
   LargestDirEntry,
   LargestFileEntry,
   LineDetailAlignment,
@@ -230,6 +302,8 @@ export type {
   LinkedHtmlReportResult,
   ManualAlignmentPair,
   MergeOptions,
+  OfficeVisualPageCompare,
+  OfficeVisualPageResult,
   PatchVisualFile,
   PatchVisualFileStatus,
   PatchVisualHunk,
@@ -237,6 +311,9 @@ export type {
   PatchVisualRow,
   PdfPageVisualDiff,
   PdfRenderBackend,
+  PrDiffPatchResult,
+  PrDiffUrlTarget,
+  RealtimeSyncEventPayload,
   RegCompareResult,
   RegDiffStatus,
   RegDocument,
@@ -250,17 +327,26 @@ export type {
   RemoteRangeChunk,
   RemoteSecret,
   RenderedPdfPage,
+  ReportReviewComment,
   SessionKind,
+  SqliteSchemaDiffItem,
+  SqliteSchemaDiffKind,
+  SqliteSchemaDiffResult,
   StructuredFormat,
   StructuredMergeConflict,
   StructuredMergeResult,
+  SvnBlameLine,
+  SvnLogEntry,
   TableColumnSummary,
   TableCompareOptions,
+  TableGroupByEntry,
+  TableGroupByResult,
   TableMergeCell,
   TableMergeResult,
   TableMergeRow,
   TableMergeRowKind,
   TableMergeSummary,
+  TableSortSpec,
   TextDiffOptions,
   TextFileDocument,
   TextFileDto,
@@ -273,6 +359,7 @@ export type {
   ZipBatchOp,
   ZipMutationReport,
 };
+import { evaluateTableFilterExprWeb } from './webEngine/sqliteTableWeb';
 import {
   HARMONY_LICENSE_STORAGE_KEY,
   noncommercialLicenseStatus,
@@ -1438,16 +1525,65 @@ export async function compareFolders(
   return web.compareFoldersWeb(leftRoot, rightRoot, options, hooks);
 }
 
+const WEB_SYNC_STATE_DB_PREFIX = 'cleardiff.syncStateDb.v1:';
+
+function syncStateDbStorageKey(leftRoot: string, rightRoot: string): string {
+  return `${WEB_SYNC_STATE_DB_PREFIX}${leftRoot.trim()}\0${rightRoot.trim()}`;
+}
+
+function loadWebSyncStateDb(
+  leftRoot: string,
+  rightRoot: string,
+): import('./webEngine/folderEngine').SyncStateDbWeb | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(syncStateDbStorageKey(leftRoot, rightRoot));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as import('./webEngine/folderEngine').SyncStateDbWeb;
+    if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object') {
+      return parsed;
+    }
+  } catch {
+    // ignore corrupted local baseline
+  }
+  return null;
+}
+
+function saveWebSyncStateDb(
+  leftRoot: string,
+  rightRoot: string,
+  db: import('./webEngine/folderEngine').SyncStateDbWeb,
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(syncStateDbStorageKey(leftRoot, rightRoot), JSON.stringify(db));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export async function planFolderSync(
   leftRoot: string,
   rightRoot: string,
   preset: SyncPreset,
   options: FolderCompareOptions,
+  useStatefulTwoWayDb?: boolean | null,
 ): Promise<SyncPlan> {
   if (isTauriRuntime()) {
-    return invoke<SyncPlan>('plan_folder_sync_cmd', { leftRoot, rightRoot, preset, options });
+    return invoke<SyncPlan>('plan_folder_sync_cmd', {
+      leftRoot,
+      rightRoot,
+      preset,
+      options,
+      useStatefulTwoWayDb: useStatefulTwoWayDb ?? null,
+    });
   }
   const web = await loadWebEngine();
+  if (useStatefulTwoWayDb && preset === 'twoWayUpdate') {
+    const cmp = await web.compareFoldersWeb(leftRoot, rightRoot, options);
+    const prevDb = loadWebSyncStateDb(leftRoot, rightRoot);
+    return web.planStatefulTwoWaySyncWeb(cmp, prevDb);
+  }
   return web.planFolderSyncWeb(leftRoot, rightRoot, preset, options);
 }
 
@@ -1470,14 +1606,28 @@ export async function executeFolderSync(
       backupDir: opts.backupDir ?? null,
       syncPermissions: opts.syncPermissions ?? null,
       verifyAfterCopy: opts.verifyAfterCopy ?? null,
+      useStatefulTwoWayDb: opts.useStatefulTwoWayDb ?? null,
+      maxBytesPerSec: opts.maxBytesPerSec ?? null,
+      maxParallelJobs: opts.maxParallelJobs ?? null,
+      syncWinAttributes: opts.syncWinAttributes ?? null,
     });
   }
   const web = await loadWebEngine();
   const permanent = Boolean(opts.permanentDelete);
-  return web.executeFolderSyncWeb(leftRoot, rightRoot, items, {
+  const report = await web.executeFolderSyncWeb(leftRoot, rightRoot, items, {
     permanentDelete: permanent,
     useTrash: !permanent,
   });
+  if (opts.useStatefulTwoWayDb && report.errors.length === 0) {
+    try {
+      const postCmp = await web.compareFoldersWeb(leftRoot, rightRoot, defaultFolderCompareOptionsIpc());
+      const nextDb = web.buildSyncStateDbFromCompareWeb(postCmp);
+      saveWebSyncStateDb(leftRoot, rightRoot, nextDb);
+    } catch {
+      // best-effort stateful baseline persistence in offline mode
+    }
+  }
+  return report;
 }
 
 export async function compareFoldersThreeWay(
@@ -5525,4 +5675,882 @@ export function decodeHexBytesAsText(
     }
   }
   return new TextDecoder('utf-8', { fatal: false }).decode(buf);
+}
+
+// ============================================================================
+// ClearDiff v1.12.0 APIs: DOCX Redline, Review Comment Reports, Office Visual
+// Diff, Large Text Stream Replace & 3-Way Window, Realtime Auto-Sync Watch,
+// Checksum Manifests, Win11 Modern Menu, SQLite Schema DDL Diff, Table Filter
+// & Group-By Pivot, 3-Way Image Composite, Audio Waveform Compare, Hex 3-Way
+// / IPS-BPS Patch / Custom Struct Template / Disassembler, Git Advanced &
+// Online PR Diff, SVN Deep Workbench, Detached Session Tear-Off Windows
+// ============================================================================
+
+function defaultTextDiffOptionsIpc(): TextDiffOptions {
+  return {
+    ignoreCase: false,
+    whitespace: 'exact',
+    ignoreBlankLines: false,
+    ignoreLineEndings: true,
+    ignoreComments: false,
+    unimportantRegexes: [],
+    algorithm: 'myers',
+    computeInline: true,
+  };
+}
+
+function defaultFolderCompareOptionsIpc(): FolderCompareOptions {
+  return {
+    criteria: 'timestampSize',
+    timestampToleranceSecs: 2,
+    includeMasks: [],
+    excludeMasks: [],
+    ignoreEmptyDirs: false,
+    followSymlinks: false,
+    textRules: defaultTextDiffOptionsIpc(),
+  };
+}
+
+export async function exportDocxRedline(
+  outputPath: string,
+  title: string,
+  author: string,
+  leftText: string,
+  rightText: string,
+  options?: TextDiffOptions | null,
+  comments?: DiffReviewComment[] | null,
+): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>('export_docx_redline_cmd', {
+      outputPath,
+      title,
+      author,
+      leftText,
+      rightText,
+      options: options ?? null,
+      comments: comments ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '导出 Word (.docx) 修订红线文档仅在桌面客户端中提供，离线工作台可改用红线 HTML 报告导出',
+      'Exporting Word (.docx) track-changes redline documents requires the desktop client; use HTML redline report export here',
+    ),
+  );
+}
+
+export async function exportTextDiffHtmlWithComments(
+  leftTitle: string,
+  rightTitle: string,
+  leftText: string,
+  rightText: string,
+  options?: TextDiffOptions | null,
+  comments?: DiffReviewComment[] | null,
+  locale?: string | null,
+): Promise<string> {
+  const effectiveLocale = locale ?? localeTag();
+  if (isTauriRuntime()) {
+    return invoke<string>('export_text_diff_html_with_comments_cmd', {
+      leftTitle,
+      rightTitle,
+      leftText,
+      rightText,
+      options: options ?? null,
+      comments: comments ?? null,
+      locale: effectiveLocale,
+    });
+  }
+  const web = await loadWebEngine();
+  const diff = web.diffTextsWeb(leftText, rightText, options ?? defaultTextDiffOptionsIpc());
+  return web.exportTextDiffHtmlWithCommentsWeb(
+    leftTitle,
+    rightTitle,
+    diff,
+    comments ?? [],
+    effectiveLocale,
+  );
+}
+
+export async function exportDocumentRedlineHtmlWithComments(
+  leftTitle: string,
+  rightTitle: string,
+  leftText: string,
+  rightText: string,
+  options?: TextDiffOptions | null,
+  comments?: DiffReviewComment[] | null,
+  locale?: string | null,
+): Promise<string> {
+  const effectiveLocale = locale ?? localeTag();
+  if (isTauriRuntime()) {
+    return invoke<string>('export_document_redline_html_with_comments_cmd', {
+      leftTitle,
+      rightTitle,
+      leftText,
+      rightText,
+      options: options ?? null,
+      comments: comments ?? null,
+      locale: effectiveLocale,
+    });
+  }
+  const web = await loadWebEngine();
+  const diff = web.diffTextsWeb(leftText, rightText, options ?? defaultTextDiffOptionsIpc());
+  return web.exportDocumentRedlineHtmlWithCommentsWeb(
+    leftTitle,
+    rightTitle,
+    diff,
+    comments ?? [],
+    effectiveLocale,
+  );
+}
+
+export async function compareOfficePagesVisual(
+  leftPath: string,
+  rightPath: string,
+  pageIndex = 0,
+): Promise<OfficeVisualPageCompare> {
+  if (isTauriRuntime()) {
+    return invoke<OfficeVisualPageCompare>('compare_office_pages_visual_cmd', {
+      leftPath,
+      rightPath,
+      pageIndex,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '文档逐页视觉渲染对比仅在桌面客户端中提供，离线工作台可直接使用正文与红线文本对比',
+      'Page-by-page document visual rendering comparison requires the desktop client; use extracted text and redline compare here',
+    ),
+  );
+}
+
+export async function replaceInLargeText(
+  path: string,
+  query: string,
+  replacement: string,
+  caseSensitive = false,
+  isRegex = false,
+  maxReplacements?: number | null,
+  createBak?: boolean | null,
+): Promise<LargeTextReplaceReport> {
+  if (isTauriRuntime()) {
+    return invoke<LargeTextReplaceReport>('replace_in_large_text_cmd', {
+      path,
+      query,
+      replacement,
+      caseSensitive,
+      isRegex,
+      maxReplacements: maxReplacements ?? null,
+      createBak: createBak ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '大文件流式全文查找替换仅在桌面客户端中提供',
+      'Streaming full-file find and replace for huge files requires the desktop client',
+    ),
+  );
+}
+
+export async function readLargeTextThreeWayWindow(
+  basePath: string,
+  leftPath: string,
+  rightPath: string,
+  windowIndex: number,
+  windowLines?: number | null,
+): Promise<LargeTextThreeWayWindow> {
+  if (isTauriRuntime()) {
+    return invoke<LargeTextThreeWayWindow>('read_large_text_three_way_window_cmd', {
+      basePath,
+      leftPath,
+      rightPath,
+      windowIndex,
+      windowLines: windowLines ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '大文件流式三向分窗对比仅在桌面客户端中提供',
+      'Streaming 3-way windowed large-file comparison requires the desktop client',
+    ),
+  );
+}
+
+export async function startRealtimeSyncWatch(
+  watchId: string,
+  leftRoot: string,
+  rightRoot: string,
+  preset: SyncPreset,
+  debounceMs?: number | null,
+  syncOptions?: SyncOptions | null,
+  useStatefulDb?: boolean | null,
+): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('start_realtime_sync_watch_cmd', {
+      watchId,
+      leftRoot,
+      rightRoot,
+      preset,
+      debounceMs: debounceMs ?? null,
+      syncOptions: syncOptions ?? null,
+      useStatefulDb: useStatefulDb ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '目录实时监控自动同步仅在桌面客户端中提供',
+      'Real-time background folder auto-sync watch requires the desktop client',
+    ),
+  );
+}
+
+export async function stopRealtimeSyncWatch(watchId: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('stop_realtime_sync_watch_cmd', { watchId });
+  }
+  return false;
+}
+
+export async function onRealtimeSyncEvent(
+  listener: (payload: RealtimeSyncEventPayload) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen<RealtimeSyncEventPayload>('cleardiff://realtime-sync-event', (event) => {
+    if (event.payload) {
+      listener(event.payload);
+    }
+  });
+}
+
+export async function generateChecksumManifest(
+  root: string,
+  algorithm: ChecksumManifestAlgorithm = 'sha256',
+  maxFiles?: number | null,
+): Promise<ChecksumManifestResult> {
+  if (isTauriRuntime()) {
+    return invoke<ChecksumManifestResult>('generate_checksum_manifest_cmd', {
+      root,
+      algorithm,
+      maxFiles: maxFiles ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const cmp = await web.compareFoldersWeb(root, root, defaultFolderCompareOptionsIpc());
+  const limit = maxFiles && maxFiles > 0 ? maxFiles : 50_000;
+  const files = cmp.entries.filter((e) => !e.isDir && e.left);
+  const collected: Array<{ relPath: string; bytes: Uint8Array }> = [];
+  for (let i = 0; i < files.length && collected.length < limit + 1; i++) {
+    const entry = files[i];
+    if (!entry.left) continue;
+    const bytes = await web.readAnyBytesWeb(entry.left.fullPath);
+    collected.push({ relPath: entry.relPath, bytes });
+  }
+  return web.generateChecksumManifestWeb(collected, algorithm, {
+    root,
+    maxFiles: maxFiles ?? undefined,
+  });
+}
+
+export async function verifyChecksumManifest(
+  root: string,
+  manifestText: string,
+): Promise<ChecksumVerifyReport> {
+  if (isTauriRuntime()) {
+    return invoke<ChecksumVerifyReport>('verify_checksum_manifest_cmd', {
+      root,
+      manifestText,
+    });
+  }
+  const web = await loadWebEngine();
+  const cmp = await web.compareFoldersWeb(root, root, defaultFolderCompareOptionsIpc());
+  const collected: Array<{ relPath: string; bytes: Uint8Array }> = [];
+  for (const entry of cmp.entries) {
+    if (entry.isDir || !entry.left) continue;
+    try {
+      const bytes = await web.readAnyBytesWeb(entry.left.fullPath);
+      collected.push({ relPath: entry.relPath, bytes });
+    } catch {
+      // skip unreadable entries; verifier reports them if listed in manifest
+    }
+  }
+  return web.verifyChecksumManifestWeb(collected, manifestText, { root });
+}
+
+export async function exportWin11ModernMenu(targetDir: string): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>('export_win11_modern_menu_cmd', { targetDir });
+  }
+  throw new Error(
+    trIpc(
+      '导出 Windows 11 新版右键菜单配置包仅在桌面客户端中提供',
+      'Exporting Windows 11 modern context menu packages requires the desktop client',
+    ),
+  );
+}
+
+export async function compareSqliteSchemas(
+  leftPath: string,
+  rightPath: string,
+): Promise<SqliteSchemaDiffResult> {
+  if (isTauriRuntime()) {
+    return invoke<SqliteSchemaDiffResult>('compare_sqlite_schemas_cmd', {
+      leftPath,
+      rightPath,
+    });
+  }
+  const web = await loadWebEngine();
+  const [leftBytes, rightBytes] = await Promise.all([
+    web.readAnyBytesWeb(leftPath),
+    web.readAnyBytesWeb(rightPath),
+  ]);
+  return web.compareSqliteSchemasWeb(leftBytes, rightBytes, leftPath, rightPath);
+}
+
+/**
+ * Evaluates a safe zero-eval table filter expression synchronously against a single row
+ * with zero IPC round-trip (used for instant interactive table filtering).
+ */
+export function evaluateTableFilterSync(
+  expr: string,
+  headers: string[],
+  row: string[],
+): boolean {
+  return evaluateTableFilterExprWeb(expr, headers, row);
+}
+
+export async function evaluateTableFilter(
+  expr: string,
+  headers: string[],
+  rows: string[][],
+): Promise<number[]> {
+  if (isTauriRuntime()) {
+    return invoke<number[]>('evaluate_table_filter_cmd', { expr, headers, rows });
+  }
+  const web = await loadWebEngine();
+  const compiled = web.compileTableFilterExprWeb(expr);
+  const matched: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (compiled.evaluate(headers, rows[i])) {
+      matched.push(i);
+    }
+  }
+  return matched;
+}
+
+export async function computeTableGroupBy(
+  result: TableCompareResult,
+  groupCol: number,
+  valueCol?: number | null,
+): Promise<TableGroupByResult> {
+  if (isTauriRuntime()) {
+    return invoke<TableGroupByResult>('compute_table_group_by_cmd', {
+      result,
+      groupCol,
+      valueCol: valueCol ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.computeTableGroupByWeb(result, groupCol, valueCol ?? null);
+}
+
+export async function composeThreeWayImageMerge(
+  basePath: string,
+  leftPath: string,
+  rightPath: string,
+  defaultSource: 'base' | 'left' | 'right',
+  regions: ImageCompositeRegion[],
+  outputPath: string,
+): Promise<ImageMetaDto> {
+  if (isTauriRuntime()) {
+    return invoke<ImageMetaDto>('compose_three_way_image_merge_cmd', {
+      basePath,
+      leftPath,
+      rightPath,
+      defaultSource,
+      regions,
+      outputPath,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '三向图像区域合成导出仅在桌面客户端中提供',
+      '3-way image region composite export requires the desktop client',
+    ),
+  );
+}
+
+export async function compareAudioWaveforms(
+  leftPath: string,
+  rightPath: string,
+  numBins?: number | null,
+): Promise<AudioWaveformCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<AudioWaveformCompareResult>('compare_audio_waveforms_cmd', {
+      leftPath,
+      rightPath,
+      numBins: numBins ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const [leftBytes, rightBytes] = await Promise.all([
+    web.readAnyBytesWeb(leftPath),
+    web.readAnyBytesWeb(rightPath),
+  ]);
+  return web.compareAudioWaveformsWeb(
+    leftBytes,
+    rightBytes,
+    leftPath,
+    rightPath,
+    numBins ?? 160,
+  );
+}
+
+export async function readHexThreeWayPage(
+  basePath: string,
+  leftPath: string,
+  rightPath: string,
+  offset: number,
+  pageSize?: number | null,
+): Promise<HexThreeWayPage> {
+  if (isTauriRuntime()) {
+    return invoke<HexThreeWayPage>('read_hex_three_way_page_cmd', {
+      basePath,
+      leftPath,
+      rightPath,
+      offset,
+      pageSize: pageSize ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const [baseBytes, leftBytes, rightBytes] = await Promise.all([
+    web.readAnyBytesWeb(basePath),
+    web.readAnyBytesWeb(leftPath),
+    web.readAnyBytesWeb(rightPath),
+  ]);
+  return web.compareHexThreeWayWeb(
+    baseBytes,
+    leftBytes,
+    rightBytes,
+    offset,
+    pageSize ?? 4096,
+  );
+}
+
+export async function mergeHexThreeWay(
+  basePath: string,
+  leftPath: string,
+  rightPath: string,
+  outputPath: string,
+  conflictPolicy: 'left' | 'right' | 'base' = 'left',
+  manualOverrides: HexBytePatch[] = [],
+): Promise<HexThreeWayMergeReport> {
+  if (isTauriRuntime()) {
+    return invoke<HexThreeWayMergeReport>('merge_hex_three_way_cmd', {
+      basePath,
+      leftPath,
+      rightPath,
+      outputPath,
+      conflictPolicy,
+      manualOverrides,
+    });
+  }
+  const web = await loadWebEngine();
+  const [baseBytes, leftBytes, rightBytes] = await Promise.all([
+    web.readAnyBytesWeb(basePath),
+    web.readAnyBytesWeb(leftPath),
+    web.readAnyBytesWeb(rightPath),
+  ]);
+  const merged = web.mergeHexThreeWayBytesWeb(
+    baseBytes,
+    leftBytes,
+    rightBytes,
+    conflictPolicy,
+    manualOverrides,
+  );
+  const savedPath = await web.writeRawBytesWeb(outputPath, merged.mergedBytes);
+  return {
+    outputPath: savedPath,
+    outputSize: merged.outputSize,
+    equalBytes: merged.equalBytes,
+    autoLeftBytes: merged.autoLeftBytes,
+    autoRightBytes: merged.autoRightBytes,
+    conflictBytes: merged.conflictBytes,
+    sha256: merged.sha256,
+  };
+}
+
+export async function exportBinaryPatch(
+  sourcePath: string,
+  targetPath: string,
+  patchPath: string,
+  format: BinaryPatchFormat = 'bps',
+): Promise<BinaryPatchReport> {
+  if (isTauriRuntime()) {
+    return invoke<BinaryPatchReport>('export_binary_patch_cmd', {
+      sourcePath,
+      targetPath,
+      patchPath,
+      format,
+    });
+  }
+  const web = await loadWebEngine();
+  const [sourceBytes, targetBytes] = await Promise.all([
+    web.readAnyBytesWeb(sourcePath),
+    web.readAnyBytesWeb(targetPath),
+  ]);
+  const exported = web.exportBinaryPatchWeb(sourceBytes, targetBytes, format);
+  const savedPath = await web.writeRawBytesWeb(patchPath, exported.patchBytes);
+  return {
+    format: exported.format,
+    patchPath: savedPath,
+    sourceSize: exported.sourceSize,
+    targetSize: exported.targetSize,
+    patchSize: exported.patchSize,
+    hunkCount: exported.hunkCount,
+    sourceCrc32: exported.sourceCrc32,
+    targetCrc32: exported.targetCrc32,
+    patchCrc32: exported.patchCrc32,
+    patchSha256: exported.patchSha256,
+  };
+}
+
+export async function applyBinaryPatch(
+  sourcePath: string,
+  patchPath: string,
+  outputPath: string,
+): Promise<BinaryPatchApplyReport> {
+  if (isTauriRuntime()) {
+    return invoke<BinaryPatchApplyReport>('apply_binary_patch_cmd', {
+      sourcePath,
+      patchPath,
+      outputPath,
+    });
+  }
+  const web = await loadWebEngine();
+  const [sourceBytes, patchBytes] = await Promise.all([
+    web.readAnyBytesWeb(sourcePath),
+    web.readAnyBytesWeb(patchPath),
+  ]);
+  const applied = web.applyBinaryPatchWeb(sourceBytes, patchBytes);
+  const savedPath = await web.writeRawBytesWeb(outputPath, applied.outputBytes);
+  return {
+    format: applied.format,
+    outputPath: savedPath,
+    sourceSize: applied.sourceSize,
+    outputSize: applied.outputSize,
+    appliedHunks: applied.appliedHunks,
+    crcVerified: applied.crcVerified,
+    outputCrc32: applied.outputCrc32,
+    outputSha256: applied.outputSha256,
+  };
+}
+
+export async function parseBinaryCustomTemplate(
+  path: string,
+  templateJson: string,
+): Promise<BinaryStructureReport> {
+  if (isTauriRuntime()) {
+    return invoke<BinaryStructureReport>('parse_binary_custom_template_cmd', {
+      path,
+      templateJson,
+    });
+  }
+  const web = await loadWebEngine();
+  const bytes = await web.readAnyBytesWeb(path);
+  return web.parseBinaryCustomTemplateWeb(bytes, templateJson);
+}
+
+export async function disassembleHexSlice(
+  bytes: Uint8Array | number[],
+  arch: DisasmArch,
+  baseOffset = 0,
+  maxInsns?: number | null,
+): Promise<DisasmInstruction[]> {
+  if (isTauriRuntime()) {
+    return invoke<DisasmInstruction[]>('disassemble_hex_slice_cmd', {
+      bytes: bytes instanceof Uint8Array ? Array.from(bytes) : bytes,
+      arch,
+      baseOffset,
+      maxInsns: maxInsns ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const buf = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  return web.disassembleHexSliceWeb(buf, arch, baseOffset, maxInsns ?? 256);
+}
+
+export async function gitCommitAmend(
+  repoPath: string,
+  message?: string | null,
+  noEdit = false,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_commit_amend_cmd', {
+      repoPath,
+      message: message ?? null,
+      noEdit,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '修正最近一次 Git 提交仅在桌面客户端中提供',
+      'Amending the latest Git commit requires the desktop client',
+    ),
+  );
+}
+
+export async function gitListReflog(
+  repoPath: string,
+  limit?: number | null,
+): Promise<GitReflogEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitReflogEntry[]>('git_list_reflog_cmd', {
+      repoPath,
+      limit: limit ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '查看 Git 引用历史 (Reflog) 仅在桌面客户端中提供',
+      'Viewing Git reflog history requires the desktop client',
+    ),
+  );
+}
+
+export async function gitListWorktrees(repoPath: string): Promise<GitWorktreeEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitWorktreeEntry[]>('git_list_worktrees_cmd', { repoPath });
+  }
+  throw new Error(
+    trIpc(
+      '查看 Git 多工作树列表仅在桌面客户端中提供',
+      'Listing Git worktrees requires the desktop client',
+    ),
+  );
+}
+
+export async function gitRebaseTodoPreview(
+  repoPath: string,
+  ontoRef: string,
+): Promise<GitRebaseStep[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitRebaseStep[]>('git_rebase_todo_preview_cmd', {
+      repoPath,
+      ontoRef,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '交互式变基步骤预览仅在桌面客户端中提供',
+      'Interactive rebase preview requires the desktop client',
+    ),
+  );
+}
+
+export async function gitRunInteractiveRebase(
+  repoPath: string,
+  ontoRef: string,
+  steps: GitRebaseStep[],
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_run_interactive_rebase_cmd', {
+      repoPath,
+      ontoRef,
+      steps,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '执行交互式变基仅在桌面客户端中提供',
+      'Running interactive rebase requires the desktop client',
+    ),
+  );
+}
+
+export async function gitAbortRebase(repoPath: string): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_abort_rebase_cmd', { repoPath });
+  }
+  throw new Error(
+    trIpc(
+      '中止变基操作仅在桌面客户端中提供',
+      'Aborting rebase requires the desktop client',
+    ),
+  );
+}
+
+export async function gitContinueRebase(repoPath: string): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_continue_rebase_cmd', { repoPath });
+  }
+  throw new Error(
+    trIpc(
+      '继续变基操作仅在桌面客户端中提供',
+      'Continuing rebase requires the desktop client',
+    ),
+  );
+}
+
+export async function fetchPrDiffPatch(
+  url: string,
+  authToken?: string | null,
+): Promise<PrDiffPatchResult> {
+  if (isTauriRuntime()) {
+    return invoke<PrDiffPatchResult>('fetch_pr_diff_patch_cmd', {
+      url,
+      authToken: authToken ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '拉取在线合并请求 (PR/MR) 补丁差异仅在桌面客户端中提供',
+      'Fetching online Pull/Merge Request diff patches requires the desktop client',
+    ),
+  );
+}
+
+export async function svnLog(
+  target: string,
+  limit?: number | null,
+): Promise<SvnLogEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<SvnLogEntry[]>('svn_log_cmd', {
+      target,
+      limit: limit ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      'SVN 提交日志查询仅在桌面客户端中提供',
+      'SVN commit log queries require the desktop client',
+    ),
+  );
+}
+
+export async function svnDiff(
+  target: string,
+  revFrom: string,
+  revTo: string,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('svn_diff_cmd', { target, revFrom, revTo });
+  }
+  throw new Error(
+    trIpc(
+      'SVN 版本差异对比仅在桌面客户端中提供',
+      'SVN revision diff requires the desktop client',
+    ),
+  );
+}
+
+export async function svnBlame(
+  target: string,
+  rev?: string | null,
+): Promise<SvnBlameLine[]> {
+  if (isTauriRuntime()) {
+    return invoke<SvnBlameLine[]>('svn_blame_cmd', {
+      target,
+      rev: rev ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      'SVN 逐行追溯标注仅在桌面客户端中提供',
+      'SVN line-by-line blame annotations require the desktop client',
+    ),
+  );
+}
+
+const WEB_DETACHED_SESSION_PREFIX = 'cleardiff.detached.v1:';
+const WEB_DETACHED_SESSION_TTL_MS = 300_000;
+const MAX_WEB_DETACHED_SESSION_BYTES = 64 * 1024;
+
+export async function openDetachedSessionWindow(
+  sessionJson: string,
+  title?: string | null,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('open_detached_session_window_cmd', {
+      sessionJson,
+      title: title ?? null,
+    });
+  }
+  if (isHarmonyRuntime() || typeof window === 'undefined' || typeof window.open !== 'function') {
+    throw new Error(
+      trIpc(
+        '分离独立对比窗口仅在桌面客户端中提供',
+        'Detaching a session into an independent window requires the desktop client',
+      ),
+    );
+  }
+  const trimmed = sessionJson.trim();
+  if (!trimmed) {
+    throw new Error(
+      trIpc('分离窗口会话内容不能为空', 'Detached session payload cannot be empty'),
+    );
+  }
+  if (new TextEncoder().encode(sessionJson).byteLength > MAX_WEB_DETACHED_SESSION_BYTES) {
+    throw new Error(
+      trIpc(
+        '分离窗口会话数据超过 64 KiB 上限',
+        'Detached session payload exceeds 64 KiB limit',
+      ),
+    );
+  }
+  JSON.parse(trimmed);
+  const token = makeUuid().replace(/-/g, '');
+  const key = `${WEB_DETACHED_SESSION_PREFIX}${token}`;
+  try {
+    localStorage.setItem(key, JSON.stringify({ payload: sessionJson, createdAt: Date.now() }));
+  } catch {
+    throw new Error(
+      trIpc('无法保存分离窗口会话缓存', 'Failed to store detached session payload'),
+    );
+  }
+  const baseUrl = window.location.href.split('#')[0];
+  const popup = window.open(`${baseUrl}#detached=${token}`, '_blank', 'noopener');
+  if (!popup) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // ignore cleanup error
+    }
+    throw new Error(
+      trIpc(
+        '浏览器拦截了新窗口弹出，请允许弹窗或在桌面客户端中使用多窗口分离',
+        'Browser blocked the new window; allow popups or use the desktop client for detached windows',
+      ),
+    );
+  }
+  return `detached-${token.slice(0, 12)}`;
+}
+
+export async function consumeDetachedSession(token: string): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('consume_detached_session_cmd', { token });
+  }
+  const clean = token.trim();
+  if (!clean || clean.length > 64 || !/^[A-Za-z0-9-]+$/.test(clean)) {
+    return null;
+  }
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const key = `${WEB_DETACHED_SESSION_PREFIX}${clean}`;
+    const raw = localStorage.getItem(key);
+    localStorage.removeItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { payload?: unknown; createdAt?: unknown };
+    if (
+      typeof parsed?.payload === 'string' &&
+      typeof parsed?.createdAt === 'number' &&
+      Date.now() - parsed.createdAt < WEB_DETACHED_SESSION_TTL_MS
+    ) {
+      return parsed.payload;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
 }

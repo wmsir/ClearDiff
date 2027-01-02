@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "cn.fwpt.cleardiff"
-version = "1.6.3"
+version = "1.12.0"
 
 repositories {
     mavenCentral()

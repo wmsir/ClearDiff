@@ -1,7 +1,7 @@
 cask "cleardiff" do
   arch arm: "arm64", intel: "x64"
 
-  version "1.11.0"
+  version "1.12.0"
   # Replace sha256 values with the published digests from:
   # https://fwpt.cn/downloads/cleardiff/SHA256SUMS.txt
   sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",

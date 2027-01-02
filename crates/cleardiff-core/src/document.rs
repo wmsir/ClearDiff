@@ -62,7 +62,7 @@ pub struct ExtractedDocument {
     pub text: String,
 }
 
-/// Returns `docx`, `doc`, `odt`, `pptx`, `ppt`, `odp`, `rtf`, or `pdf` when the path should open as extracted text.
+/// Returns `docx`, `doc`, `odt`, `pptx`, `ppt`, `odp`, `rtf`, `pdf`, `ofd`, or `epub` when the path should open as extracted text.
 pub fn document_format_of_path(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     document_format_of_name(name)
@@ -80,6 +80,8 @@ pub fn document_format_of_name(name: &str) -> Option<&'static str> {
         "odp" | "otp" => Some("odp"),
         "rtf" => Some("rtf"),
         "pdf" => Some("pdf"),
+        "ofd" => Some("ofd"),
+        "epub" => Some("epub"),
         _ => None,
     }
 }
@@ -109,6 +111,8 @@ pub fn extract_document_bytes_with_options(
         "odt" | "odp" => extract_odf_package(raw)?,
         "rtf" => extract_rtf(raw)?,
         "pdf" => extract_pdf_with_options(raw, opts)?,
+        "ofd" => extract_ofd_package(raw)?,
+        "epub" => extract_epub_package(raw)?,
         _ => {
             return Err(CoreError::Internal(format!(
                 "unhandled document format {format_id}"
@@ -160,6 +164,8 @@ fn note_for(format_id: &str) -> String {
         "odp" => "ODP 幻灯片正文（不含图片） / ODP slide text; images are not included".into(),
         "rtf" => "RTF 正文（不含图片与页眉页脚） / RTF body text; images and headers are not included".into(),
         "pdf" => "PDF 文本层（支持输入密码解密；不含图片与版式；扫描件需先做 OCR） / PDF text layer (supports password decryption; scans require OCR first)".into(),
+        "ofd" => "OFD 版式文档正文（按页提取文本，不含签章与图像） / OFD fixed-layout document text (extracted page by page; stamps and images excluded)".into(),
+        "epub" => "EPUB 电子书正文（按目录阅读顺序提取章节标题与段落，不含图片） / EPUB e-book text (extracted in spine reading order; images excluded)".into(),
         _ => "文档正文提取 / Extracted document text".into(),
     }
 }
@@ -418,6 +424,991 @@ fn extract_odf_package(raw: &[u8]) -> CoreResult<String> {
             )
         })?;
     Ok(extract_odf(&String::from_utf8_lossy(&xml)))
+}
+
+/// Extracts ordered per-slide text blocks from a `.pptx` archive for visual slide preview rendering.
+pub(crate) fn extract_pptx_slide_texts(raw: &[u8], include_formatting: bool) -> CoreResult<Vec<String>> {
+    let mut archive = open_zip(raw)?;
+    let mut total_xml_bytes = 0u64;
+    let mut slide_entries: Vec<(u32, usize, String)> = Vec::new();
+    let mut notes_map: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let Some(raw_name) = archive.name_for_index(i) else {
+            continue;
+        };
+        let name = raw_name.replace('\\', "/");
+        if name.starts_with("ppt/notesSlides/") {
+            notes_map.insert(name.clone(), i);
+        }
+        if let Some(idx) = slide_index(&name) {
+            slide_entries.push((idx, i, name));
+        }
+    }
+    if slide_entries.is_empty() {
+        return Err(CoreError::ParseError(
+            "演示文稿中没有幻灯片正文 / Presentation has no slide text".into(),
+        ));
+    }
+    slide_entries.sort_by_key(|(idx, _, _)| *idx);
+    let mut slides_out = Vec::with_capacity(slide_entries.len());
+    let mut total_chars = 0usize;
+    for (slide_num, zip_idx, name) in slide_entries {
+        let remaining = MAX_TOTAL_XML_BYTES.saturating_sub(total_xml_bytes);
+        let bytes = {
+            let mut file = archive.by_index(zip_idx).map_err(zip_err)?;
+            read_limited(&mut file, &name, remaining)?
+        };
+        total_xml_bytes = total_xml_bytes.saturating_add(bytes.len() as u64);
+        let xml = String::from_utf8_lossy(&bytes);
+        let mut slide_text = normalize_extracted(&extract_ooxml_with_mode(&xml, include_formatting));
+        let notes_name = format!("ppt/notesSlides/notesSlide{slide_num}.xml");
+        if let Some(&notes_idx) = notes_map.get(&notes_name) {
+            let rem = MAX_TOTAL_XML_BYTES.saturating_sub(total_xml_bytes);
+            let notes_bytes = {
+                let mut nf = archive.by_index(notes_idx).map_err(zip_err)?;
+                read_limited(&mut nf, &notes_name, rem)?
+            };
+            total_xml_bytes = total_xml_bytes.saturating_add(notes_bytes.len() as u64);
+            let notes_txt = normalize_extracted(&extract_ooxml_with_mode(
+                &String::from_utf8_lossy(&notes_bytes),
+                include_formatting,
+            ));
+            if !notes_txt.is_empty() {
+                if !slide_text.is_empty() {
+                    slide_text.push('\n');
+                }
+                slide_text.push_str("[Notes] ");
+                slide_text.push_str(&notes_txt);
+            }
+        }
+        total_chars = total_chars.saturating_add(slide_text.chars().count());
+        slides_out.push(slide_text);
+        if total_chars > MAX_EXTRACTED_CHARS {
+            break;
+        }
+    }
+    Ok(slides_out)
+}
+
+const MAX_OFD_PAGES: usize = 10_000;
+const MAX_EPUB_SPINE_ITEMS: usize = 5_000;
+
+fn parent_zip_dir(entry_path: &str) -> &str {
+    match entry_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Safely resolves a ZIP-internal relative or package-root (`/`) reference against `base_dir`,
+/// returning `Err` if path traversal (`..`) attempts to escape the archive root.
+fn resolve_zip_member_path(base_dir: &str, raw_ref: &str) -> CoreResult<String> {
+    let without_frag = raw_ref.split('#').next().unwrap_or(raw_ref).trim();
+    let decoded = percent_decode_uri_path(without_frag).replace('\\', "/");
+    if decoded.is_empty() {
+        return Err(CoreError::ParseError(
+            "文档内部引用路径为空 / Empty internal package path reference".into(),
+        ));
+    }
+    let combined = if let Some(abs) = decoded.strip_prefix('/') {
+        abs.to_string()
+    } else if base_dir.is_empty() {
+        decoded
+    } else {
+        format!("{base_dir}/{decoded}")
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(CoreError::PermissionDenied(format!(
+                    "文档内部引用路径包含非法越界跳转 / Document package reference escapes archive root: {raw_ref}"
+                )));
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() {
+        return Err(CoreError::ParseError(format!(
+            "文档内部引用路径无效 / Invalid internal package reference: {raw_ref}"
+        )));
+    }
+    Ok(stack.join("/"))
+}
+
+fn decode_xml_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    // Check declared XML encoding header (e.g. GB18030 / GBK in legacy Chinese OFD files).
+    let head_ascii = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_ascii_lowercase();
+    if head_ascii.contains("gbk") || head_ascii.contains("gb2312") || head_ascii.contains("gb18030") {
+        let (decoded, _, _) = GB18030.decode(bytes);
+        return decoded.into_owned();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn take_until_close_local<'a>(rest: &'a str, want_local: &str) -> (&'a str, &'a str) {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end) = rest[i + 9..].find("]]>") {
+                i = i + 9 + end + 3;
+                continue;
+            }
+            return (rest, "");
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = rest[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            return (rest, "");
+        }
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let Some((raw, after)) = split_tag(&rest[i..]) else {
+                return (rest, "");
+            };
+            if local_name(raw.trim().trim_start_matches('/')).eq_ignore_ascii_case(want_local) {
+                return (&rest[..i], after);
+            }
+        }
+        i += 1;
+    }
+    (rest, "")
+}
+
+fn find_xml_attr_ci(tag_raw: &str, local_key: &str) -> Option<String> {
+    let bytes = tag_raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < len && bytes[i] == b'/' {
+        return None;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < len && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name_end = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < len && bytes[i] != quote {
+            i += 1;
+        }
+        let val_end = i;
+        if i < len && bytes[i] == quote {
+            i += 1;
+        }
+        let attr_name = &tag_raw[name_start..name_end];
+        let attr_local = attr_name.rsplit(':').next().unwrap_or(attr_name);
+        if attr_local.eq_ignore_ascii_case(local_key) {
+            return Some(xml_unescape(&tag_raw[val_start..val_end]));
+        }
+    }
+    None
+}
+
+fn parse_ofd_doc_roots(ofd_xml: &str) -> Vec<String> {
+    let mut roots = Vec::new();
+    let mut rest = ofd_xml.trim_start_matches('\u{feff}');
+    while !rest.is_empty() {
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        if !tag.closing && !tag.self_closing && tag.local.eq_ignore_ascii_case("DocRoot") {
+            let (inner, next) = take_until_close_local(rest, "DocRoot");
+            rest = next;
+            let val = plain_inner(inner).trim().to_string();
+            if !val.is_empty() {
+                roots.push(val);
+            }
+        }
+    }
+    roots
+}
+
+fn parse_ofd_page_locations(doc_xml: &str) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut rest = doc_xml.trim_start_matches('\u{feff}');
+    let mut in_pages_block = false;
+    let mut saw_pages_block = false;
+    let mut fallback_pages = Vec::new();
+
+    while !rest.is_empty() {
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        if tag.local.eq_ignore_ascii_case("Pages") {
+            if tag.closing {
+                in_pages_block = false;
+            } else if !tag.self_closing {
+                in_pages_block = true;
+                saw_pages_block = true;
+            }
+            continue;
+        }
+        if !tag.closing && tag.local.eq_ignore_ascii_case("Page") {
+            if let Some(loc) = find_xml_attr_ci(tag.raw, "BaseLoc") {
+                let trimmed = loc.trim().to_string();
+                if !trimmed.is_empty() {
+                    if in_pages_block {
+                        pages.push(trimmed);
+                    } else {
+                        fallback_pages.push(trimmed);
+                    }
+                    if pages.len() >= MAX_OFD_PAGES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_pages_block || !pages.is_empty() {
+        pages
+    } else {
+        fallback_pages
+    }
+}
+
+fn extract_ofd_page_text(content_xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = content_xml.trim_start_matches('\u{feff}');
+    let mut in_text_object = false;
+    let mut last_y: Option<f64> = None;
+    let mut wrote_in_object = false;
+    const MAX_OUT_BYTES: usize = MAX_EXTRACTED_CHARS * 4;
+
+    while !rest.is_empty() {
+        if out.len() >= MAX_OUT_BYTES {
+            break;
+        }
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end) = rest[9..].find("]]>") {
+                rest = &rest[9 + end + 3..];
+                continue;
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        if tag.local.eq_ignore_ascii_case("TextObject") {
+            if tag.closing {
+                if wrote_in_object && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                in_text_object = false;
+                last_y = None;
+                wrote_in_object = false;
+            } else if !tag.self_closing {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                in_text_object = true;
+                last_y = None;
+                wrote_in_object = false;
+            }
+            continue;
+        }
+        if !tag.closing && !tag.self_closing && tag.local.eq_ignore_ascii_case("TextCode") {
+            let cur_y = find_xml_attr_ci(tag.raw, "Y").and_then(|v| v.trim().parse::<f64>().ok());
+            let (inner, next) = take_until_close_local(rest, "TextCode");
+            rest = next;
+            let text = plain_inner(inner);
+            if text.is_empty() {
+                continue;
+            }
+            if in_text_object {
+                if wrote_in_object {
+                    if let (Some(prev), Some(curr)) = (last_y, cur_y) {
+                        if (curr - prev).abs() > 1.5 && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                }
+                out.push_str(&text);
+                wrote_in_object = true;
+                if cur_y.is_some() {
+                    last_y = cur_y;
+                }
+            } else {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&text);
+                out.push('\n');
+            }
+        }
+    }
+    normalize_extracted(&out)
+}
+
+fn ofd_page_numeric_sort_key(path: &str) -> (String, u64, String) {
+    let lower = path.to_ascii_lowercase();
+    let num = lower
+        .split('/')
+        .find_map(|seg| {
+            seg.strip_prefix("page_")
+                .or_else(|| seg.strip_prefix("page"))
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(u64::MAX);
+    let prefix = lower
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    (prefix, num, lower)
+}
+
+/// Extracts structured page-by-page text from an OFD (GB/T 33190) ZIP+XML document.
+fn extract_ofd_package(raw: &[u8]) -> CoreResult<String> {
+    let mut archive = open_zip(raw)?;
+    let mut total_xml_bytes = 0u64;
+
+    let mut page_paths: Vec<String> = Vec::new();
+    if let Some(ofd_bytes) = read_zip_named(&mut archive, "OFD.xml", &mut total_xml_bytes)? {
+        let ofd_xml = decode_xml_bytes(&ofd_bytes);
+        let doc_roots = parse_ofd_doc_roots(&ofd_xml);
+        for doc_root in doc_roots {
+            let resolved_doc = resolve_zip_member_path("", &doc_root)?;
+            let doc_dir = parent_zip_dir(&resolved_doc).to_string();
+            let Some(doc_bytes) =
+                read_zip_named(&mut archive, &resolved_doc, &mut total_xml_bytes)?
+            else {
+                continue;
+            };
+            let doc_xml = decode_xml_bytes(&doc_bytes);
+            let locs = parse_ofd_page_locations(&doc_xml);
+            for loc in locs {
+                let candidate = resolve_zip_member_path(&doc_dir, &loc)?;
+                page_paths.push(candidate);
+                if page_paths.len() >= MAX_OFD_PAGES {
+                    break;
+                }
+            }
+            if page_paths.len() >= MAX_OFD_PAGES {
+                break;
+            }
+        }
+    }
+
+    // Fallback when OFD.xml is missing or lacks DocRoot/BaseLoc entries: scan for Pages/Page_*/Content.xml.
+    if page_paths.is_empty() {
+        let mut discovered: Vec<String> = Vec::new();
+        for i in 0..archive.len() {
+            let Some(raw_name) = archive.name_for_index(i) else {
+                continue;
+            };
+            let norm = raw_name.replace('\\', "/");
+            let lower = norm.to_ascii_lowercase();
+            if lower.ends_with("/content.xml") && lower.contains("page") {
+                discovered.push(norm);
+            }
+        }
+        discovered.sort_by_key(|p| ofd_page_numeric_sort_key(p));
+        discovered.truncate(MAX_OFD_PAGES);
+        page_paths = discovered;
+    }
+
+    if page_paths.is_empty() {
+        return Err(CoreError::ParseError(
+            "OFD 压缩包中缺少有效的 OFD.xml 或页面内容 / OFD package is missing valid OFD.xml or page content"
+                .into(),
+        ));
+    }
+
+    let mut out = String::new();
+    let mut total_chars = 0usize;
+    let mut found_any_page_xml = false;
+
+    for (idx, page_path) in page_paths.iter().enumerate() {
+        let page_bytes = read_zip_named(&mut archive, page_path, &mut total_xml_bytes)?;
+        let Some(bytes) = page_bytes else {
+            continue;
+        };
+        found_any_page_xml = true;
+        let xml = decode_xml_bytes(&bytes);
+        let page_text = extract_ofd_page_text(&xml);
+        if !out.is_empty() {
+            out.push_str("\n\n");
+            total_chars += 2;
+        }
+        let header = format!("--- Page {} ---", idx + 1);
+        out.push_str(&header);
+        total_chars += header.len();
+        if !page_text.is_empty() {
+            out.push('\n');
+            out.push_str(&page_text);
+            total_chars = total_chars.saturating_add(1 + page_text.chars().count());
+        }
+        if total_chars > MAX_EXTRACTED_CHARS {
+            break;
+        }
+    }
+
+    if !found_any_page_xml {
+        return Err(CoreError::ParseError(
+            "OFD 页面引用的 Content.xml 不存在 / Referenced OFD page Content.xml entries are missing"
+                .into(),
+        ));
+    }
+
+    Ok(out)
+}
+
+fn parse_epub_container_rootfile(container_xml: &str) -> Option<String> {
+    let mut rest = container_xml.trim_start_matches('\u{feff}');
+    while !rest.is_empty() {
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        if !tag.closing && tag.local.eq_ignore_ascii_case("rootfile") {
+            if let Some(path) = find_xml_attr_ci(tag.raw, "full-path") {
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_epub_readable_media_type(media_type: &str, href: &str) -> bool {
+    let mt = media_type.trim().to_ascii_lowercase();
+    if matches!(
+        mt.as_str(),
+        "application/xhtml+xml" | "text/html" | "application/x-dtbook+xml" | "text/xml"
+    ) {
+        return true;
+    }
+    if mt.is_empty() {
+        let lower = href.split('#').next().unwrap_or(href).to_ascii_lowercase();
+        return lower.ends_with(".xhtml")
+            || lower.ends_with(".html")
+            || lower.ends_with(".htm")
+            || lower.ends_with(".xml");
+    }
+    false
+}
+
+fn parse_epub_opf_chapter_hrefs(opf_xml: &str) -> Vec<String> {
+    let mut manifest: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut manifest_order: Vec<(String, String)> = Vec::new();
+    let mut spine_ids: Vec<String> = Vec::new();
+    let mut in_manifest = false;
+    let mut in_spine = false;
+
+    let mut rest = opf_xml.trim_start_matches('\u{feff}');
+    while !rest.is_empty() {
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        if tag.local.eq_ignore_ascii_case("manifest") {
+            if tag.closing {
+                in_manifest = false;
+            } else if !tag.self_closing {
+                in_manifest = true;
+            }
+            continue;
+        }
+        if tag.local.eq_ignore_ascii_case("spine") {
+            if tag.closing {
+                in_spine = false;
+            } else if !tag.self_closing {
+                in_spine = true;
+            }
+            continue;
+        }
+        if in_manifest && !tag.closing && tag.local.eq_ignore_ascii_case("item") {
+            if let (Some(id), Some(href)) = (
+                find_xml_attr_ci(tag.raw, "id"),
+                find_xml_attr_ci(tag.raw, "href"),
+            ) {
+                let media_type = find_xml_attr_ci(tag.raw, "media-type").unwrap_or_default();
+                let id_trim = id.trim().to_string();
+                let href_trim = href.trim().to_string();
+                if !id_trim.is_empty() && !href_trim.is_empty() {
+                    manifest_order.push((href_trim.clone(), media_type.clone()));
+                    manifest.insert(id_trim, (href_trim, media_type));
+                }
+            }
+            continue;
+        }
+        if in_spine && !tag.closing && tag.local.eq_ignore_ascii_case("itemref") {
+            if let Some(idref) = find_xml_attr_ci(tag.raw, "idref") {
+                let trimmed = idref.trim().to_string();
+                if !trimmed.is_empty() && spine_ids.len() < MAX_EPUB_SPINE_ITEMS {
+                    spine_ids.push(trimmed);
+                }
+            }
+        }
+    }
+
+    let mut hrefs = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !spine_ids.is_empty() {
+        for idref in spine_ids {
+            if let Some((href, media_type)) = manifest.get(&idref) {
+                if is_epub_readable_media_type(media_type, href) {
+                    let dedup_key = href.split('#').next().unwrap_or(href).to_string();
+                    if seen.insert(dedup_key) {
+                        hrefs.push(href.clone());
+                    }
+                }
+            }
+        }
+    } else {
+        for (href, media_type) in manifest_order {
+            if is_epub_readable_media_type(&media_type, &href) {
+                let dedup_key = href.split('#').next().unwrap_or(&href).to_string();
+                if seen.insert(dedup_key) {
+                    hrefs.push(href);
+                    if hrefs.len() >= MAX_EPUB_SPINE_ITEMS {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    hrefs
+}
+
+fn push_collapsed_html_text(out: &mut String, text: &str, preserve_ws: bool) {
+    if preserve_ws {
+        out.push_str(text);
+        return;
+    }
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space {
+            if !out.is_empty() && !out.ends_with(['\n', '\t', ' ']) {
+                out.push(' ');
+            }
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    if pending_space && !out.is_empty() && !out.ends_with(['\n', '\t', ' ']) {
+        out.push(' ');
+    }
+}
+
+fn ensure_line_break(out: &mut String, double: bool) {
+    pop_trailing_spaces(out);
+    if out.is_empty() {
+        return;
+    }
+    if double {
+        if !out.ends_with("\n\n") {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+    } else if !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn extract_xhtml_chapter_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html.trim_start_matches('\u{feff}');
+    let mut skip_depth = 0i32;
+    let mut pre_depth = 0i32;
+    let mut cell_depth = 0i32;
+    const MAX_OUT_BYTES: usize = MAX_EXTRACTED_CHARS * 4;
+
+    while !rest.is_empty() {
+        if out.len() >= MAX_OUT_BYTES {
+            break;
+        }
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            let after_open = &rest[9..];
+            if let Some(end) = after_open.find("]]>") {
+                if skip_depth == 0 {
+                    push_collapsed_html_text(&mut out, &after_open[..end], pre_depth > 0);
+                }
+                rest = &after_open[end + 3..];
+                continue;
+            }
+            if skip_depth == 0 {
+                push_collapsed_html_text(&mut out, after_open, pre_depth > 0);
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            if skip_depth == 0 {
+                let decoded = html_unescape(&rest[..end]);
+                push_collapsed_html_text(&mut out, &decoded, pre_depth > 0);
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        let lower = tag.local.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "head" | "script" | "style" | "noscript" | "title"
+        ) {
+            if tag.closing {
+                skip_depth = (skip_depth - 1).max(0);
+            } else if !tag.self_closing {
+                skip_depth += 1;
+            }
+            continue;
+        }
+        if skip_depth > 0 {
+            continue;
+        }
+        match lower.as_str() {
+            "pre" => {
+                if tag.closing {
+                    pre_depth = (pre_depth - 1).max(0);
+                    ensure_line_break(&mut out, true);
+                } else if !tag.self_closing {
+                    ensure_line_break(&mut out, true);
+                    pre_depth += 1;
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if tag.closing || !tag.self_closing {
+                    ensure_line_break(&mut out, true);
+                }
+            }
+            "p" | "div" | "section" | "article" | "blockquote" | "header" | "footer"
+            | "aside" | "dt" | "dd" | "figcaption" | "caption" | "ul" | "ol" | "dl"
+            | "table" => {
+                if cell_depth == 0 {
+                    if tag.closing {
+                        ensure_line_break(&mut out, lower == "p" || lower == "blockquote");
+                    } else if !tag.self_closing {
+                        ensure_line_break(&mut out, false);
+                    }
+                } else if tag.closing {
+                    pop_trailing_spaces(&mut out);
+                    if !out.ends_with(['\t', '\n', ' ']) {
+                        out.push(' ');
+                    }
+                }
+            }
+            "li" => {
+                if tag.closing {
+                    ensure_line_break(&mut out, false);
+                } else if !tag.self_closing {
+                    ensure_line_break(&mut out, false);
+                    out.push_str("- ");
+                }
+            }
+            "td" | "th" => {
+                if tag.closing {
+                    cell_depth = (cell_depth - 1).max(0);
+                    pop_trailing_spaces(&mut out);
+                    out.push('\t');
+                } else if !tag.self_closing {
+                    cell_depth += 1;
+                }
+            }
+            "tr" => {
+                if tag.closing {
+                    pop_trailing_spaces(&mut out);
+                    if out.ends_with('\t') {
+                        out.pop();
+                    }
+                    ensure_line_break(&mut out, false);
+                }
+            }
+            "br" => {
+                pop_trailing_spaces(&mut out);
+                out.push('\n');
+            }
+            "hr" => {
+                ensure_line_break(&mut out, false);
+                out.push_str("---\n");
+            }
+            _ => {}
+        }
+    }
+    normalize_extracted(&out)
+}
+
+/// Extracts readable chapter text in `<spine>` reading order from an EPUB (ZIP+XML) e-book.
+fn extract_epub_package(raw: &[u8]) -> CoreResult<String> {
+    let mut archive = open_zip(raw)?;
+    let mut total_xml_bytes = 0u64;
+
+    let mut opf_path: Option<String> = None;
+    if let Some(container_bytes) =
+        read_zip_named(&mut archive, "META-INF/container.xml", &mut total_xml_bytes)?
+    {
+        let container_xml = decode_xml_bytes(&container_bytes);
+        if let Some(full_path) = parse_epub_container_rootfile(&container_xml) {
+            opf_path = Some(resolve_zip_member_path("", &full_path)?);
+        }
+    }
+
+    if opf_path.is_none() {
+        let mut candidates: Vec<String> = Vec::new();
+        for i in 0..archive.len() {
+            if let Some(raw_name) = archive.name_for_index(i) {
+                let norm = raw_name.replace('\\', "/");
+                if norm.to_ascii_lowercase().ends_with(".opf") {
+                    candidates.push(norm);
+                }
+            }
+        }
+        candidates.sort();
+        opf_path = candidates.into_iter().next();
+    }
+
+    let opf_path = opf_path.ok_or_else(|| {
+        CoreError::ParseError(
+            "EPUB 压缩包中缺少 META-INF/container.xml 或 .opf 清单 / EPUB package is missing META-INF/container.xml or root .opf manifest"
+                .into(),
+        )
+    })?;
+
+    let opf_bytes = read_zip_named(&mut archive, &opf_path, &mut total_xml_bytes)?
+        .ok_or_else(|| {
+            CoreError::ParseError(format!(
+                "EPUB 压缩包中缺少根清单文件 {opf_path} / EPUB package is missing root manifest {opf_path}"
+            ))
+        })?;
+    let opf_dir = parent_zip_dir(&opf_path).to_string();
+    let opf_xml = decode_xml_bytes(&opf_bytes);
+    let chapter_hrefs = parse_epub_opf_chapter_hrefs(&opf_xml);
+
+    if chapter_hrefs.is_empty() {
+        return Err(CoreError::ParseError(
+            "EPUB 清单中未找到可读章节 / EPUB manifest contains no readable chapters".into(),
+        ));
+    }
+
+    let mut chapters: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    for href in &chapter_hrefs {
+        let resolved = resolve_zip_member_path(&opf_dir, href)?;
+        let Some(ch_bytes) = read_zip_named(&mut archive, &resolved, &mut total_xml_bytes)? else {
+            continue;
+        };
+        let html = decode_xml_bytes(&ch_bytes);
+        let text = extract_xhtml_chapter_text(&html);
+        if !text.is_empty() {
+            total_chars = total_chars.saturating_add(text.chars().count());
+            chapters.push(text);
+            if total_chars > MAX_EXTRACTED_CHARS {
+                break;
+            }
+        }
+    }
+
+    if chapters.is_empty() {
+        return Err(CoreError::ParseError(
+            "EPUB 章节中没有可提取的正文文本 / EPUB chapters contain no extractable body text"
+                .into(),
+        ));
+    }
+
+    if chapters.len() == 1 {
+        return Ok(chapters.remove(0));
+    }
+
+    let mut out = String::new();
+    for (idx, chapter) in chapters.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("--- Chapter {} ---\n", idx + 1));
+        out.push_str(chapter);
+    }
+    Ok(out)
 }
 
 fn slide_index(name: &str) -> Option<u32> {
@@ -2616,7 +3607,7 @@ fn decode_html_entity(ent: &str) -> Option<char> {
         return Some(ch);
     }
     match ent {
-        "nbsp" => Some(' '),
+        "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
         "mdash" => Some('—'),
         "ndash" => Some('–'),
         "hellip" => Some('…'),
@@ -2624,11 +3615,17 @@ fn decode_html_entity(ent: &str) -> Option<char> {
         "rsquo" => Some('’'),
         "ldquo" => Some('“'),
         "rdquo" => Some('”'),
+        "laquo" => Some('«'),
+        "raquo" => Some('»'),
         "copy" => Some('©'),
         "reg" => Some('®'),
+        "trade" => Some('™'),
         "times" => Some('×'),
         "divide" => Some('÷'),
         "middot" => Some('·'),
+        "bull" => Some('•'),
+        "plusmn" => Some('±'),
+        "deg" => Some('°'),
         _ => None,
     }
 }
@@ -4103,5 +5100,207 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(media_only.text.starts_with("Section\n\n--- Embedded Media ---\n[Media] word/media/stamp.bin (13B, sha256="));
+    }
+
+    #[test]
+    fn ofd_extracts_multipage_textcodes_with_separators_and_guards() {
+        let ofd_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.1" DocType="OFD">
+  <ofd:DocBody>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#;
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:TemplatePage ID="100" BaseLoc="Tpls/Tpl_0/Content.xml"/>
+  </ofd:CommonData>
+  <ofd:Pages>
+    <ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/>
+    <ofd:Page ID="2" BaseLoc="Pages/Page_1/Content.xml"/>
+  </ofd:Pages>
+</ofd:Document>"#;
+        let page0 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content>
+    <ofd:Layer ID="10">
+      <ofd:TextObject ID="11" Boundary="10 10 100 20">
+        <ofd:TextCode X="0" Y="5">增值税电子普通发票</ofd:TextCode>
+        <ofd:TextCode X="40" Y="5"> &amp; 校验码</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="12" Boundary="10 30 100 20">
+        <ofd:TextCode X="0" Y="5">金额: 1000.00</ofd:TextCode>
+        <ofd:TextCode X="0" Y="12">税额: 60.00</ofd:TextCode>
+      </ofd:TextObject>
+    </ofd:Layer>
+  </ofd:Content>
+</ofd:Page>"#;
+        // Second page uses unprefixed local-name <TextCode> as permitted by XML default namespaces.
+        let page1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Page xmlns="http://www.ofdspec.org/2016">
+  <Content>
+    <Layer ID="20">
+      <TextObject ID="21">
+        <TextCode X="0" Y="5">第二页：商品明细 &lt;A&gt;</TextCode>
+      </TextObject>
+    </Layer>
+  </Content>
+</Page>"#;
+        let bytes = zip_stored(&[
+            ("OFD.xml", ofd_xml),
+            ("Doc_0/Document.xml", doc_xml),
+            ("Doc_0/Pages/Page_0/Content.xml", page0),
+            ("Doc_0/Pages/Page_1/Content.xml", page1),
+            (
+                "Doc_0/Tpls/Tpl_0/Content.xml",
+                r#"<ofd:Page><ofd:TextCode>TEMPLATE_SHOULD_NOT_APPEAR</ofd:TextCode></ofd:Page>"#,
+            ),
+        ]);
+
+        assert_eq!(document_format_of_name("invoice.OFD"), Some("ofd"));
+        assert_eq!(
+            detect_session_kind(Path::new("a.ofd"), Path::new("b.ofd"), None),
+            SessionKind::TextCompare
+        );
+
+        let extracted = extract_document_bytes("invoice.ofd", &bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(extracted.format_id, "ofd");
+        let p1_pos = extracted.text.find("--- Page 1 ---").unwrap();
+        let p2_pos = extracted.text.find("--- Page 2 ---").unwrap();
+        assert!(p1_pos < p2_pos, "{}", extracted.text);
+        assert!(extracted.text.contains("增值税电子普通发票 & 校验码"), "{}", extracted.text);
+        assert!(extracted.text.contains("金额: 1000.00\n税额: 60.00"), "{}", extracted.text);
+        assert!(extracted.text.contains("第二页：商品明细 <A>"), "{}", extracted.text);
+        assert!(!extracted.text.contains("TEMPLATE_SHOULD_NOT_APPEAR"));
+
+        // Rejects path traversal in DocRoot / BaseLoc.
+        let evil_ofd = zip_stored(&[(
+            "OFD.xml",
+            r#"<ofd:OFD><ofd:DocBody><ofd:DocRoot>../../etc/passwd</ofd:DocRoot></ofd:DocBody></ofd:OFD>"#,
+        )]);
+        assert!(extract_document_bytes("evil.ofd", &evil_ofd).is_err());
+
+        // Rejects empty/invalid OFD archive.
+        let empty_ofd = zip_stored(&[("readme.txt", "not an ofd")]);
+        assert!(extract_document_bytes("broken.ofd", &empty_ofd).is_err());
+    }
+
+    #[test]
+    fn epub_extracts_spine_reading_order_chapters_and_strips_tags_safely() {
+        let container_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+        let opf_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <manifest>
+    <item id="ch2" href="Text/Chapter%202.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="css" href="Styles/book.css" media-type="text/css"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"#;
+        let ch1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head>
+    <title>Hidden Head Title</title>
+    <style>body { color: red; }</style>
+    <script>alert('xss');</script>
+  </head>
+  <body>
+    <h1>第一章：开端</h1>
+    <p>第一段正文包含 <em>强调词</em> &amp; 实体&mdash;破折号&nbsp;空格。</p>
+    <ul><li>要点一</li><li>要点二</li></ul>
+  </body>
+</html>"#;
+        let ch2 = r#"<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h2>Chapter 2: Tables</h2>
+    <table>
+      <tr><th>Item</th><th>Qty</th></tr>
+      <tr><td>Alpha</td><td>42</td></tr>
+    </table>
+    <p>Final paragraph.</p>
+  </body>
+</html>"#;
+
+        // Deliberately store ch2 before ch1 in ZIP to verify spine order is respected.
+        let bytes = zip_stored(&[
+            ("OEBPS/Text/Chapter 2.xhtml", ch2),
+            ("META-INF/container.xml", container_xml),
+            ("OEBPS/content.opf", opf_xml),
+            ("OEBPS/Styles/book.css", "body { font-size: 12pt; }"),
+            ("OEBPS/Text/ch1.xhtml", ch1),
+        ]);
+
+        assert_eq!(document_format_of_name("novel.EPUB"), Some("epub"));
+        assert_eq!(
+            detect_session_kind(Path::new("a.epub"), Path::new("b.epub"), None),
+            SessionKind::TextCompare
+        );
+
+        let extracted = extract_document_bytes("novel.epub", &bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(extracted.format_id, "epub");
+        let pos1 = extracted.text.find("第一章：开端").unwrap();
+        let pos2 = extracted.text.find("Chapter 2: Tables").unwrap();
+        assert!(pos1 < pos2, "spine order must place ch1 before ch2: {}", extracted.text);
+        assert!(extracted.text.contains("第一段正文包含 强调词 & 实体—破折号 空格。"), "{}", extracted.text);
+        assert!(extracted.text.contains("- 要点一"), "{}", extracted.text);
+        assert!(extracted.text.contains("Alpha\t42"), "{}", extracted.text);
+        assert!(!extracted.text.contains("Hidden Head Title"));
+        assert!(!extracted.text.contains("alert('xss')"));
+        assert!(!extracted.text.contains("color: red"));
+        assert!(!extracted.text.contains("<h1>"));
+
+        // Rejects path traversal in container.xml / manifest href.
+        let evil_epub = zip_stored(&[(
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="../../../secret.opf"/></rootfiles></container>"#,
+        )]);
+        assert!(extract_document_bytes("evil.epub", &evil_epub).is_err());
+    }
+
+    #[test]
+    fn ofd_and_epub_enforce_zip_bomb_entry_size_caps() {
+        // Construct a highly compressible 33 MiB payload (> 32 MiB MAX_ENTRY_BYTES) that
+        // deflates down to ~34 KB, verifying both OFD and EPUB reject ZIP bombs cleanly.
+        let bomb_body = "A".repeat(33 * 1024 * 1024);
+
+        let ofd_bomb = zip_stored(&[
+            (
+                "OFD.xml",
+                r#"<ofd:OFD><ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>"#,
+            ),
+            (
+                "Doc_0/Document.xml",
+                r#"<ofd:Document><ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages></ofd:Document>"#,
+            ),
+            ("Doc_0/Pages/Page_0/Content.xml", &bomb_body),
+        ]);
+        let ofd_err = extract_document_bytes("bomb.ofd", &ofd_bomb).unwrap_err();
+        assert!(matches!(ofd_err, CoreError::FileTooLarge(_)), "got {ofd_err:?}");
+
+        let epub_bomb = zip_stored(&[
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                r#"<package><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+            ),
+            ("OEBPS/ch1.xhtml", &bomb_body),
+        ]);
+        let epub_err = extract_document_bytes("bomb.epub", &epub_bomb).unwrap_err();
+        assert!(matches!(epub_err, CoreError::FileTooLarge(_)), "got {epub_err:?}");
     }
 }

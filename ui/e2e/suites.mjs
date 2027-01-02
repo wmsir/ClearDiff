@@ -123,6 +123,21 @@ async function scenarioHomeWorkbench({ browser, baseUrl, viewport }) {
     assert(tdCount >= 10, `Expected >= 10 text demo rows, got ${tdCount}`);
     await session.assertHealthy('Home -> Text Compare Demo');
 
+    // v1.12.0: Dual-Session Split Workbench toggle (with Folder + Text tabs open)
+    const splitToggleBtn = page.locator('[data-testid="btn-toggle-split-workbench"]');
+    await splitToggleBtn.waitFor({ state: 'visible' });
+    await splitToggleBtn.click();
+    const splitBar = page.locator('[data-testid="split-workbench-bar"]');
+    await splitBar.waitFor({ state: 'visible' });
+    await page.locator('[data-testid="split-pane-primary"]').waitFor({ state: 'visible' });
+    await page.locator('[data-testid="split-pane-secondary"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Home Workbench v1.12.0 Dual-Session Split Workbench active');
+    await splitBar.locator('[data-testid="btn-split-swap"]').click();
+    await page.waitForTimeout(80);
+    await session.assertHealthy('Home Workbench v1.12.0 Split Workbench swapped');
+    await splitBar.locator('[data-testid="btn-split-close"]').click();
+    await splitBar.waitFor({ state: 'hidden' });
+
     // v1.9.0: Launch Registry Compare Demo from HomeView -> verify clean render & zero header clipping
     await launchHomeDemo(page, 'registryCompare');
     const regView = page.locator('.session-view:visible[data-testid="registry-compare-view"]');
@@ -294,7 +309,27 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await batchScriptModal.locator('[data-testid="btn-bs-close"]').click();
     await batchScriptModal.waitFor({ state: 'hidden' });
 
-    // v1.8.0 + v1.11.0: Folder Sync backup-on-overwrite directory input, permissions & verify-after-copy toggles
+    // v1.12.0: Checksum Manifest Modal (Generate SHA-256 -> Send to Verify -> Verify table)
+    const cmBtn = page.locator('.session-view:visible [data-testid="btn-fc-checksum-manifest"]');
+    await cmBtn.waitFor({ state: 'visible' });
+    await cmBtn.click();
+    const cmModal = page.locator('[data-testid="checksum-manifest-modal"]');
+    await cmModal.waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Compare v1.12.0 Checksum Manifest Modal (initial)');
+    await cmModal.locator('[data-testid="btn-cm-generate"]').click();
+    await cmModal.locator('[data-testid="textarea-cm-generated"]').waitFor({ state: 'visible' });
+    const generatedManifest = await cmModal.locator('[data-testid="textarea-cm-generated"]').inputValue();
+    assert(generatedManifest.trim().length > 20, 'Generated SHA-256 manifest should contain file hashes');
+    await session.assertHealthy('Folder Compare v1.12.0 Checksum Manifest Modal (Generated)');
+    await cmModal.locator('[data-testid="btn-cm-send-to-verify"]').click();
+    await cmModal.locator('[data-testid="cm-pane-verify"]').waitFor({ state: 'visible' });
+    await cmModal.locator('[data-testid="btn-cm-verify"]').click();
+    await cmModal.locator('[data-testid="cm-verify-table"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Compare v1.12.0 Checksum Manifest Modal (Verified)');
+    await cmModal.locator('[data-testid="btn-cm-close"]').click();
+    await cmModal.waitFor({ state: 'hidden' });
+
+    // v1.8.0 + v1.11.0 + v1.12.0: Folder Sync backupDir, Stateful 2-Way DB, Win Attrs, Speed/Concurrency & Realtime Sync Bar
     await launchHomeDemo(page, 'folderSync');
     const syncBackupInput = page.locator('.session-view:visible [data-testid="sync-backup-dir-input"]');
     await syncBackupInput.waitFor({ state: 'visible' });
@@ -313,7 +348,35 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await syncVerifyChk.check();
     assert(await syncVerifyChk.isChecked(), 'Folder Sync SHA-256 verify-after-copy checkbox should check');
     await syncVerifyChk.uncheck();
-    await session.assertHealthy('Folder Sync v1.11.0 backupDir, permissions & verifyAfterCopy bar');
+
+    // v1.12.0: Stateful Sync DB, Win Attrs, Speed Limit, Concurrency & Realtime Sync Bar
+    const statefulChk = page.locator('.session-view:visible [data-testid="chk-sync-stateful-db"]');
+    await statefulChk.waitFor({ state: 'visible' });
+    await statefulChk.check();
+    assert(await statefulChk.isChecked(), 'Stateful 2-Way DB checkbox should check');
+    await statefulChk.uncheck();
+
+    const winAttrsChk = page.locator('.session-view:visible [data-testid="chk-sync-win-attrs"]');
+    await winAttrsChk.waitFor({ state: 'visible' });
+    await winAttrsChk.check();
+    assert(await winAttrsChk.isChecked(), 'Sync Win Attributes checkbox should check');
+    await winAttrsChk.uncheck();
+
+    const maxMbpsInput = page.locator('.session-view:visible [data-testid="input-sync-max-mbps"]');
+    await maxMbpsInput.fill('25');
+    await maxMbpsInput.dispatchEvent('change');
+    const parallelSelect = page.locator('.session-view:visible [data-testid="select-sync-parallel"]');
+    await parallelSelect.selectOption('4');
+
+    const rtBar = page.locator('.session-view:visible [data-testid="realtime-sync-bar"]');
+    await rtBar.waitFor({ state: 'visible' });
+    const schedSelect = rtBar.locator('[data-testid="select-sync-schedule"]');
+    await schedSelect.selectOption('60');
+    await rtBar.locator('[data-testid="rt-sync-countdown"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Sync v1.12.0 Stateful Sync & Realtime Sync Bar');
+    await schedSelect.selectOption('0');
+    await maxMbpsInput.fill('');
+    await session.assertHealthy('Folder Sync v1.11.0+v1.12.0 controls bar');
   } finally {
     await session.dispose();
   }
@@ -560,6 +623,45 @@ async function scenarioTextCompare({ browser, baseUrl, viewport }) {
     await mcBtn.click();
     await mcPopover.waitFor({ state: 'hidden' });
 
+    // v1.12.0: Review Comments Drawer (add, filter, resolve, delete, close)
+    const rcBtn = page.locator('.session-view:visible [data-testid="btn-review-comments"]');
+    await rcBtn.waitFor({ state: 'visible' });
+    await rcBtn.click();
+    const rcDrawer = page.locator('.session-view:visible [data-testid="review-comments-drawer"]');
+    await rcDrawer.waitFor({ state: 'visible' });
+    await rcDrawer.locator('[data-testid="input-rc-line"]').fill('4');
+    await rcDrawer.locator('[data-testid="input-rc-body"]').fill('E2E inline review note');
+    await rcDrawer.locator('[data-testid="btn-rc-add"]').click();
+    const rcCard = rcDrawer.locator('.rc-card').first();
+    await rcCard.waitFor({ state: 'visible' });
+    assert((await rcCard.innerText()).includes('E2E inline review note'), 'Review comment should appear in drawer');
+    await session.assertHealthy('Text Compare v1.12.0 Review Comments Drawer');
+    await rcDrawer.locator('[data-testid^="btn-rc-toggle-"]').first().click();
+    await rcDrawer.locator('[data-testid="btn-rc-filter-resolved"]').click();
+    assert((await rcDrawer.locator('.rc-card').count()) >= 1, 'Resolved filter should display resolved comment');
+    await rcDrawer.locator('[data-testid="btn-rc-filter-all"]').click();
+    await rcDrawer.locator('[data-testid^="btn-rc-delete-"]').first().click();
+    await rcDrawer.locator('[data-testid="btn-rc-close"]').click();
+    await rcDrawer.waitFor({ state: 'hidden' });
+
+    // v1.12.0: Same-File Two-Range Compare Popover
+    const srBtn = page.locator('.session-view:visible [data-testid="btn-self-range-compare"]');
+    await srBtn.waitFor({ state: 'visible' });
+    await srBtn.click();
+    const srPopover = page.locator('.session-view:visible [data-testid="self-range-popover"]');
+    await srPopover.waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare v1.12.0 Same-File Range Popover');
+    await srPopover.locator('[data-testid="input-self-range-a-start"]').fill('1');
+    await srPopover.locator('[data-testid="input-self-range-a-end"]').fill('5');
+    await srPopover.locator('[data-testid="input-self-range-b-start"]').fill('6');
+    await srPopover.locator('[data-testid="input-self-range-b-end"]').fill('10');
+    await srPopover.locator('[data-testid="btn-run-self-range-compare"]').click();
+    const scopedBanner = page.locator('.session-view:visible [data-testid="scoped-compare-banner"]');
+    await scopedBanner.waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare v1.12.0 Same-File Range active');
+    await scopedBanner.locator('[data-testid="btn-restore-full-file"]').click();
+    await scopedBanner.waitFor({ state: 'hidden' });
+
     // Command Palette (Ctrl+K): open, filter, close
     await page.keyboard.press('Control+k');
     const palette = page.locator('.modal-card[role="dialog"]');
@@ -672,6 +774,27 @@ async function scenarioTextMerge({ browser, baseUrl, viewport }) {
     await structBanner.locator('[data-testid="btn-apply-structured-merge"]').waitFor({ state: 'visible' });
     await session.assertHealthy('3-Way Text Merge Structured Merge banner & conflicts');
 
+    // v1.12.0: Word-Level Auto-Merge toggle & SVG Bezier Ribbons toggle
+    const wordAutoChk = page.locator('.session-view:visible [data-testid="chk-tm-word-auto-merge"]');
+    await wordAutoChk.waitFor({ state: 'visible' });
+    const wasWordChecked = await wordAutoChk.isChecked();
+    if (wasWordChecked) {
+      await wordAutoChk.uncheck();
+      await page.waitForTimeout(80);
+      await wordAutoChk.check();
+    } else {
+      await wordAutoChk.check();
+      await page.waitForTimeout(80);
+    }
+    const ribbonsSvg = page.locator('.session-view:visible [data-testid="tm-bezier-ribbons"]');
+    await ribbonsSvg.waitFor({ state: 'visible' });
+    const ribbonsBtn = page.locator('.session-view:visible [data-testid="btn-tm-toggle-ribbons"]');
+    await ribbonsBtn.click();
+    await ribbonsSvg.waitFor({ state: 'hidden' });
+    await ribbonsBtn.click();
+    await ribbonsSvg.waitFor({ state: 'visible' });
+    await session.assertHealthy('3-Way Text Merge v1.12.0 Word Auto-Merge & Ribbons');
+
     await session.assertHealthy('3-Way Text Merge');
   } finally {
     await session.dispose();
@@ -735,6 +858,36 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     await session.assertHealthy('Table Compare v1.11.0 3-Way Merge active');
     await page.locator('.session-view:visible [data-testid="btn-table-mode-compare"]').click();
     await tblStats.waitFor({ state: 'visible' });
+
+    // v1.12.0: Table Filter Expression (live filtering + syntax error + clear), Norm Dates/Currency & Group-By Pivot
+    const filterExprIn = page.locator('.session-view:visible [data-testid="input-table-filter-expr"]');
+    await filterExprIn.waitFor({ state: 'visible' });
+    await filterExprIn.fill("$1 != ''");
+    await page.locator('.session-view:visible [data-testid="table-filter-expr-count"]').waitFor({ state: 'visible' });
+    await filterExprIn.fill('$1 >>>');
+    await page.locator('.session-view:visible [data-testid="table-filter-expr-error"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Table Compare v1.12.0 Filter Expression error state');
+    await page.locator('.session-view:visible [data-testid="btn-table-filter-expr-clear"]').click();
+    assert((await filterExprIn.inputValue()) === '', 'Table filter expression should clear cleanly');
+
+    const normDatesChk = page.locator('.session-view:visible [data-testid="chk-table-norm-dates"]');
+    const normCurrChk = page.locator('.session-view:visible [data-testid="chk-table-norm-currency"]');
+    await normDatesChk.check();
+    await normCurrChk.check();
+    await page.waitForTimeout(80);
+    await normDatesChk.uncheck();
+    await normCurrChk.uncheck();
+
+    const groupByBtn = page.locator('.session-view:visible [data-testid="btn-table-group-by"]');
+    await groupByBtn.waitFor({ state: 'visible' });
+    await groupByBtn.click();
+    const groupByPanel = page.locator('.session-view:visible [data-testid="table-group-by-panel"]');
+    await groupByPanel.waitFor({ state: 'visible' });
+    await groupByPanel.locator('.tbl-pivot-table tbody tr').first().waitFor({ state: 'visible' });
+    await session.assertHealthy('Table Compare v1.12.0 Group-By Pivot drawer');
+    await groupByBtn.click();
+    await groupByPanel.waitFor({ state: 'hidden' });
+
     await session.assertHealthy('Table Compare demo');
 
     // 5B. Picture Compare: open via More Modes menu + load built-in demo
@@ -765,6 +918,27 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     await session.assertHealthy('Picture Compare v1.11.0 3-Way Compare active');
     await pic3WayBtn.click();
     await page.locator('.session-view:visible [data-testid="pic-three-way-pair-bar"]').waitFor({ state: 'hidden' });
+
+    // v1.12.0: Picture ROI Crop & Pixel Ruler toggles
+    const roiBtn = page.locator('.session-view:visible [data-testid="btn-pic-roi-mode"]');
+    await roiBtn.waitFor({ state: 'visible' });
+    await roiBtn.click();
+    const roiBar = page.locator('.session-view:visible [data-testid="pic-roi-bar"]');
+    await roiBar.waitFor({ state: 'visible' });
+    await roiBar.locator('[data-testid="btn-pic-roi-apply"]').click();
+    await roiBar.locator('[data-testid="pic-roi-active-pill"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Picture Compare v1.12.0 ROI Crop active');
+    await roiBar.locator('[data-testid="btn-pic-roi-reset"]').click();
+    await roiBtn.click();
+    await roiBar.waitFor({ state: 'hidden' });
+
+    const rulerBtn = page.locator('.session-view:visible [data-testid="btn-pic-ruler"]');
+    await rulerBtn.waitFor({ state: 'visible' });
+    await rulerBtn.click();
+    await page.locator('.session-view:visible [data-testid="pic-ruler-readout"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Picture Compare v1.12.0 Pixel Ruler active');
+    await rulerBtn.click();
+
     await session.assertHealthy('Picture Compare demo');
 
     // 5C. Hex Compare: open via More Modes menu + load built-in demo
@@ -809,8 +983,65 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     await hexAnalysisDrawer.locator('[data-testid="had-panel-strings"]').waitFor({ state: 'visible' });
     await page.waitForTimeout(80);
     await session.assertHealthy('Hex Analysis Drawer (Strings tab)');
+
+    // v1.12.0: Hex Analysis Drawer Custom Template & Disassembly tabs (x86_64 / wasm / arm64)
+    await hexAnalysisDrawer.locator('[data-testid="tab-hex-custom-template"]').click();
+    await hexAnalysisDrawer.locator('[data-testid="had-panel-custom-template"]').waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('[data-testid="hex-custom-template-tree"]').waitFor({ state: 'visible' });
+    await page.waitForTimeout(100);
+    await session.assertHealthy('Hex Analysis Drawer v1.12.0 (Custom Template tab)');
+
+    await hexAnalysisDrawer.locator('[data-testid="tab-hex-disasm"]').click();
+    await hexAnalysisDrawer.locator('[data-testid="had-panel-disasm"]').waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('[data-testid="hex-disasm-table"]').waitFor({ state: 'visible' });
+    const disasmArchSel = hexAnalysisDrawer.locator('[data-testid="select-hex-disasm-arch"]');
+    for (const arch of ['wasm', 'arm64', 'x86_64']) {
+      await disasmArchSel.selectOption(arch);
+      await page.waitForTimeout(80);
+    }
+    await session.assertHealthy('Hex Analysis Drawer v1.12.0 (Disassembly tab)');
+
     await hexAnalysisBtn.click();
     await hexAnalysisDrawer.waitFor({ state: 'hidden' });
+
+    // v1.12.0: Hex Offset Bookmarks Popover
+    const hexBmBtn = page.locator('.session-view:visible [data-testid="btn-hex-bookmark"]');
+    await hexBmBtn.waitFor({ state: 'visible' });
+    await hexBmBtn.click();
+    const hexBmPop = page.locator('.session-view:visible [data-testid="hex-bookmark-popover"]');
+    await hexBmPop.waitFor({ state: 'visible' });
+    await session.assertHealthy('Hex Compare v1.12.0 Offset Bookmarks popover');
+    await hexBmPop.locator('[data-testid="input-hex-bookmark-label"]').fill('E2EHeader');
+    await hexBmPop.locator('[data-testid="btn-hex-bookmark-add"]').click();
+    await page.waitForTimeout(60);
+    await hexBmBtn.click();
+    await hexBmPop.waitFor({ state: 'hidden' });
+
+    // v1.12.0: Hex 3-Way Merge mode toggle + load 3-way page
+    const hexLeftVal = await page.locator('.session-view:visible .path-bar-grid input').first().inputValue();
+    const hex3WayBtn = page.locator('.session-view:visible [data-testid="btn-hex-three-way"]');
+    await hex3WayBtn.waitFor({ state: 'visible' });
+    await hex3WayBtn.click();
+    const hex3WayBar = page.locator('.session-view:visible [data-testid="hex-three-way-bar"]');
+    await hex3WayBar.waitFor({ state: 'visible' });
+    await hex3WayBar.locator('[data-testid="input-hex-base-path"]').fill(hexLeftVal);
+    await hex3WayBar.locator('[data-testid="btn-hex-load-three-way"]').click();
+    await page.locator('.session-view:visible [data-testid="hex-three-way-grid"] .hx-tw-grid-row').nth(1).waitFor({ state: 'visible' });
+    await session.assertHealthy('Hex Compare v1.12.0 3-Way Merge grid');
+    await hex3WayBtn.click();
+    await hex3WayBar.waitFor({ state: 'hidden' });
+
+    // v1.12.0: Hex IPS/BPS Binary Patch Modal
+    const hexPatchBtn = page.locator('.session-view:visible [data-testid="btn-hex-binary-patch"]');
+    await hexPatchBtn.waitFor({ state: 'visible' });
+    await hexPatchBtn.click();
+    const hexPatchModal = page.locator('.session-view:visible [data-testid="hex-binary-patch-modal"]');
+    await hexPatchModal.waitFor({ state: 'visible' });
+    await hexPatchModal.locator('[data-testid="select-hex-patch-format"]').selectOption('ips');
+    await hexPatchModal.locator('[data-testid="select-hex-patch-format"]').selectOption('bps');
+    await session.assertHealthy('Hex Compare v1.12.0 Binary Patch modal');
+    await hexPatchModal.locator('.hx-info-head button').click();
+    await hexPatchModal.waitFor({ state: 'hidden' });
 
     // v1.8.0: Binary Structure Template drawer toggle
     const structBtn = page.locator('.session-view:visible [data-testid="btn-hex-struct-template"]');
@@ -980,6 +1211,34 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
     assert(await amendChk.isChecked(), 'Git commit amend checkbox should toggle on');
     await amendChk.uncheck();
     await commitMsgInput.fill('');
+
+    // v1.12.0: Git Advanced Modal (5 tabs: Amend, Rebase, Reflog, Worktrees, PR & SVN)
+    const gitAdvBtn = gitRoot.locator('[data-testid="btn-git-advanced-modal"]');
+    await gitAdvBtn.waitFor({ state: 'visible' });
+    await gitAdvBtn.click();
+    const gitAdvModal = page.locator('[data-testid="git-advanced-modal"]');
+    await gitAdvModal.waitFor({ state: 'visible' });
+    await gitAdvModal.locator('[data-testid="panel-git-adv-amend"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Advanced Modal v1.12.0 (Amend tab)');
+
+    await gitAdvModal.locator('[data-testid="tab-git-adv-rebase"]').click();
+    await gitAdvModal.locator('[data-testid="panel-git-adv-rebase"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Advanced Modal v1.12.0 (Rebase tab)');
+
+    await gitAdvModal.locator('[data-testid="tab-git-adv-reflog"]').click();
+    await gitAdvModal.locator('[data-testid="panel-git-adv-reflog"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Advanced Modal v1.12.0 (Reflog tab)');
+
+    await gitAdvModal.locator('[data-testid="tab-git-adv-worktrees"]').click();
+    await gitAdvModal.locator('[data-testid="panel-git-adv-worktrees"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Advanced Modal v1.12.0 (Worktrees tab)');
+
+    await gitAdvModal.locator('[data-testid="tab-git-adv-pr-svn"]').click();
+    await gitAdvModal.locator('[data-testid="panel-git-adv-pr-svn"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Advanced Modal v1.12.0 (PR & SVN tab)');
+
+    await page.keyboard.press('Escape');
+    await gitAdvModal.waitFor({ state: 'hidden' });
 
     await gitSession.assertHealthy('Git Workbench demo');
   } finally {

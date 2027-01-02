@@ -431,6 +431,34 @@ fn normalize_numbers(line: &str) -> String {
 /// Upper byte bound for single-line lexical grammar normalization to guarantee bounded CPU/memory.
 const MAX_GRAMMAR_NORM_LINE_BYTES: usize = 262_144;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMultilineString {
+    TripleDouble,
+    TripleSingle,
+    Backtick,
+    RawDouble { hashes: usize },
+}
+
+/// Cross-line lexical state machine for [`normalize_grammar_elements_stateful`], tracking
+/// triple-quoted strings (`"""..."""`, `'''...'''`), backtick template literals (`` `...` ``),
+/// and raw string literals (`r#"..."#` with exact `#` delimiter count).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrammarLexerState {
+    active_string: Option<ActiveMultilineString>,
+}
+
+impl GrammarLexerState {
+    /// Returns `true` when the lexer is currently inside an unclosed multi-line string literal.
+    pub fn is_in_multiline_string(&self) -> bool {
+        self.active_string.is_some()
+    }
+
+    /// Resets any open multi-line string state back to top-level code.
+    pub fn reset(&mut self) {
+        self.active_string = None;
+    }
+}
+
 fn find_closing_quote_utf8(line: &str, start: usize, quote: u8) -> Option<usize> {
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -460,6 +488,96 @@ fn find_closing_quote_utf8(line: &str, start: usize, quote: u8) -> Option<usize>
         } else {
             break;
         }
+    }
+    None
+}
+
+/// Finds the exclusive byte end of a closing triple-quote (`"""` or `'''`), respecting
+/// UTF-8-safe backslash escapes.
+fn find_closing_triple_quote_utf8(line: &str, start: usize, quote: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut j = start;
+    while j < len {
+        let b = bytes[j];
+        if b == b'\\' {
+            j += 1;
+            if j < len {
+                if bytes[j] < 0x80 {
+                    j += 1;
+                } else if let Some(ch) = line[j..].chars().next() {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == quote && j + 2 < len && bytes[j + 1] == quote && bytes[j + 2] == quote {
+            return Some(j + 3);
+        }
+        if b < 0x80 {
+            j += 1;
+        } else if let Some(ch) = line[j..].chars().next() {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Matches a raw string opening (`r"..."`, `r#"..."#`, `r##"..."##`, `br#"..."#`, `cr#"..."#`)
+/// at byte offset `start`, returning `(content_start, hashes)`.
+/// Defers `r"""` (0 hashes + triple quote) so Python raw triple-quoted docstrings parse as
+/// `TripleDouble`.
+fn match_raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let len = bytes.len();
+    let prefix_end = if bytes[start] == b'r' {
+        start + 1
+    } else if (bytes[start] == b'b' || bytes[start] == b'c')
+        && start + 1 < len
+        && bytes[start + 1] == b'r'
+    {
+        start + 2
+    } else {
+        return None;
+    };
+
+    let mut j = prefix_end;
+    while j < len && bytes[j] == b'#' {
+        j += 1;
+    }
+    let hashes = j - prefix_end;
+    if j < len && bytes[j] == b'"' {
+        if hashes == 0 && j + 2 < len && bytes[j + 1] == b'"' && bytes[j + 2] == b'"' {
+            return None;
+        }
+        return Some((j + 1, hashes));
+    }
+    None
+}
+
+/// Finds the exclusive byte end of a closing raw string delimiter (`"` followed by `hashes` `#`s).
+/// Backslashes are literal inside raw strings and do not escape quotes.
+fn find_closing_raw_double(line: &str, start: usize, hashes: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut j = start;
+    while j < len {
+        if bytes[j] == b'"' && j + 1 + hashes <= len {
+            let mut matched = true;
+            for k in 0..hashes {
+                if bytes[j + 1 + k] != b'#' {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
     }
     None
 }
@@ -674,24 +792,35 @@ fn is_literal_word(token: &str) -> bool {
     )
 }
 
-/// Fast, bounded, single-pass UTF-8-safe lexical normalizer for grammar-element importance rules:
-/// - `ignore_strings`: replaces single-line `"..."`, `'...'`, and `` `...` `` string literals
-///   (respecting backslash escapes) with `<STR>`.
+/// Fast, bounded, single-pass UTF-8-safe stateful lexical normalizer for grammar-element
+/// importance rules across single and multi-line strings:
+/// - Tracks cross-line triple-quoted strings (`"""..."""`, `'''...'''`), backtick template
+///   literals (`` `...` ``), and raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+///   with exact `#` delimiter count) via `state`.
+/// - `ignore_strings`: replaces single-line and multi-line string segments with `<STR>`.
 /// - `ignore_keywords`: removes recognized whole-word programming/SQL keywords along with
 ///   redundant separator whitespace so modifier/keyword-only edits become unimportant.
 /// - `ignore_identifiers`: replaces non-keyword, non-literal identifier tokens with `<ID>`
 ///   so structural, numeric, boolean, and operator changes stand out.
-pub fn normalize_grammar_elements(
+pub fn normalize_grammar_elements_stateful(
     line: &str,
+    state: &mut GrammarLexerState,
     ignore_strings: bool,
     ignore_keywords: bool,
     ignore_identifiers: bool,
 ) -> String {
     if (!ignore_strings && !ignore_keywords && !ignore_identifiers)
-        || line.is_empty()
         || line.len() > MAX_GRAMMAR_NORM_LINE_BYTES
     {
         return line.to_string();
+    }
+
+    if line.is_empty() {
+        return if state.active_string.is_some() && ignore_strings {
+            "<STR_CONT>".to_string()
+        } else {
+            String::new()
+        };
     }
 
     let bytes = line.as_bytes();
@@ -700,18 +829,113 @@ pub fn normalize_grammar_elements(
     let mut i = 0usize;
     let mut no_more_dquote = false;
     let mut no_more_squote = false;
-    let mut no_more_bquote = false;
+
+    // 0. Continue an active multi-line string from a preceding line.
+    if let Some(active) = state.active_string {
+        let close_end = match active {
+            ActiveMultilineString::TripleDouble => find_closing_triple_quote_utf8(line, 0, b'"'),
+            ActiveMultilineString::TripleSingle => find_closing_triple_quote_utf8(line, 0, b'\''),
+            ActiveMultilineString::Backtick => {
+                find_closing_quote_utf8(line, 0, b'`').map(|pos| pos + 1)
+            }
+            ActiveMultilineString::RawDouble { hashes } => find_closing_raw_double(line, 0, hashes),
+        };
+        if let Some(end_pos) = close_end {
+            if ignore_strings {
+                out.push_str("<STR_CLOSE>");
+            } else {
+                out.push_str(&line[..end_pos]);
+            }
+            state.active_string = None;
+            i = end_pos;
+        } else {
+            if ignore_strings {
+                out.push_str("<STR_CONT>");
+            } else {
+                out.push_str(line);
+            }
+            return out;
+        }
+    }
 
     while i < len {
         let b = bytes[i];
 
-        // 1. String literals (`"..."`, `'...'`, `` `...` ``), always lexed so inner tokens are not
-        //    misclassified as keywords or identifiers when `ignore_strings` is false.
-        if b == b'"' || b == b'\'' || b == b'`' {
-            let no_more = match b {
-                b'"' => &mut no_more_dquote,
-                b'\'' => &mut no_more_squote,
-                _ => &mut no_more_bquote,
+        // 1a. Triple-quoted strings (`"""..."""`, `'''...'''`) — may span multiple lines.
+        if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
+            let kind = if b == b'"' {
+                ActiveMultilineString::TripleDouble
+            } else {
+                ActiveMultilineString::TripleSingle
+            };
+            if let Some(end_pos) = find_closing_triple_quote_utf8(line, i + 3, b) {
+                if ignore_strings {
+                    out.push_str("<STR>");
+                } else {
+                    out.push_str(&line[i..end_pos]);
+                }
+                i = end_pos;
+            } else {
+                if ignore_strings {
+                    out.push_str("<STR_OPEN>");
+                } else {
+                    out.push_str(&line[i..]);
+                }
+                state.active_string = Some(kind);
+                return out;
+            }
+            continue;
+        }
+
+        // 1b. Backtick template literals (`` `...` ``) — may span multiple lines.
+        if b == b'`' {
+            if let Some(close_pos) = find_closing_quote_utf8(line, i + 1, b'`') {
+                if ignore_strings {
+                    out.push_str("<STR>");
+                } else {
+                    out.push_str(&line[i..=close_pos]);
+                }
+                i = close_pos + 1;
+            } else {
+                if ignore_strings {
+                    out.push_str("<STR_OPEN>");
+                } else {
+                    out.push_str(&line[i..]);
+                }
+                state.active_string = Some(ActiveMultilineString::Backtick);
+                return out;
+            }
+            continue;
+        }
+
+        // 1c. Raw double-quoted strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) — may span multiple lines.
+        if let Some((content_start, hashes)) = match_raw_string_start(bytes, i) {
+            if let Some(end_pos) = find_closing_raw_double(line, content_start, hashes) {
+                if ignore_strings {
+                    out.push_str("<STR>");
+                } else {
+                    out.push_str(&line[i..end_pos]);
+                }
+                i = end_pos;
+            } else {
+                if ignore_strings {
+                    out.push_str("<STR_OPEN>");
+                } else {
+                    out.push_str(&line[i..]);
+                }
+                state.active_string = Some(ActiveMultilineString::RawDouble { hashes });
+                return out;
+            }
+            continue;
+        }
+
+        // 1d. Single-line string literals (`"..."`, `'...'`), always lexed so inner tokens are not
+        //     misclassified as keywords or identifiers when `ignore_strings` is false.
+        if b == b'"' || b == b'\'' {
+            let no_more = if b == b'"' {
+                &mut no_more_dquote
+            } else {
+                &mut no_more_squote
             };
             if !*no_more {
                 if let Some(close_pos) = find_closing_quote_utf8(line, i + 1, b) {
@@ -800,6 +1024,31 @@ pub fn normalize_grammar_elements(
     }
 
     out
+}
+
+/// Fast, bounded, single-pass UTF-8-safe lexical normalizer for grammar-element importance rules:
+/// - `ignore_strings`: replaces `"..."`, `'...'`, `"""..."""`, `'''...'''`, `` `...` ``, and
+///   raw string literals (`r#"..."#`) with `<STR>`.
+/// - `ignore_keywords`: removes recognized whole-word programming/SQL keywords along with
+///   redundant separator whitespace so modifier/keyword-only edits become unimportant.
+/// - `ignore_identifiers`: replaces non-keyword, non-literal identifier tokens with `<ID>`
+///   so structural, numeric, boolean, and operator changes stand out.
+///
+/// Thin stateless wrapper around [`normalize_grammar_elements_stateful`].
+pub fn normalize_grammar_elements(
+    line: &str,
+    ignore_strings: bool,
+    ignore_keywords: bool,
+    ignore_identifiers: bool,
+) -> String {
+    let mut state = GrammarLexerState::default();
+    normalize_grammar_elements_stateful(
+        line,
+        &mut state,
+        ignore_strings,
+        ignore_keywords,
+        ignore_identifiers,
+    )
 }
 
 /// Normalizes and merges 1-based inclusive character column ranges `(start, end)` into
@@ -1025,6 +1274,7 @@ struct NormalizeContext<'a> {
 struct NormalizeState {
     in_block_comment: bool,
     active_delimited: Option<usize>,
+    grammar: GrammarLexerState,
 }
 
 fn normalize_line_for_compare<'a>(
@@ -1074,14 +1324,19 @@ fn normalize_line_for_compare<'a>(
         s = strip_simple_comments_stateful(&s, &mut state.in_block_comment);
     }
 
+    let started_in_multiline_string = state.grammar.is_in_multiline_string();
     if opts.ignore_strings || opts.ignore_keywords || opts.ignore_identifiers {
-        s = normalize_grammar_elements(
+        s = normalize_grammar_elements_stateful(
             &s,
+            &mut state.grammar,
             opts.ignore_strings,
             opts.ignore_keywords,
             opts.ignore_identifiers,
         );
     }
+    let string_interior_only =
+        opts.ignore_strings && started_in_multiline_string && state.grammar.is_in_multiline_string();
+    let ignorable_span_only = delimited_only || string_interior_only;
 
     if opts.ignore_numbers {
         s = normalize_numbers(&s);
@@ -1092,7 +1347,7 @@ fn normalize_line_for_compare<'a>(
     }
 
     if opts.ignore_blank_lines && s.trim().is_empty() {
-        return (Cow::Borrowed(""), delimited_only);
+        return (Cow::Borrowed(""), ignorable_span_only);
     }
 
     s = match opts.whitespace {
@@ -1122,7 +1377,7 @@ fn normalize_line_for_compare<'a>(
         s = s.to_lowercase();
     }
 
-    (Cow::Owned(s), delimited_only)
+    (Cow::Owned(s), ignorable_span_only)
 }
 
 fn classify_invisible_or_homoglyph(ch: char) -> Option<&'static str> {
@@ -2717,7 +2972,8 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
     let mut inline_lines_used: usize = 0;
     let mut inline_bytes_used: usize = 0;
 
-    let has_peelable_rules = options.ignore_blank_lines || !compiled_delimited.is_empty();
+    let has_ignorable_span_rules = !compiled_delimited.is_empty() || options.ignore_strings;
+    let has_peelable_rules = options.ignore_blank_lines || has_ignorable_span_rules;
     let is_ignorable_left = |i: usize| -> bool {
         left_delimited_only[i] || (options.ignore_blank_lines && left_raw[i].trim().is_empty())
     };
@@ -2795,7 +3051,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
 
                 let mut l_start = old_index;
                 let mut l_end = old_index + old_len;
-                if !compiled_delimited.is_empty() {
+                if has_ignorable_span_rules {
                     while l_start < l_end && left_delimited_only[l_start] {
                         stats.unimportant_lines += 1;
                         rows.push(AlignedDiffRow {
@@ -2904,7 +3160,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
 
                 let mut r_start = new_index;
                 let mut r_end = new_index + new_len;
-                if !compiled_delimited.is_empty() {
+                if has_ignorable_span_rules {
                     while r_start < r_end && right_delimited_only[r_start] {
                         stats.unimportant_lines += 1;
                         rows.push(AlignedDiffRow {
@@ -4130,11 +4386,12 @@ row3 = keep";
         assert!(normalized.contains("<STR>"));
         assert!(normalized.contains("<ID>"));
 
-        // Pathological repeated & unclosed quote inputs stay linear and bounded
+        // Pathological repeated & unclosed quote inputs stay linear and bounded:
+        // 20,000 `'` parses as 3,333 empty `'''...'''` literals (19,998 chars) + 1 empty `''` (2 chars).
         let repeated_empty = "'".repeat(20_000);
         let started = Instant::now();
         let out_empty = normalize_grammar_elements(&repeated_empty, true, true, true);
-        assert_eq!(out_empty.len(), 10_000 * "<STR>".len());
+        assert_eq!(out_empty.len(), 3_334 * "<STR>".len());
         assert!(started.elapsed() < Duration::from_secs(1));
 
         let unclosed_escaped = format!("'{}", "\\'".repeat(10_000));
@@ -4157,5 +4414,218 @@ row3 = keep";
         assert!(modern.ignore_strings);
         assert!(modern.ignore_keywords);
         assert!(modern.ignore_identifiers);
+    }
+
+    #[test]
+    fn grammar_stateful_tracks_multiline_triple_quotes_templates_and_raw_strings() {
+        // 1. Direct GrammarLexerState state transitions across triple double/single quotes
+        let mut st = GrammarLexerState::default();
+        assert!(!st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("doc = \"\"\"start", &mut st, true, false, false),
+            "doc = <STR_OPEN>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("middle line with \"quotes\"", &mut st, true, false, false),
+            "<STR_CONT>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("", &mut st, true, false, false),
+            "<STR_CONT>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("end\"\"\" + suffix", &mut st, true, false, false),
+            "<STR_CLOSE> + suffix"
+        );
+        assert!(!st.is_in_multiline_string());
+
+        // Single-quote triple-quoted string (`'''...'''`) with escaped `'''` inside
+        assert_eq!(
+            normalize_grammar_elements_stateful("s = '''line1", &mut st, true, false, false),
+            "s = <STR_OPEN>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("escaped \\''' stays inside", &mut st, true, false, false),
+            "<STR_CONT>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("done'''", &mut st, true, false, false),
+            "<STR_CLOSE>"
+        );
+        assert!(!st.is_in_multiline_string());
+
+        // 2. Backtick template literals (`...`) with escaped backticks
+        assert_eq!(
+            normalize_grammar_elements_stateful("const tpl = `hello ${user}", &mut st, true, false, false),
+            "const tpl = <STR_OPEN>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("inline \\`code\\` still template", &mut st, true, false, false),
+            "<STR_CONT>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("tail`; // after", &mut st, true, false, false),
+            "<STR_CLOSE>; // after"
+        );
+        assert!(!st.is_in_multiline_string());
+
+        // 3. Raw strings (`r##"..."##`, `br#"..."#`) respecting EXACT `#` delimiter count
+        //    and treating backslashes as literal (not escape sequences!)
+        assert_eq!(
+            normalize_grammar_elements_stateful("let sql = r##\"SELECT * FROM t", &mut st, true, false, false),
+            "let sql = <STR_OPEN>"
+        );
+        assert!(st.is_in_multiline_string());
+        // `"#` only has 1 hash, NOT 2 -> must NOT close `r##"..."##`!
+        assert_eq!(
+            normalize_grammar_elements_stateful("WHERE note = \"#still_inside\" AND path = \"C:\\\"", &mut st, true, false, false),
+            "<STR_CONT>"
+        );
+        assert!(st.is_in_multiline_string());
+        // Trailing backslash right before `"##` must NOT escape the closing quote!
+        assert_eq!(
+            normalize_grammar_elements_stateful("C:\\\"##;", &mut st, true, false, false),
+            "<STR_CLOSE>;"
+        );
+        assert!(!st.is_in_multiline_string());
+
+        // `br#"..."#` multi-line byte raw string
+        assert_eq!(
+            normalize_grammar_elements_stateful("const RAW: &[u8] = br#\"first", &mut st, true, false, false),
+            "const RAW: &[u8] = <STR_OPEN>"
+        );
+        assert!(st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("second\"#;", &mut st, true, false, false),
+            "<STR_CLOSE>;"
+        );
+        assert!(!st.is_in_multiline_string());
+
+        // When ignore_strings is false, inner words inside multi-line strings are NOT rewritten
+        // by ignore_keywords / ignore_identifiers!
+        let mut kw_st = GrammarLexerState::default();
+        assert_eq!(
+            normalize_grammar_elements_stateful("let doc = \"\"\"start", &mut kw_st, false, true, true),
+            "<ID> = \"\"\"start"
+        );
+        assert!(kw_st.is_in_multiline_string());
+        assert_eq!(
+            normalize_grammar_elements_stateful("pub fn inside_string() return x", &mut kw_st, false, true, true),
+            "pub fn inside_string() return x"
+        );
+        assert_eq!(
+            normalize_grammar_elements_stateful("end\"\"\" + real_var", &mut kw_st, false, true, true),
+            "end\"\"\" + <ID>"
+        );
+        assert!(!kw_st.is_in_multiline_string());
+    }
+
+    #[test]
+    fn diff_texts_downgrades_multiline_docstrings_templates_and_raw_strings_when_ignore_strings() {
+        // 1. Python triple-quoted docstrings (both `"""` and `'''`, including added interior line)
+        let py_left = concat!(
+            "def compute(x):\n",
+            "    \"\"\"\n",
+            "    Old summary line.\n",
+            "    Old parameter description.\n",
+            "    \"\"\"\n",
+            "    note = '''\n",
+            "    old note body\n",
+            "    '''\n",
+            "    return x + 1\n"
+        );
+        let py_right = concat!(
+            "def compute(x):\n",
+            "    \"\"\"\n",
+            "    Updated summary line.\n",
+            "    Expanded parameter description.\n",
+            "    Extra docstring detail line.\n",
+            "    \"\"\"\n",
+            "    note = '''\n",
+            "    new note body\n",
+            "    '''\n",
+            "    return x + 1\n"
+        );
+        let py_res = diff_texts(
+            py_left,
+            py_right,
+            &TextDiffOptions {
+                ignore_strings: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(py_res.stats.total_hunks, 0);
+        assert_eq!(py_res.stats.changed_lines, 0);
+        assert_eq!(py_res.stats.left_only_lines, 0);
+        assert_eq!(py_res.stats.right_only_lines, 0);
+        assert!(py_res.stats.unimportant_lines >= 4);
+
+        // 2. JS/TS multi-line backtick template string (code outside template still flags Changed)
+        let js_left = concat!(
+            "const tpl = `Hello ${name},\n",
+            "Old body line 1\n",
+            "Old body line 2`;\n",
+            "const version = 1;\n"
+        );
+        let js_right = concat!(
+            "const tpl = `Hi ${name},\n",
+            "New body line 1\n",
+            "New body line 2`;\n",
+            "const version = 2;\n"
+        );
+        let js_res = diff_texts(
+            js_left,
+            js_right,
+            &TextDiffOptions {
+                ignore_strings: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(js_res.stats.total_hunks, 1);
+        assert_eq!(js_res.stats.changed_lines, 1);
+        assert_eq!(js_res.stats.unimportant_lines, 3);
+        assert_eq!(js_res.rows[0].kind, DiffRowKind::Unimportant);
+        assert_eq!(js_res.rows[1].kind, DiffRowKind::Unimportant);
+        assert_eq!(js_res.rows[2].kind, DiffRowKind::Unimportant);
+        assert_eq!(js_res.rows[3].kind, DiffRowKind::Changed);
+
+        // 3. Multi-line raw string with `r##"..."##` containing inner `"#` decoy delimiters
+        let raw_left = concat!(
+            "const CFG: &str = r##\"\n",
+            "title = \"#Old Title\"\n",
+            "footer = \"old\"\n",
+            "\"##;\n",
+            "let keep = 42;\n"
+        );
+        let raw_right = concat!(
+            "const CFG: &str = r##\"\n",
+            "title = \"#New Title\"\n",
+            "footer = \"new\"\n",
+            "\"##;\n",
+            "let keep = 42;\n"
+        );
+        let raw_res = diff_texts(
+            raw_left,
+            raw_right,
+            &TextDiffOptions {
+                ignore_strings: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(raw_res.stats.total_hunks, 0);
+        assert_eq!(raw_res.stats.changed_lines, 0);
+        assert_eq!(raw_res.stats.unimportant_lines, 2);
+
+        // With ignore_strings disabled, those raw string changes remain Changed
+        let raw_strict = diff_texts(raw_left, raw_right, &TextDiffOptions::default());
+        assert_eq!(raw_strict.stats.changed_lines, 2);
+        assert_eq!(raw_strict.stats.total_hunks, 1);
     }
 }

@@ -15,6 +15,7 @@ const props = defineProps<{
   normalizeUnicodeFilenames: boolean;
   ignoreFolderStructure: boolean;
   compareExtendedAttrs: boolean;
+  compareWinAttributes: boolean;
   ignoreDstOneHour: boolean;
   timezoneOffsetHours: number;
   archiveCompareMode: ArchiveCompareMode;
@@ -32,6 +33,7 @@ const emit = defineEmits<{
   (e: 'update:normalizeUnicodeFilenames', value: boolean): void;
   (e: 'update:ignoreFolderStructure', value: boolean): void;
   (e: 'update:compareExtendedAttrs', value: boolean): void;
+  (e: 'update:compareWinAttributes', value: boolean): void;
   (e: 'update:ignoreDstOneHour', value: boolean): void;
   (e: 'update:timezoneOffsetHours', value: number): void;
   (e: 'update:archiveCompareMode', value: ArchiveCompareMode): void;
@@ -74,6 +76,11 @@ function onToggleIgnoreStructure(ev: Event) {
 
 function onToggleCompareExtendedAttrs(ev: Event) {
   emit('update:compareExtendedAttrs', (ev.target as HTMLInputElement).checked);
+  emit('rule-changed');
+}
+
+function onToggleCompareWinAttributes(ev: Event) {
+  emit('update:compareWinAttributes', (ev.target as HTMLInputElement).checked);
   emit('rule-changed');
 }
 
@@ -189,6 +196,23 @@ function submitAlignmentOverride() {
           @change="onToggleCompareExtendedAttrs"
         />
         {{ tr('比对扩展属性 (xattr / NTFS ADS)', 'Compare Extended Attrs (xattr / NTFS ADS)') }}
+      </label>
+      <label
+        class="fc-rules-check"
+        :title="
+          tr(
+            '比对文件只读(R)、隐藏(H)、系统(S)、归档(A)属性差异',
+            'Compare Read-Only (R), Hidden (H), System (S), and Archive (A) file attributes',
+          )
+        "
+      >
+        <input
+          :checked="props.compareWinAttributes"
+          type="checkbox"
+          data-testid="chk-fc-win-attrs"
+          @change="onToggleCompareWinAttributes"
+        />
+        {{ tr('比对文件属性 (只读/隐藏/系统/归档)', 'Compare File Attributes (RHSA)') }}
       </label>
       <div class="fc-rules-row">
         <span class="fc-rules-label">{{ tr('压缩包比对模式', 'Archive Compare Mode') }}</span>

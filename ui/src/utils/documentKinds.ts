@@ -4,7 +4,17 @@
  * of Web/HarmonyOS Office/PDF/ZIP extraction parsers.
  */
 
-export type DocumentFormatId = 'docx' | 'doc' | 'odt' | 'pptx' | 'ppt' | 'odp' | 'rtf' | 'pdf';
+export type DocumentFormatId =
+  | 'docx'
+  | 'doc'
+  | 'odt'
+  | 'pptx'
+  | 'ppt'
+  | 'odp'
+  | 'rtf'
+  | 'pdf'
+  | 'ofd'
+  | 'epub';
 export type DocumentFormat = DocumentFormatId;
 
 const DOCUMENT_EXT: Record<string, DocumentFormatId> = {
@@ -26,6 +36,8 @@ const DOCUMENT_EXT: Record<string, DocumentFormatId> = {
   otp: 'odp',
   rtf: 'rtf',
   pdf: 'pdf',
+  ofd: 'ofd',
+  epub: 'epub',
 };
 
 export function documentKindFromPath(path: string): DocumentFormatId | null {
@@ -41,7 +53,7 @@ export function isDocumentPath(path: string): boolean {
 
 export function plainExportName(path: string): string {
   const base = (path.split(/[\\/]/).pop() || 'document').replace(
-    /\.(docx|docm|dotx|dotm|doc|dot|odt|ott|pptx|pptm|potx|ppt|pps|pot|odp|otp|rtf|pdf)$/i,
+    /\.(docx|docm|dotx|dotm|doc|dot|odt|ott|pptx|pptm|potx|ppt|pps|pot|odp|otp|rtf|pdf|ofd|epub)$/i,
     '',
   );
   return `${base || 'document'}.txt`;
@@ -81,5 +93,13 @@ export function documentExtractionNote(kind: DocumentFormat, isEn = false): stri
       return isEn
         ? 'PDF text layer extracted read-only (images and layout are not included; scanned or encrypted files may not extract)'
         : '已提取 PDF 文本层（只读，不含图片与版式；扫描件或加密文件可能无法提取）';
+    case 'ofd':
+      return isEn
+        ? 'OFD fixed-layout document text extracted read-only page by page (stamps and images are not included)'
+        : '已按页提取 OFD 版式文档正文（只读，不含签章与图像）';
+    case 'epub':
+      return isEn
+        ? 'EPUB e-book text extracted read-only in spine reading order (images are not included)'
+        : '已按目录阅读顺序提取 EPUB 电子书正文（只读，不含图片）';
   }
 }

@@ -1,9 +1,14 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
-use cleardiff_core::{CoreError, CoreResult};
+use cleardiff_core::{clean_display_path, validate_path, CoreError, CoreResult};
+use serde::{Deserialize, Serialize};
 
-use crate::{LoadedTable, MAX_TABLE_CELLS, MAX_TABLE_COLS, MAX_TABLE_ROWS};
+use crate::{
+    read_table_file_bounded, LoadedTable, MAX_TABLE_CELLS, MAX_TABLE_COLS, MAX_TABLE_FILE_BYTES,
+    MAX_TABLE_ROWS,
+};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const SQLITE_HEADER_LEN: usize = 100;
@@ -110,12 +115,62 @@ pub struct SqliteTableSchema {
     pub sql: String,
 }
 
-/// Pure-Rust SQLite 3 database file reader (zero native/C dependencies).
+/// Metadata for any user schema object (`table`, `view`, `index`, `trigger`) in `sqlite_master`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteSchemaObject {
+    pub obj_type: String,
+    pub name: String,
+    pub tbl_name: String,
+    pub sql: String,
+}
+
+/// Comparison status for one SQLite schema object across left and right databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SqliteSchemaDiffKind {
+    Equal,
+    Modified,
+    LeftOnly,
+    RightOnly,
+}
+
+/// Schema DDL comparison result for a single table, view, index, or trigger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteSchemaDiffItem {
+    pub obj_type: String,
+    pub name: String,
+    pub tbl_name: String,
+    pub status: SqliteSchemaDiffKind,
+    pub left_sql: Option<String>,
+    pub right_sql: Option<String>,
+    pub added_columns: Vec<String>,
+    pub removed_columns: Vec<String>,
+}
+
+/// Full SQLite schema DDL diff summary and reviewable bidirectional migration SQL scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteSchemaDiffResult {
+    pub left_path: String,
+    pub right_path: String,
+    pub equal_count: usize,
+    pub modified_count: usize,
+    pub left_only_count: usize,
+    pub right_only_count: usize,
+    pub items: Vec<SqliteSchemaDiffItem>,
+    pub migration_sql_lr: String,
+    pub migration_sql_rl: String,
+}
+
+/// SQLite 3 database file reader (zero native/C dependencies).
 #[derive(Debug, Clone)]
 pub struct SqliteDatabase {
     data: Vec<u8>,
     header: SqliteHeader,
     tables: Vec<SqliteTableSchema>,
+    schema_objects: Vec<SqliteSchemaObject>,
 }
 
 /// Decodes a SQLite big-endian variable-length integer (1..=9 bytes).
@@ -668,19 +723,39 @@ impl SqliteDatabase {
             data,
             header,
             tables: Vec::new(),
+            schema_objects: Vec::new(),
         };
         let master_records = db.collect_table_records(1, MAX_SQLITE_TABLES * 4)?;
         let mut tables = Vec::new();
+        let mut schema_objects = Vec::new();
         for (_, vals) in master_records {
             if vals.len() < 5 {
                 continue;
             }
             let obj_type = vals[0].as_str().unwrap_or("");
             let name = vals[1].as_str().unwrap_or("");
+            let tbl_name = vals[2].as_str().unwrap_or("");
             let rootpage_i64 = vals[3].as_i64().unwrap_or(0);
             let sql = vals[4].as_str().unwrap_or("").to_string();
 
-            if !obj_type.eq_ignore_ascii_case("table")
+            let obj_type_lower = obj_type.to_ascii_lowercase();
+            let is_user_obj = matches!(
+                obj_type_lower.as_str(),
+                "table" | "view" | "index" | "trigger"
+            ) && !name.is_empty()
+                && !name.starts_with("sqlite_")
+                && !tbl_name.starts_with("sqlite_");
+
+            if is_user_obj && (obj_type_lower == "table" || !sql.trim().is_empty()) {
+                schema_objects.push(SqliteSchemaObject {
+                    obj_type: obj_type_lower.clone(),
+                    name: name.to_string(),
+                    tbl_name: tbl_name.to_string(),
+                    sql: sql.clone(),
+                });
+            }
+
+            if obj_type_lower != "table"
                 || name.is_empty()
                 || name.starts_with("sqlite_")
                 || rootpage_i64 <= 0
@@ -705,6 +780,7 @@ impl SqliteDatabase {
             });
         }
         db.tables = tables;
+        db.schema_objects = schema_objects;
         Ok(db)
     }
 
@@ -722,6 +798,11 @@ impl SqliteDatabase {
 
     pub fn schemas(&self) -> &[SqliteTableSchema] {
         &self.tables
+    }
+
+    /// Returns all user schema objects (`table`, `view`, `index`, `trigger`) discovered in `sqlite_master`.
+    pub fn schema_objects(&self) -> &[SqliteSchemaObject] {
+        &self.schema_objects
     }
 
     pub fn table_names(&self) -> Vec<String> {
@@ -1153,6 +1234,638 @@ pub fn load_sqlite_table_from_bytes(
 ) -> CoreResult<LoadedTable> {
     let db = SqliteDatabase::parse(bytes.to_vec())?;
     db.load_table(table_name)
+}
+
+// ---------------------------------------------------------------------------
+// SQLite Schema DDL Diff & Migration SQL Generator
+// ---------------------------------------------------------------------------
+
+fn schema_obj_type_order(obj_type: &str) -> u8 {
+    match obj_type {
+        "table" => 0,
+        "view" => 1,
+        "index" => 2,
+        "trigger" => 3,
+        _ => 4,
+    }
+}
+
+/// Normalizes SQL DDL whitespace and comments outside string/identifier quotes for semantic
+/// formatting-insensitive equality comparison.
+fn normalize_ddl_for_compare(sql: &str) -> String {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(trimmed.len());
+    let mut pending_space = false;
+
+    let push_space_if_needed = |out: &mut String, pending: &mut bool| {
+        if *pending && !out.is_empty() && !out.ends_with('(') {
+            out.push(' ');
+        }
+        *pending = false;
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        // Line comment `-- ...`
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            pending_space = true;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            pending_space = true;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Quoted strings or identifiers: copy verbatim
+        if matches!(b, b'\'' | b'"' | b'`') {
+            push_space_if_needed(&mut out, &mut pending_space);
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            while i < len {
+                if bytes[i] == quote {
+                    out.push(quote as char);
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        out.push(quote as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch = trimmed[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'[' {
+            push_space_if_needed(&mut out, &mut pending_space);
+            out.push('[');
+            i += 1;
+            while i < len {
+                let ch = trimmed[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == ']' {
+                    break;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'(' => {
+                pending_space = false;
+                out.push('(');
+                i += 1;
+            }
+            b')' => {
+                pending_space = false;
+                out.push(')');
+                i += 1;
+            }
+            b',' => {
+                out.push(',');
+                pending_space = true;
+                i += 1;
+            }
+            _ => {
+                push_space_if_needed(&mut out, &mut pending_space);
+                let ch = trimmed[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Extracts `(column_name, raw_column_definition_sql)` pairs from a `CREATE TABLE (...)` DDL.
+fn parse_create_table_column_defs(sql: &str) -> Vec<(String, String)> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+
+    // Locate first top-level `(` outside quotes and comments
+    let mut i = 0usize;
+    let mut open_pos: Option<usize> = None;
+    while i < len {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            while i < len && bytes[i] != b']' {
+                i += 1;
+            }
+            i = (i + 1).min(len);
+            continue;
+        }
+        if b == b'(' {
+            open_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+
+    let Some(open_idx) = open_pos else {
+        return Vec::new();
+    };
+
+    // Split items inside `(...)` at depth 0 commas
+    let mut depth = 0usize;
+    let mut cur_start = open_idx + 1;
+    let mut raw_items: Vec<&str> = Vec::new();
+    let mut j = open_idx;
+    while j < len {
+        let b = bytes[j];
+        if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
+            j += 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if b == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+            j += 2;
+            while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                j += 1;
+            }
+            j = (j + 2).min(len);
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            j += 1;
+            while j < len {
+                if bytes[j] == q {
+                    if j + 1 < len && bytes[j + 1] == q {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            j += 1;
+            while j < len && bytes[j] != b']' {
+                j += 1;
+            }
+            j = (j + 1).min(len);
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            j += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                raw_items.push(&sql[cur_start..j]);
+                break;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b',' && depth == 1 {
+            raw_items.push(&sql[cur_start..j]);
+            cur_start = j + 1;
+            j += 1;
+            continue;
+        }
+        j += 1;
+    }
+
+    let mut defs = Vec::new();
+    for raw in raw_items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens = tokenize_sql_body(trimmed);
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        if first.is_punct {
+            continue;
+        }
+        if !first.quoted
+            && matches!(
+                first.text.to_ascii_uppercase().as_str(),
+                "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN"
+            )
+        {
+            continue;
+        }
+        defs.push((first.text.clone(), trimmed.to_string()));
+    }
+    defs
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    let is_simple = !name.is_empty()
+        && (name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !matches!(
+            name.to_ascii_uppercase().as_str(),
+            "TABLE"
+                | "INDEX"
+                | "VIEW"
+                | "TRIGGER"
+                | "SELECT"
+                | "FROM"
+                | "WHERE"
+                | "ORDER"
+                | "GROUP"
+                | "VALUES"
+                | "CREATE"
+                | "DROP"
+                | "ALTER"
+                | "PRIMARY"
+                | "KEY"
+        );
+    if is_simple {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+fn ensure_trailing_semicolon(sql: &str) -> String {
+    let trimmed = sql.trim();
+    if trimmed.ends_with(';') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed};")
+    }
+}
+
+fn generate_migration_sql(items: &[SqliteSchemaDiffItem], left_to_right: bool) -> String {
+    let direction_label = if left_to_right {
+        "Left -> Right"
+    } else {
+        "Right -> Left"
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_changes = false;
+
+    let added_kind = if left_to_right {
+        SqliteSchemaDiffKind::RightOnly
+    } else {
+        SqliteSchemaDiffKind::LeftOnly
+    };
+    let removed_kind = if left_to_right {
+        SqliteSchemaDiffKind::LeftOnly
+    } else {
+        SqliteSchemaDiffKind::RightOnly
+    };
+
+    fn get_src_dst(item: &SqliteSchemaDiffItem, left_to_right: bool) -> (Option<&str>, Option<&str>) {
+        if left_to_right {
+            (item.left_sql.as_deref(), item.right_sql.as_deref())
+        } else {
+            (item.right_sql.as_deref(), item.left_sql.as_deref())
+        }
+    }
+
+    // 1. Newly added tables
+    for item in items
+        .iter()
+        .filter(|it| it.obj_type == "table" && it.status == added_kind)
+    {
+        if let (_, Some(dst_sql)) = get_src_dst(item, left_to_right) {
+            if !dst_sql.trim().is_empty() {
+                has_changes = true;
+                lines.push(ensure_trailing_semicolon(dst_sql));
+            }
+        }
+    }
+
+    // 2. Modified tables (ALTER TABLE ... ADD COLUMN / commented DROP COLUMN)
+    for item in items
+        .iter()
+        .filter(|it| it.obj_type == "table" && it.status == SqliteSchemaDiffKind::Modified)
+    {
+        let (src_sql, dst_sql) = get_src_dst(item, left_to_right);
+        let src_defs = src_sql.map(parse_create_table_column_defs).unwrap_or_default();
+        let dst_defs = dst_sql.map(parse_create_table_column_defs).unwrap_or_default();
+        let src_names: HashSet<String> = src_defs
+            .iter()
+            .map(|(n, _)| n.to_ascii_lowercase())
+            .collect();
+        let dst_names: HashSet<String> = dst_defs
+            .iter()
+            .map(|(n, _)| n.to_ascii_lowercase())
+            .collect();
+
+        let tbl_ident = quote_sql_ident(&item.name);
+        let mut emitted_col_change = false;
+        for (col_name, col_def) in &dst_defs {
+            if !src_names.contains(&col_name.to_ascii_lowercase()) {
+                has_changes = true;
+                emitted_col_change = true;
+                lines.push(format!("ALTER TABLE {tbl_ident} ADD COLUMN {col_def};"));
+            }
+        }
+        for (col_name, _) in &src_defs {
+            if !dst_names.contains(&col_name.to_ascii_lowercase()) {
+                has_changes = true;
+                emitted_col_change = true;
+                lines.push(format!(
+                    "-- ALTER TABLE {tbl_ident} DROP COLUMN {}; -- Commented for safety; review before executing",
+                    quote_sql_ident(col_name)
+                ));
+            }
+        }
+        if !emitted_col_change {
+            has_changes = true;
+            lines.push(format!(
+                "-- Table {tbl_ident} DDL modified (column type/constraint change); review manual rebuild:"
+            ));
+            if let Some(target) = dst_sql {
+                if !target.trim().is_empty() {
+                    lines.push(format!("-- {}", ensure_trailing_semicolon(target)));
+                }
+            }
+        }
+    }
+
+    // 3. Newly added & modified views, indexes, triggers
+    for obj_type in ["view", "index", "trigger"] {
+        let kw = obj_type.to_ascii_uppercase();
+        for item in items.iter().filter(|it| it.obj_type == obj_type) {
+            if item.status == added_kind {
+                if let (_, Some(dst_sql)) = get_src_dst(item, left_to_right) {
+                    if !dst_sql.trim().is_empty() {
+                        has_changes = true;
+                        lines.push(ensure_trailing_semicolon(dst_sql));
+                    }
+                }
+            } else if item.status == SqliteSchemaDiffKind::Modified {
+                if let (_, Some(dst_sql)) = get_src_dst(item, left_to_right) {
+                    if !dst_sql.trim().is_empty() {
+                        has_changes = true;
+                        lines.push(format!(
+                            "-- DROP {kw} IF EXISTS {}; -- Commented for safety; uncomment to replace existing {obj_type}",
+                            quote_sql_ident(&item.name)
+                        ));
+                        lines.push(ensure_trailing_semicolon(dst_sql));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Commented DROP statements for removed objects (reverse dependency order)
+    for obj_type in ["trigger", "index", "view", "table"] {
+        let kw = obj_type.to_ascii_uppercase();
+        for item in items
+            .iter()
+            .filter(|it| it.obj_type == obj_type && it.status == removed_kind)
+        {
+            has_changes = true;
+            lines.push(format!(
+                "-- DROP {kw} IF EXISTS {}; -- Commented for safety; review before executing",
+                quote_sql_ident(&item.name)
+            ));
+        }
+    }
+
+    let mut out = format!("-- SQLite Schema Migration ({direction_label})\n");
+    if !has_changes {
+        out.push_str("-- No schema changes required.\n");
+    } else {
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Compares schema objects of two already-parsed [`SqliteDatabase`] instances and generates
+/// reviewable bidirectional migration SQL scripts.
+pub fn compare_sqlite_database_schemas(
+    left_path: &str,
+    right_path: &str,
+    left_db: &SqliteDatabase,
+    right_db: &SqliteDatabase,
+) -> SqliteSchemaDiffResult {
+    type ObjKey = (u8, String, String);
+
+    let make_key = |obj: &SqliteSchemaObject| -> ObjKey {
+        (
+            schema_obj_type_order(&obj.obj_type),
+            obj.obj_type.clone(),
+            obj.name.to_ascii_lowercase(),
+        )
+    };
+
+    let mut left_map: BTreeMap<ObjKey, &SqliteSchemaObject> = BTreeMap::new();
+    for obj in left_db.schema_objects() {
+        left_map.insert(make_key(obj), obj);
+    }
+    let mut right_map: BTreeMap<ObjKey, &SqliteSchemaObject> = BTreeMap::new();
+    for obj in right_db.schema_objects() {
+        right_map.insert(make_key(obj), obj);
+    }
+
+    let mut all_keys: Vec<ObjKey> = Vec::new();
+    let mut seen: HashSet<ObjKey> = HashSet::new();
+    for k in left_map.keys().chain(right_map.keys()) {
+        if seen.insert(k.clone()) {
+            all_keys.push(k.clone());
+        }
+    }
+    all_keys.sort();
+
+    let mut items = Vec::with_capacity(all_keys.len());
+    let mut equal_count = 0usize;
+    let mut modified_count = 0usize;
+    let mut left_only_count = 0usize;
+    let mut right_only_count = 0usize;
+
+    for key in all_keys {
+        match (left_map.get(&key).copied(), right_map.get(&key).copied()) {
+            (Some(l), Some(r)) => {
+                let l_norm = normalize_ddl_for_compare(&l.sql);
+                let r_norm = normalize_ddl_for_compare(&r.sql);
+                if l_norm == r_norm {
+                    equal_count += 1;
+                    items.push(SqliteSchemaDiffItem {
+                        obj_type: l.obj_type.clone(),
+                        name: l.name.clone(),
+                        tbl_name: l.tbl_name.clone(),
+                        status: SqliteSchemaDiffKind::Equal,
+                        left_sql: Some(l.sql.clone()),
+                        right_sql: Some(r.sql.clone()),
+                        added_columns: Vec::new(),
+                        removed_columns: Vec::new(),
+                    });
+                } else {
+                    modified_count += 1;
+                    let (added_columns, removed_columns) = if l.obj_type == "table" {
+                        let (l_cols, _) = parse_create_table_columns(&l.sql);
+                        let (r_cols, _) = parse_create_table_columns(&r.sql);
+                        let l_set: HashSet<String> =
+                            l_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                        let r_set: HashSet<String> =
+                            r_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                        let added = r_cols
+                            .into_iter()
+                            .filter(|c| !l_set.contains(&c.to_ascii_lowercase()))
+                            .collect();
+                        let removed = l_cols
+                            .into_iter()
+                            .filter(|c| !r_set.contains(&c.to_ascii_lowercase()))
+                            .collect();
+                        (added, removed)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    items.push(SqliteSchemaDiffItem {
+                        obj_type: l.obj_type.clone(),
+                        name: l.name.clone(),
+                        tbl_name: l.tbl_name.clone(),
+                        status: SqliteSchemaDiffKind::Modified,
+                        left_sql: Some(l.sql.clone()),
+                        right_sql: Some(r.sql.clone()),
+                        added_columns,
+                        removed_columns,
+                    });
+                }
+            }
+            (Some(l), None) => {
+                left_only_count += 1;
+                items.push(SqliteSchemaDiffItem {
+                    obj_type: l.obj_type.clone(),
+                    name: l.name.clone(),
+                    tbl_name: l.tbl_name.clone(),
+                    status: SqliteSchemaDiffKind::LeftOnly,
+                    left_sql: Some(l.sql.clone()),
+                    right_sql: None,
+                    added_columns: Vec::new(),
+                    removed_columns: Vec::new(),
+                });
+            }
+            (None, Some(r)) => {
+                right_only_count += 1;
+                items.push(SqliteSchemaDiffItem {
+                    obj_type: r.obj_type.clone(),
+                    name: r.name.clone(),
+                    tbl_name: r.tbl_name.clone(),
+                    status: SqliteSchemaDiffKind::RightOnly,
+                    left_sql: None,
+                    right_sql: Some(r.sql.clone()),
+                    added_columns: Vec::new(),
+                    removed_columns: Vec::new(),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    let migration_sql_lr = generate_migration_sql(&items, true);
+    let migration_sql_rl = generate_migration_sql(&items, false);
+
+    SqliteSchemaDiffResult {
+        left_path: left_path.to_string(),
+        right_path: right_path.to_string(),
+        equal_count,
+        modified_count,
+        left_only_count,
+        right_only_count,
+        items,
+        migration_sql_lr,
+        migration_sql_rl,
+    }
+}
+
+fn load_sqlite_db_for_schema_diff(path: &Path) -> CoreResult<SqliteDatabase> {
+    validate_path(path)?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TABLE_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过 SQLite 文件大小上限 128 MB",
+            path.display()
+        )));
+    }
+    let raw = read_table_file_bounded(path, "架构对比")?;
+    SqliteDatabase::parse(raw)
+}
+
+/// Compares all schema objects (`table`, `view`, `index`, `trigger`) across two SQLite 3 database
+/// files and produces both structured DDL diffs and reviewable bidirectional migration SQL scripts.
+pub fn compare_sqlite_schemas(
+    left_path: &str,
+    right_path: &str,
+) -> CoreResult<SqliteSchemaDiffResult> {
+    let lp = Path::new(left_path);
+    let rp = Path::new(right_path);
+    let left_db = load_sqlite_db_for_schema_diff(lp)?;
+    let right_db = load_sqlite_db_for_schema_diff(rp)?;
+    Ok(compare_sqlite_database_schemas(
+        &clean_display_path(lp),
+        &clean_display_path(rp),
+        &left_db,
+        &right_db,
+    ))
 }
 
 #[cfg(test)]
@@ -1846,6 +2559,203 @@ mod tests {
         assert_eq!(overview[2].status, "leftOnly");
         assert_eq!(overview[3].sheet_name, "audit");
         assert_eq!(overview[3].status, "rightOnly");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compares_sqlite_schemas_for_tables_views_indexes_triggers_and_generates_migration_sql() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_sqlite_schema_diff_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let left_path = tmp.join("schema_left.sqlite3");
+        let right_path = tmp.join("schema_right.sqlite3");
+
+        // Left DB: users (modified), settings (equal despite whitespace diffs), legacy (leftOnly),
+        // view v_active (modified), index idx_users_name (leftOnly), trigger trg_audit (equal)
+        let mut lb = SqliteTestDbBuilder::new(2048, 0, SqliteTextEncoding::Utf8);
+        let l_users_root = lb.add_table_leaf_page(&[]);
+        let l_settings_root = lb.add_table_leaf_page(&[]);
+        let l_legacy_root = lb.add_table_leaf_page(&[]);
+        lb.set_sqlite_master(&[
+            (
+                "table",
+                "sqlite_sequence",
+                "sqlite_sequence",
+                2,
+                "CREATE TABLE sqlite_sequence(name,seq)",
+            ),
+            (
+                "table",
+                "users",
+                "users",
+                i64::from(l_users_root),
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, old_flag INT)",
+            ),
+            (
+                "table",
+                "settings",
+                "settings",
+                i64::from(l_settings_root),
+                "CREATE TABLE settings (\n  k TEXT PRIMARY KEY,\n  v TEXT\n)",
+            ),
+            (
+                "table",
+                "legacy",
+                "legacy",
+                i64::from(l_legacy_root),
+                "CREATE TABLE legacy (id INT)",
+            ),
+            (
+                "view",
+                "v_active",
+                "v_active",
+                0,
+                "CREATE VIEW v_active AS SELECT id, name FROM users",
+            ),
+            (
+                "index",
+                "idx_users_name",
+                "users",
+                2,
+                "CREATE INDEX idx_users_name ON users(name)",
+            ),
+            (
+                "trigger",
+                "trg_audit",
+                "users",
+                0,
+                "CREATE TRIGGER trg_audit AFTER INSERT ON users BEGIN SELECT 1; END",
+            ),
+        ]);
+        std::fs::write(&left_path, lb.build()).unwrap();
+
+        // Right DB: users (added email & created_at, dropped old_flag), settings (same DDL with diff spacing),
+        // orders (rightOnly), v_active (modified), idx_users_email (rightOnly), trg_audit (equal), trg_orders (rightOnly)
+        let mut rb = SqliteTestDbBuilder::new(2048, 0, SqliteTextEncoding::Utf8);
+        let r_users_root = rb.add_table_leaf_page(&[]);
+        let r_settings_root = rb.add_table_leaf_page(&[]);
+        let r_orders_root = rb.add_table_leaf_page(&[]);
+        rb.set_sqlite_master(&[
+            (
+                "table",
+                "users",
+                "users",
+                i64::from(r_users_root),
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT DEFAULT '', created_at DATETIME)",
+            ),
+            (
+                "table",
+                "settings",
+                "settings",
+                i64::from(r_settings_root),
+                "CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);",
+            ),
+            (
+                "table",
+                "orders",
+                "orders",
+                i64::from(r_orders_root),
+                "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, total REAL NOT NULL)",
+            ),
+            (
+                "view",
+                "v_active",
+                "v_active",
+                0,
+                "CREATE VIEW v_active AS SELECT id, name, email FROM users",
+            ),
+            (
+                "index",
+                "idx_users_email",
+                "users",
+                2,
+                "CREATE UNIQUE INDEX idx_users_email ON users(email)",
+            ),
+            (
+                "trigger",
+                "trg_audit",
+                "users",
+                0,
+                "CREATE TRIGGER trg_audit AFTER INSERT ON users BEGIN SELECT 1; END;",
+            ),
+            (
+                "trigger",
+                "trg_orders",
+                "orders",
+                0,
+                "CREATE TRIGGER trg_orders AFTER INSERT ON orders BEGIN SELECT 2; END",
+            ),
+        ]);
+        std::fs::write(&right_path, rb.build()).unwrap();
+
+        let diff = compare_sqlite_schemas(
+            left_path.to_str().unwrap(),
+            right_path.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(diff.equal_count, 2); // settings, trg_audit
+        assert_eq!(diff.modified_count, 2); // users, v_active
+        assert_eq!(diff.left_only_count, 2); // legacy, idx_users_name
+        assert_eq!(diff.right_only_count, 3); // orders, idx_users_email, trg_orders
+        assert_eq!(diff.items.len(), 9);
+
+        let users_item = diff
+            .items
+            .iter()
+            .find(|i| i.obj_type == "table" && i.name == "users")
+            .unwrap();
+        assert_eq!(users_item.status, SqliteSchemaDiffKind::Modified);
+        assert_eq!(users_item.added_columns, vec!["email", "created_at"]);
+        assert_eq!(users_item.removed_columns, vec!["old_flag"]);
+
+        let settings_item = diff
+            .items
+            .iter()
+            .find(|i| i.obj_type == "table" && i.name == "settings")
+            .unwrap();
+        assert_eq!(settings_item.status, SqliteSchemaDiffKind::Equal);
+
+        // Migration SQL Left -> Right
+        assert!(diff.migration_sql_lr.contains("CREATE TABLE orders"));
+        assert!(
+            diff.migration_sql_lr
+                .contains("ALTER TABLE users ADD COLUMN email TEXT DEFAULT '';")
+        );
+        assert!(
+            diff.migration_sql_lr
+                .contains("ALTER TABLE users ADD COLUMN created_at DATETIME;")
+        );
+        assert!(
+            diff.migration_sql_lr
+                .contains("-- ALTER TABLE users DROP COLUMN old_flag;")
+        );
+        assert!(diff.migration_sql_lr.contains("-- DROP VIEW IF EXISTS v_active;"));
+        assert!(diff.migration_sql_lr.contains("CREATE VIEW v_active AS SELECT id, name, email FROM users;"));
+        assert!(diff.migration_sql_lr.contains("CREATE UNIQUE INDEX idx_users_email ON users(email);"));
+        assert!(diff.migration_sql_lr.contains("CREATE TRIGGER trg_orders"));
+        assert!(diff.migration_sql_lr.contains("-- DROP INDEX IF EXISTS idx_users_name;"));
+        assert!(diff.migration_sql_lr.contains("-- DROP TABLE IF EXISTS legacy;"));
+
+        // Migration SQL Right -> Left (reverse)
+        assert!(diff.migration_sql_rl.contains("CREATE TABLE legacy"));
+        assert!(
+            diff.migration_sql_rl
+                .contains("ALTER TABLE users ADD COLUMN old_flag INT;")
+        );
+        assert!(
+            diff.migration_sql_rl
+                .contains("-- ALTER TABLE users DROP COLUMN email;")
+        );
+        assert!(diff.migration_sql_rl.contains("CREATE INDEX idx_users_name ON users(name);"));
+        assert!(diff.migration_sql_rl.contains("-- DROP TRIGGER IF EXISTS trg_orders;"));
+        assert!(diff.migration_sql_rl.contains("-- DROP INDEX IF EXISTS idx_users_email;"));
+        assert!(diff.migration_sql_rl.contains("-- DROP TABLE IF EXISTS orders;"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

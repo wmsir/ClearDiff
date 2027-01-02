@@ -463,6 +463,179 @@ async function extractGitHeadToTempFile(filePath, options = {}) {
 }
 
 /**
+ * Constructs safe `git show :<stage>:<relPosix>` argv for a conflicted file inside `repoRoot`.
+ * Strictly validates that `stage` is 1 (Base), 2 (Ours), or 3 (Theirs) and that `filePath`
+ * remains confined inside `repoRoot`.
+ *
+ * @param {string} repoRoot
+ * @param {string} filePath
+ * @param {1 | 2 | 3} stage
+ * @returns {{ args: string[], relPosix: string, stageSpec: string }}
+ */
+function buildGitStageShowArgs(repoRoot, filePath, stage) {
+  if (stage !== 1 && stage !== 2 && stage !== 3) {
+    throw new Error(`Invalid Git conflict stage: ${stage} (expected 1, 2, or 3).`);
+  }
+  const cleanRepo = validatePathInput(repoRoot, 'Repository root');
+  const cleanFile = validatePathInput(filePath, 'File path');
+
+  const resolvedRepo = path.resolve(cleanRepo);
+  const resolvedFile = path.resolve(cleanFile);
+  const rel = path.relative(resolvedRepo, resolvedFile);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Target file is outside the Git repository root.');
+  }
+
+  const relPosix = rel.split(path.sep).join('/');
+  const stageSpec = `:${stage}:${relPosix}`;
+  return {
+    args: ['-C', resolvedRepo, 'show', stageSpec],
+    relPosix,
+    stageSpec,
+  };
+}
+
+/**
+ * Parses `git ls-files -u` stdout lines to identify which conflict index stages
+ * (`1` Base, `2` Ours, `3` Theirs) exist for the target file.
+ *
+ * @param {string} stdout
+ * @returns {Set<number>}
+ */
+function parseGitUnmergedStages(stdout) {
+  const stages = new Set();
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const m = line.match(/^\d+\s+[0-9a-fA-F]{40,64}\s+([123])\t/);
+    if (m) {
+      stages.add(Number(m[1]));
+    }
+  }
+  return stages;
+}
+
+/**
+ * Builds the exact ClearDiff 3-Way Merge argv array:
+ * `[...extraArgs, '--', oursPath, theirsPath, basePath, outputPath]`.
+ *
+ * @param {string} oursPath
+ * @param {string} theirsPath
+ * @param {string} basePath
+ * @param {string} outputPath
+ * @param {string[]} [extraArgs]
+ * @returns {string[]}
+ */
+function buildThreeWayMergeArgs(oursPath, theirsPath, basePath, outputPath, extraArgs = []) {
+  return buildCompareArgs([oursPath, theirsPath, basePath, outputPath], extraArgs);
+}
+
+/**
+ * Extracts Git index conflict stages `:1:` (Base), `:2:` (Ours), and `:3:` (Theirs)
+ * without invoking a shell into private temporary files, ready to launch ClearDiff
+ * 3-Way Merge writing directly to the conflicted workspace file.
+ *
+ * @param {string} filePath
+ * @param {{
+ *   tempRoot?: string,
+ *   execFileFn?: typeof execFileSafe,
+ * }} [options]
+ * @returns {Promise<{
+ *   oursPath: string,
+ *   theirsPath: string,
+ *   basePath: string,
+ *   outputPath: string,
+ *   repoRoot: string,
+ *   relPosix: string,
+ *   stagesPresent: number[],
+ *   tempFiles: string[],
+ * }>}
+ */
+async function extractGitConflictStagesToTempFiles(filePath, options = {}) {
+  const cleanFile = validatePathInput(filePath, 'File path');
+  const resolvedFile = path.resolve(cleanFile);
+  const execFn = options.execFileFn || execFileSafe;
+  const fileDir = path.dirname(resolvedFile);
+
+  const topRes = await execFn('git', ['-C', fileDir, 'rev-parse', '--show-toplevel'], {
+    encoding: 'utf8',
+  });
+  const repoRoot = String(topRes.stdout || '').trim();
+  if (!repoRoot) {
+    throw new Error('Unable to locate the Git repository root for this file.');
+  }
+
+  const stage1 = buildGitStageShowArgs(repoRoot, resolvedFile, 1);
+  const stage2 = buildGitStageShowArgs(repoRoot, resolvedFile, 2);
+  const stage3 = buildGitStageShowArgs(repoRoot, resolvedFile, 3);
+
+  const lsRes = await execFn(
+    'git',
+    ['-C', path.resolve(repoRoot), 'ls-files', '-u', '--', stage1.relPosix],
+    { encoding: 'utf8' }
+  );
+  const stages = parseGitUnmergedStages(String(lsRes.stdout || ''));
+  if (stages.size === 0) {
+    throw new Error('Selected file has no active Git merge conflict stages.');
+  }
+
+  const readStageBytes = async (stageNum, showArgs) => {
+    if (!stages.has(stageNum)) {
+      return Buffer.alloc(0);
+    }
+    const res = await execFn('git', showArgs, { encoding: 'buffer' });
+    return Buffer.isBuffer(res.stdout)
+      ? res.stdout
+      : Buffer.from(String(res.stdout || ''), 'utf8');
+  };
+
+  const created = [];
+  try {
+    const [baseBytes, oursBytes, theirsBytes] = await Promise.all([
+      readStageBytes(1, stage1.args),
+      readStageBytes(2, stage2.args),
+      readStageBytes(3, stage3.args),
+    ]);
+
+    const basePath = writeSafeTempFile({
+      content: baseBytes,
+      prefix: 'git_base',
+      referencePath: resolvedFile,
+      tempRoot: options.tempRoot,
+    });
+    created.push(basePath);
+
+    const oursPath = writeSafeTempFile({
+      content: oursBytes,
+      prefix: 'git_ours',
+      referencePath: resolvedFile,
+      tempRoot: options.tempRoot,
+    });
+    created.push(oursPath);
+
+    const theirsPath = writeSafeTempFile({
+      content: theirsBytes,
+      prefix: 'git_theirs',
+      referencePath: resolvedFile,
+      tempRoot: options.tempRoot,
+    });
+    created.push(theirsPath);
+
+    return {
+      oursPath,
+      theirsPath,
+      basePath,
+      outputPath: resolvedFile,
+      repoRoot: path.resolve(repoRoot),
+      relPosix: stage1.relPosix,
+      stagesPresent: Array.from(stages).sort((a, b) => a - b),
+      tempFiles: [oursPath, theirsPath, basePath],
+    };
+  } catch (err) {
+    cleanupTempFiles(created);
+    throw err;
+  }
+}
+
+/**
  * Launches ClearDiff directly via `child_process.spawn` with `shell: false`.
  *
  * @param {string} executablePath
@@ -530,7 +703,11 @@ module.exports = {
   writeSafeTempFile,
   cleanupTempFiles,
   buildGitShowArgs,
+  buildGitStageShowArgs,
+  parseGitUnmergedStages,
+  buildThreeWayMergeArgs,
   execFileSafe,
   extractGitHeadToTempFile,
+  extractGitConflictStagesToTempFiles,
   launchClearDiff,
 };

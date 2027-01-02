@@ -1,12 +1,14 @@
 pub mod audit;
 pub mod converter;
 pub mod document;
+pub mod docx_redline;
 pub mod encoding;
 pub mod error;
 pub mod import_compat;
 pub mod large_text;
 pub mod license;
 pub mod ocr;
+pub mod office_render;
 pub mod pdf_render;
 pub mod policy;
 pub mod registry;
@@ -57,8 +59,13 @@ pub use converter::{
     MAX_CONVERTER_STDOUT_BYTES, MAX_CONVERTER_TIMEOUT_SECS, MIN_CONVERTER_TIMEOUT_SECS,
 };
 pub use document::{
-    document_format_of_path, extract_document_bytes_with_options, DocumentExtractOptions,
+    document_format_of_name, document_format_of_path, extract_document_bytes,
+    extract_document_bytes_with_options, DocumentExtractOptions, ExtractedDocument,
     PDF_ENCRYPTED_ERROR_TAG,
+};
+pub use docx_redline::{
+    export_docx_redline_bytes, export_docx_redline_file, DiffReviewComment,
+    DocxRedlineParagraph, DocxRedlineRun,
 };
 pub use encoding::{
     apply_document_extraction, apply_document_extraction_with_options, decode_bytes,
@@ -69,10 +76,13 @@ pub use encoding::{
 pub use error::{CoreError, CoreResult};
 pub use import_compat::{import_external_config, ExternalImportReport};
 pub use large_text::{
-    apply_large_text_window_edits, export_large_text_patch, find_next_large_text_diff_window,
-    read_large_text_window_pair, read_large_text_window_pair_aligned, search_large_text_file,
-    LargeTextEditSummary, LargeTextFileMeta, LargeTextLineEdit, LargeTextPatchSummary,
-    LargeTextSearchMatch, LargeTextSearchResult, LargeTextWindowPair, DEFAULT_CHUNK_LINES,
+    apply_large_text_window_edits, compute_window_inline_char_diffs, export_large_text_patch,
+    find_next_large_text_diff_window, read_large_text_three_way_window,
+    read_large_text_window_pair, read_large_text_window_pair_aligned, replace_in_large_text_file,
+    search_large_text_file, LargeInlineSpan, LargeTextEditSummary, LargeTextFileMeta,
+    LargeTextLineEdit, LargeTextPatchSummary, LargeTextReplaceReport, LargeTextSearchMatch,
+    LargeTextSearchResult, LargeTextThreeWayWindow, LargeTextWindowPair, LargeThreeWayRow,
+    LargeThreeWayRowStatus, DEFAULT_CHUNK_LINES,
 };
 pub use license::{
     apply_signed_revocation_attestation, clear_seat_lease, crl_signing_input,
@@ -90,6 +100,10 @@ pub use ocr::{
     detect_local_ocr_engine, run_local_ocr_on_image, run_local_ocr_on_pdf,
     validate_custom_ocr_binary, validate_ocr_language, OcrEngineInfo, OcrEngineKind, OcrOptions,
     OcrPageText, OcrResult,
+};
+pub use office_render::{
+    compare_office_pages_visual, render_office_document_page_png, OfficeVisualPageCompare,
+    OfficeVisualPageResult,
 };
 pub use pdf_render::{
     compare_pdf_pages_visual, compare_pdf_pages_visual_with_renderer, inspect_pdf_pages,
@@ -583,7 +597,7 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
         }
         "csv" | "tsv" | "xlsx" | "xls" | "xlsm" | "ods" => SessionKind::TableCompare,
         "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "odt" | "ott" | "rtf" | "pdf"
-        | "pptx" | "pptm" | "potx" | "ppt" | "pps" | "pot" | "odp" | "otp" => {
+        | "pptx" | "pptm" | "potx" | "ppt" | "pps" | "pot" | "odp" | "otp" | "ofd" | "epub" => {
             SessionKind::TextCompare
         }
         "exe" | "dll" | "so" | "dylib" | "bin" | "dat" | "o" | "obj" | "a" | "lib" | "wasm"

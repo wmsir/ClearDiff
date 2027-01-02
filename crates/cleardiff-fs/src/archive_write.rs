@@ -1,5 +1,5 @@
 //! Atomic in-place write-back engine for ZIP family archives (`.zip`, `.jar`, `.war`, `.apk`, etc.),
-//! TAR containers (`.tar`, `.tar.gz`, `.tgz`), and 7-Zip archives (`.7z`).
+//! TAR containers (`.tar`, `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`), and 7-Zip archives (`.7z`).
 //!
 //! Unmodified plaintext ZIP entries are streamed verbatim with [`zip::ZipWriter::raw_copy_file`] so
 //! original compression ratios, CRC32 checksums, timestamps, and Unix permissions are preserved
@@ -26,9 +26,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::archive::{
-    encrypted_archive_err, invalidate_zip_handle_cache, map_sevenz_error, map_zip_open_error,
-    normalize_archive_rel, read_archive_entry_bytes_with_password, read_nested_archive_entry_bytes,
-    BoundedArchiveReader, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_SCAN_BYTES,
+    decompress_xz_bounded, encrypted_archive_err, invalidate_zip_handle_cache, map_sevenz_error,
+    map_zip_open_error, normalize_archive_rel, read_archive_entry_bytes_with_password,
+    read_nested_archive_entry_bytes, BoundedArchiveReader, MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_SCAN_BYTES, MAX_XZ_DECOMPRESS_BYTES,
 };
 use crate::ops::is_symlink_or_reparse;
 
@@ -1911,7 +1912,7 @@ fn write_tar_entries<W: Write>(
     ))
 }
 
-/// Atomically rebuilds a `.tar` or `.tar.gz`/`.tgz` archive applying a batch of
+/// Atomically rebuilds a `.tar`, `.tar.gz`/`.tgz`, or `.tar.xz`/`.txz` archive applying a batch of
 /// `WriteBytes`, `CopyFromLocal`, `CopyFromArchive`, `Delete`, `Rename`, and `CreateDir`
 /// operations with optional `.bak` backup and rollback on error.
 pub fn apply_tar_batch_ops(
@@ -1921,8 +1922,8 @@ pub fn apply_tar_batch_ops(
 ) -> CoreResult<ZipMutationReport> {
     let (exists, kind) = validate_archive_target_kinds(
         target_archive,
-        &[ArchiveKind::Tar, ArchiveKind::TarGz],
-        "仅支持对 TAR / TAR.GZ 压缩包执行原地写回 / In-place TAR write-back only supports .tar and .tar.gz/.tgz",
+        &[ArchiveKind::Tar, ArchiveKind::TarGz, ArchiveKind::TarXz],
+        "仅支持对 TAR / TAR.GZ / TAR.XZ 压缩包执行原地写回 / In-place TAR write-back only supports .tar, .tar.gz/.tgz, and .tar.xz/.txz",
     )?;
     if ops.is_empty() {
         return Err(CoreError::InvalidInput(
@@ -1941,6 +1942,15 @@ pub fn apply_tar_batch_ops(
             ArchiveKind::TarGz => {
                 let gz = GzDecoder::new(reader);
                 read_existing_tar_entries(gz, &archive_display, now_secs)?
+            }
+            ArchiveKind::TarXz => {
+                let tar_bytes =
+                    decompress_xz_bounded(reader, MAX_XZ_DECOMPRESS_BYTES, &archive_display)?;
+                read_existing_tar_entries(
+                    std::io::Cursor::new(tar_bytes),
+                    &archive_display,
+                    now_secs,
+                )?
             }
             _ => unreachable!(),
         }
@@ -2149,7 +2159,7 @@ pub fn apply_tar_batch_ops(
     let (tmp_path, tmp_file) = allocate_sibling_temp(parent)?;
 
     let build_result: CoreResult<ZipBatchBuildCounts> = (|| {
-        let buf_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+        let mut buf_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
         let (mut finished_buf, counts) = match kind {
             ArchiveKind::Tar => {
                 write_tar_entries(buf_writer, &logical_entries, original_valid_count)?
@@ -2161,6 +2171,39 @@ pub fn apply_tar_batch_ops(
                     .finish()
                     .map_err(|e| CoreError::Internal(format!("完成 TAR.GZ 压缩写入失败: {e}")))?;
                 (inner_buf, counts)
+            }
+            ArchiveKind::TarXz => {
+                struct BoundedTarVec {
+                    buf: Vec<u8>,
+                    limit: u64,
+                }
+                impl Write for BoundedTarVec {
+                    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                        let next = (self.buf.len() as u64).saturating_add(data.len() as u64);
+                        if next > self.limit {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "TAR.XZ 归档缓存超出安全上限 / TAR.XZ archive buffer limit exceeded",
+                            ));
+                        }
+                        self.buf.extend_from_slice(data);
+                        Ok(data.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let bounded_tar = BoundedTarVec {
+                    buf: Vec::new(),
+                    limit: MAX_XZ_DECOMPRESS_BYTES,
+                };
+                let (tar_sink, counts) =
+                    write_tar_entries(bounded_tar, &logical_entries, original_valid_count)?;
+                let mut cursor = std::io::Cursor::new(tar_sink.buf);
+                lzma_rs::xz_compress(&mut cursor, &mut buf_writer).map_err(|e| {
+                    CoreError::Internal(format!("完成 TAR.XZ 压缩写入失败: {e}"))
+                })?;
+                (buf_writer, counts)
             }
             _ => unreachable!(),
         };
@@ -2791,10 +2834,10 @@ pub fn apply_sevenz_batch_ops(
 }
 
 /// Unified atomic archive batch write-back dispatcher supporting `.zip`/`.jar`/`.war`/`.apk`,
-/// `.tar`, `.tar.gz`/`.tgz`, and `.7z` seamlessly.
+/// `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, and `.7z` seamlessly.
 ///
 /// Returns a clear [`CoreError::InvalidInput`] error for read-only archive formats such as
-/// `.rar`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, and standalone `.gz`.
+/// `.rar`, `.tar.bz2`, `.tar.zst`, and standalone `.gz`.
 pub fn apply_archive_batch_ops_any(
     target_archive: &Path,
     ops: &[ZipBatchOp],
@@ -2810,22 +2853,18 @@ pub fn apply_archive_batch_ops_any(
         Some(ArchiveKind::Zip) => {
             apply_zip_batch_ops_with_password(target_archive, ops, password, create_bak)
         }
-        Some(ArchiveKind::Tar | ArchiveKind::TarGz) => {
+        Some(ArchiveKind::Tar | ArchiveKind::TarGz | ArchiveKind::TarXz) => {
             apply_tar_batch_ops(target_archive, ops, create_bak)
         }
         Some(ArchiveKind::SevenZ) => {
             apply_sevenz_batch_ops(target_archive, ops, password, create_bak)
         }
-        Some(
-            ArchiveKind::Rar
-            | ArchiveKind::TarXz
-            | ArchiveKind::TarBz2
-            | ArchiveKind::TarZst
-            | ArchiveKind::Gzip,
-        ) => Err(CoreError::InvalidInput(format!(
-            "该压缩包格式为只读，原地写回目前支持 .zip/.jar/.war、.tar、.tar.gz/.tgz 与 .7z / Archive format is read-only (in-place write-back supports .zip, .tar, .tar.gz/.tgz, and .7z): {}",
-            clean_display_path(target_archive)
-        ))),
+        Some(ArchiveKind::Rar | ArchiveKind::TarBz2 | ArchiveKind::TarZst | ArchiveKind::Gzip) => {
+            Err(CoreError::InvalidInput(format!(
+                "该压缩包格式为只读，原地写回目前支持 .zip/.jar/.war、.tar、.tar.gz/.tgz、.tar.xz/.txz 与 .7z / Archive format is read-only (in-place write-back supports .zip, .tar, .tar.gz/.tgz, .tar.xz/.txz, and .7z): {}",
+                clean_display_path(target_archive)
+            )))
+        }
         None => Err(CoreError::InvalidInput(format!(
             "不支持的压缩包格式 / Unsupported archive format for in-place write-back: {}",
             clean_display_path(target_archive)
@@ -3637,6 +3676,8 @@ mod tests {
             ("d.tar.gz", None),
             ("e.tgz", None),
             ("f.7z", Some("7z-pw")),
+            ("g.tar.xz", None),
+            ("h.txz", None),
         ] {
             let p = tmp.join(fname);
             let rep = apply_archive_batch_ops_any(&p, &ops, pw, false).unwrap();
@@ -3650,7 +3691,6 @@ mod tests {
 
         for ro_name in [
             "ro.rar",
-            "ro.tar.xz",
             "ro.tar.bz2",
             "ro.tar.zst",
             "ro.gz",
@@ -3662,6 +3702,122 @@ mod tests {
                 matches!(err, CoreError::InvalidInput(_)),
                 "expected InvalidInput for {ro_name}, got: {err:?}"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tar_xz_and_txz_atomic_batch_write_back_round_trips_and_creates_bak() {
+        let tmp = make_temp_dir("tar_xz_v112");
+        let src_zip = tmp.join("source.zip");
+        create_sample_zip(&src_zip);
+        let local_file = tmp.join("notes.txt");
+        std::fs::write(&local_file, b"local xz payload\n").unwrap();
+
+        for name in ["release.tar.xz", "release.txz"] {
+            let xz_path = tmp.join(name);
+
+            // 1. Create initial .tar.xz / .txz via apply_tar_batch_ops
+            let init = apply_tar_batch_ops(
+                &xz_path,
+                &[
+                    ZipBatchOp::WriteBytes {
+                        entry_rel: "keep.txt".into(),
+                        bytes: b"untouched xz data".to_vec(),
+                    },
+                    ZipBatchOp::WriteBytes {
+                        entry_rel: "docs/readme.md".into(),
+                        bytes: b"# v1\n".to_vec(),
+                    },
+                    ZipBatchOp::WriteBytes {
+                        entry_rel: "drop.log".into(),
+                        bytes: b"obsolete".to_vec(),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+            assert_eq!(init.entries_added, 3);
+            assert_eq!(init.total_entries, 3);
+            let orig_bytes = std::fs::read(&xz_path).unwrap();
+            // Verify real XZ magic header (`\xfd7zXZ\x00`)
+            assert_eq!(&orig_bytes[..6], b"\xfd7zXZ\x00");
+
+            // 2. Atomic batch mutation via unified dispatcher with .bak backup
+            let rep = apply_archive_batch_ops_any(
+                &xz_path,
+                &[
+                    ZipBatchOp::WriteBytes {
+                        entry_rel: "docs/readme.md".into(),
+                        bytes: b"# v2 updated\n".to_vec(),
+                    },
+                    ZipBatchOp::Rename {
+                        old_rel: "docs".into(),
+                        new_rel: "manual".into(),
+                    },
+                    ZipBatchOp::CopyFromLocal {
+                        src_path: local_file.clone(),
+                        entry_rel: "extra/notes.txt".into(),
+                    },
+                    ZipBatchOp::CopyFromArchive {
+                        src_archive_path: src_zip.clone(),
+                        src_entry_rel: "docs/readme.txt".into(),
+                        src_password: None,
+                        dst_entry_rel: "imported/readme.txt".into(),
+                    },
+                    ZipBatchOp::CreateDir {
+                        entry_rel: "empty_dir".into(),
+                    },
+                    ZipBatchOp::Delete {
+                        entry_rel: "drop.log".into(),
+                    },
+                ],
+                None,
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(rep.entries_preserved, 1);
+            assert_eq!(rep.entries_updated, 1);
+            assert_eq!(rep.entries_added, 3);
+            assert_eq!(rep.entries_deleted, 1);
+            assert_eq!(rep.total_entries, 5);
+            assert_eq!(
+                std::fs::read(rep.backup_path.as_ref().unwrap()).unwrap(),
+                orig_bytes
+            );
+
+            assert_eq!(
+                read_archive_entry_bytes(&xz_path, "keep.txt").unwrap(),
+                b"untouched xz data"
+            );
+            assert_eq!(
+                read_archive_entry_bytes(&xz_path, "manual/readme.md").unwrap(),
+                b"# v2 updated\n"
+            );
+            assert_eq!(
+                read_archive_entry_bytes(&xz_path, "extra/notes.txt").unwrap(),
+                b"local xz payload\n"
+            );
+            assert_eq!(
+                read_archive_entry_bytes(&xz_path, "imported/readme.txt").unwrap(),
+                b"Original README content\n"
+            );
+            assert!(read_archive_entry_bytes(&xz_path, "drop.log").is_err());
+
+            // Zip-Slip path rejected without altering archive bytes
+            let snap = std::fs::read(&xz_path).unwrap();
+            assert!(apply_tar_batch_ops(
+                &xz_path,
+                &[ZipBatchOp::WriteBytes {
+                    entry_rel: "../escape.txt".into(),
+                    bytes: b"bad".to_vec(),
+                }],
+                false,
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&xz_path).unwrap(), snap);
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

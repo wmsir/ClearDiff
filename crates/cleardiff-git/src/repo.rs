@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use cleardiff_core::{clean_display_path, validate_path, CoreError, CoreResult};
 
 use crate::{
-    GitCommitInfo, GitRepoInfo, GitStashInfo, GitSubmoduleStatus, REF_INDEX, REF_WORKING_TREE,
+    GitCommitInfo, GitReflogEntry, GitRepoInfo, GitStashInfo, GitSubmoduleStatus,
+    GitWorktreeEntry, REF_INDEX, REF_WORKING_TREE,
 };
 
 pub(crate) const GIT_BIN_NOT_FOUND_MSG: &str =
@@ -1066,4 +1067,164 @@ pub fn git_list_submodules(repo_root: &Path) -> CoreResult<Vec<GitSubmoduleStatu
     }
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(parse_submodule_status(&text))
+}
+
+pub(crate) fn parse_git_reflog_z(raw: &[u8]) -> Vec<GitReflogEntry> {
+    let mut entries = Vec::new();
+    for chunk in raw.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(chunk);
+        let mut fields = text.splitn(5, '\x1f');
+        let hash = fields
+            .next()
+            .unwrap_or("")
+            .trim_matches(['\r', '\n'])
+            .to_string();
+        let short_hash = fields.next().unwrap_or("").trim().to_string();
+        let selector = fields.next().unwrap_or("").trim().to_string();
+        let raw_subject = fields.next().unwrap_or("").trim();
+        let date = fields
+            .next()
+            .unwrap_or("")
+            .trim_matches(['\r', '\n'])
+            .to_string();
+        if hash.is_empty() {
+            continue;
+        }
+        let (action, message) = match raw_subject.split_once(':') {
+            Some((act, msg)) => (act.trim().to_string(), msg.trim().to_string()),
+            None => ("reflog".to_string(), raw_subject.to_string()),
+        };
+        entries.push(GitReflogEntry {
+            hash,
+            short_hash,
+            selector,
+            action,
+            message,
+            date,
+        });
+    }
+    entries
+}
+
+/// Lists up to `limit` (clamped to 1000) Git reflog entries for `HEAD`.
+pub fn git_list_reflog(
+    repo_path: impl AsRef<Path>,
+    limit: usize,
+) -> CoreResult<Vec<GitReflogEntry>> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let max_entries = limit.min(1000);
+    let max_str = max_entries.to_string();
+    let output = run_git_local_timeout(
+        &root,
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        &[
+            "reflog",
+            "show",
+            "-z",
+            "-n",
+            max_str.as_str(),
+            "--format=%H%x1f%h%x1f%gd%x1f%gs%x1f%ci",
+            "HEAD",
+        ],
+        4 * 1024 * 1024,
+        Duration::from_secs(30),
+        "git reflog",
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr.contains("does not have any commits")
+            || stderr.contains("ambiguous argument 'head'")
+            || stderr.contains("unknown revision")
+        {
+            return Ok(Vec::new());
+        }
+        return Err(CoreError::Internal(format!(
+            "读取 Git Reflog 失败 / git reflog failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_git_reflog_z(&output.stdout))
+}
+
+pub(crate) fn parse_worktree_porcelain(raw: &str) -> Vec<GitWorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<GitWorktreeEntry> = None;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(entry) = current.take() {
+                if !entry.path.is_empty() {
+                    entries.push(entry);
+                }
+            }
+            continue;
+        }
+        if let Some(path_raw) = line.strip_prefix("worktree ") {
+            if let Some(prev) = current.take() {
+                if !prev.path.is_empty() {
+                    entries.push(prev);
+                }
+            }
+            let cleaned = clean_display_path(Path::new(path_raw.trim()));
+            current = Some(GitWorktreeEntry {
+                path: cleaned,
+                head: String::new(),
+                branch: None,
+                bare: false,
+                detached: false,
+                locked: false,
+            });
+        } else if let Some(ref mut entry) = current {
+            if let Some(head_sha) = line.strip_prefix("HEAD ") {
+                entry.head = head_sha.trim().to_string();
+            } else if let Some(branch_ref) = line.strip_prefix("branch ") {
+                let trimmed = branch_ref.trim();
+                let short = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+                if !short.is_empty() {
+                    entry.branch = Some(short.to_string());
+                }
+            } else if line == "bare" {
+                entry.bare = true;
+            } else if line == "detached" {
+                entry.detached = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                entry.locked = true;
+            }
+        }
+    }
+
+    if let Some(entry) = current {
+        if !entry.path.is_empty() {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+/// Lists all Git worktrees attached to the repository via `git worktree list --porcelain`.
+pub fn git_list_worktrees(repo_path: impl AsRef<Path>) -> CoreResult<Vec<GitWorktreeEntry>> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let output = run_git_local_timeout(
+        &root,
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        &["worktree", "list", "--porcelain"],
+        4 * 1024 * 1024,
+        Duration::from_secs(30),
+        "git worktree list",
+    )?;
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "读取 Git 工作树列表失败 / git worktree list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_worktree_porcelain(&text))
 }

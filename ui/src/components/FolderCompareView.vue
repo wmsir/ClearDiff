@@ -6,6 +6,7 @@ import FolderOpsQueueBar, { type FolderOpQueueState } from './folder/FolderOpsQu
 import NestedArchiveModal, { type NestedArchiveModalState } from './folder/NestedArchiveModal.vue';
 import FolderInsightsModal from './folder/FolderInsightsModal.vue';
 import BatchScriptModal from './folder/BatchScriptModal.vue';
+import ChecksumManifestModal from './folder/ChecksumManifestModal.vue';
 import { localeTag, t, tr } from '../i18n';
 import { usePathAutocomplete } from '../composables/usePathAutocomplete';
 import {
@@ -392,6 +393,7 @@ const rulesPanelOpen = ref(false);
 const normalizeUnicodeFilenames = ref(readBoolOpt('folderCompare.normalizeUnicodeFilenames', true));
 const ignoreFolderStructure = ref(readBoolOpt('folderCompare.ignoreFolderStructure', false));
 const compareExtendedAttrs = ref(readBoolOpt('folderCompare.compareExtendedAttrs', false));
+const compareWinAttributes = ref(readBoolOpt('folderCompare.compareWinAttributes', false));
 const ignoreDstOneHour = ref(readBoolOpt('folderCompare.ignoreDstOneHour', false));
 const timezoneOffsetHours = ref(readIntOpt('folderCompare.timezoneOffsetHours', -24, 24, 0));
 const archiveCompareMode = ref<ArchiveCompareMode>(readArchiveCompareModeOpt());
@@ -405,6 +407,7 @@ const ignoredRelPaths = ref<string[]>([]);
 
 const insightsModalOpen = ref(false);
 const batchScriptModalOpen = ref(false);
+const checksumModalOpen = ref(false);
 const structureMenuOpen = ref(false);
 const copyStructureBusy = ref(false);
 
@@ -413,6 +416,7 @@ const activeRuleBadgeCount = computed(() => {
   if (!normalizeUnicodeFilenames.value) count++;
   if (ignoreFolderStructure.value) count++;
   if (compareExtendedAttrs.value) count++;
+  if (compareWinAttributes.value) count++;
   if (ignoreDstOneHour.value) count++;
   if (timezoneOffsetHours.value !== 0) count++;
   if (archiveCompareMode.value !== 'expand') count++;
@@ -452,6 +456,29 @@ function formatExtendedAttrsTitle(entry: ExtFolderEntryNode): string {
     + '\n'
     + tr('右侧扩展属性：', 'Right xattr/ADS: ')
     + rightAttrs
+  );
+}
+
+function formatWinAttributesFlags(mask?: number | null): string {
+  if (typeof mask !== 'number' || !Number.isFinite(mask)) return '—';
+  const r = (mask & 0x01) !== 0 ? 'R' : '-';
+  const h = (mask & 0x02) !== 0 ? 'H' : '-';
+  const s = (mask & 0x04) !== 0 ? 'S' : '-';
+  const a = (mask & 0x20) !== 0 ? 'A' : '-';
+  return `${r}${h}${s}${a}`;
+}
+
+function formatWinAttrDiffTitle(entry: ExtFolderEntryNode): string {
+  const leftFlags = formatWinAttributesFlags(entry.left?.winAttributes);
+  const rightFlags = formatWinAttributesFlags(entry.right?.winAttributes);
+  return (
+    tr('文件属性差异 (只读R / 隐藏H / 系统S / 归档A)', 'File Attribute Difference (Read-Only R / Hidden H / System S / Archive A)')
+    + '\n'
+    + tr('左侧：', 'Left: ')
+    + leftFlags
+    + '  |  '
+    + tr('右侧：', 'Right: ')
+    + rightFlags
   );
 }
 
@@ -831,6 +858,7 @@ function persistOptions() {
     'folderCompare.normalizeUnicodeFilenames': normalizeUnicodeFilenames.value,
     'folderCompare.ignoreFolderStructure': ignoreFolderStructure.value,
     'folderCompare.compareExtendedAttrs': compareExtendedAttrs.value,
+    'folderCompare.compareWinAttributes': compareWinAttributes.value,
     'folderCompare.ignoreDstOneHour': ignoreDstOneHour.value,
     'folderCompare.timezoneOffsetHours': timezoneOffsetHours.value,
     'folderCompare.archiveCompareMode': archiveCompareMode.value,
@@ -1341,6 +1369,7 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
       detectRenames: detectRenames.value,
       comparePermissions: comparePermissions.value,
       compareExtendedAttrs: compareExtendedAttrs.value,
+      compareWinAttributes: compareWinAttributes.value,
       compareSymlinks: compareSymlinks.value,
       archivePassword: archivePassword.value,
       minSizeBytes: attrBounds.minSizeBytes,
@@ -1524,6 +1553,7 @@ async function saveSideSnapshot(side: 'left' | 'right') {
       detectRenames: detectRenames.value,
       comparePermissions: comparePermissions.value,
       compareExtendedAttrs: compareExtendedAttrs.value,
+      compareWinAttributes: compareWinAttributes.value,
       compareSymlinks: compareSymlinks.value,
       ignoreDstOneHour: ignoreDstOneHour.value,
       timezoneOffsetHours: timezoneOffsetHours.value,
@@ -3130,6 +3160,7 @@ onBeforeUnmount(() => {
         v-model:normalize-unicode-filenames="normalizeUnicodeFilenames"
         v-model:ignore-folder-structure="ignoreFolderStructure"
         v-model:compare-extended-attrs="compareExtendedAttrs"
+        v-model:compare-win-attributes="compareWinAttributes"
         v-model:ignore-dst-one-hour="ignoreDstOneHour"
         v-model:timezone-offset-hours="timezoneOffsetHours"
         v-model:archive-compare-mode="archiveCompareMode"
@@ -3390,6 +3421,17 @@ onBeforeUnmount(() => {
       >
         <Icon name="duplicate" :size="12" />
         {{ tr('空间与重复分析', 'Insights') }}
+      </button>
+
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-fc-checksum-manifest"
+        :title="tr('生成或核验目录校验清单 (SHA-256 / MD5 / CRC32)', 'Generate or verify folder checksum manifests (SHA-256 / MD5 / CRC32)')"
+        @click="checksumModalOpen = true"
+      >
+        <Icon name="check" :size="12" />
+        {{ tr('校验清单', 'Checksums') }}
       </button>
 
       <button
@@ -3966,6 +4008,14 @@ onBeforeUnmount(() => {
                 >
                   xattr/ADS
                 </span>
+                <span
+                  v-if="entry.winAttrDiff"
+                  class="fc-meta-chip winattr"
+                  data-testid="folder-win-attr-diff-badge"
+                  :title="formatWinAttrDiffTitle(entry)"
+                >
+                  {{ tr('属性差异', 'RHSA') }}
+                </span>
                 <button
                   v-if="isInspectableNestedArchive(entry) && (entry.left?.isArchiveEntry || entry.right?.isArchiveEntry)"
                   type="button"
@@ -4458,6 +4508,15 @@ onBeforeUnmount(() => {
       @notify="(msg, lv) => emit('notify', msg, lv)"
     />
 
+    <!-- Checksum Manifest Generator & Verifier Modal -->
+    <ChecksumManifestModal
+      :open="checksumModalOpen"
+      :left-path="leftInput.trim()"
+      :right-path="rightInput.trim()"
+      @close="checksumModalOpen = false"
+      @notify="(msg, lv) => emit('notify', msg, lv)"
+    />
+
     <!-- Version / Audio Tag Metadata Compare Modal -->
     <div v-if="fileInfoModal" class="fc-modal-overlay" role="dialog" aria-modal="true" @click.self="fileInfoModal = null">
       <div class="fc-modal-card">
@@ -4694,9 +4753,15 @@ onBeforeUnmount(() => {
 }
 .fc-attr-filter-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 5px;
   margin-bottom: 4px;
+}
+.fc-attr-filter-grid .input,
+.fc-attr-filter-grid .select {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
 }
 .fc-modal-overlay {
   position: fixed;
@@ -5505,6 +5570,12 @@ onBeforeUnmount(() => {
   background: var(--diff-amber-bg);
   color: var(--diff-amber);
   border: 1px solid var(--diff-amber);
+  font-weight: 600;
+}
+.fc-meta-chip.winattr {
+  background: var(--diff-moved-bg);
+  color: var(--diff-moved);
+  border: 1px solid var(--diff-moved);
   font-weight: 600;
 }
 </style>

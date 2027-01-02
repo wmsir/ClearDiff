@@ -3,6 +3,7 @@ import type {
   TableCellDiff,
   TableCellEdit,
   TableColumnInfo,
+  TableColumnRule,
   TableCompareOptions,
   TableCompareResult,
 } from '../types';
@@ -19,40 +20,68 @@ import {
 import { assertFullReadableWeb } from './bridgeDemo';
 import { readRawBytesWeb, readTextFileWeb, saveTextFileWeb, writeRawBytesWeb } from './encodingBinary';
 import {
+  canonicalizeDateStringWeb,
   computeTableColumnSummariesWeb,
   isJsonlPathWeb,
   isMarkdownTablePathWeb,
+  isSqlDumpPathWeb,
   isSqlite3Bytes,
   isSqlitePathWeb,
+  parseCanonicalDateWeb,
   parseFixedWidthTableWeb,
+  parseFlexibleNumberWeb,
   parseJsonlTableWeb,
   parseMarkdownTablesWeb,
+  parseSqlDumpSheetWeb,
   parseSqlite3SheetWeb,
+  serializeJsonlTableWeb,
+  spliceMarkdownTableWeb,
   type TableColumnSummaryWeb,
 } from './sqliteTableWeb';
 import { lcsDiffOps } from './textDiffAlgo';
 
 export {
+  canonicalizeDateStringWeb,
+  compareSqliteSchemasWeb,
+  compileTableFilterExprWeb,
   computeTableColumnSummariesWeb,
+  computeTableGroupByWeb,
+  evaluateTableFilterExprWeb,
   isJsonlPathWeb,
   isMarkdownTablePathWeb,
+  isSqlDumpPathWeb,
   isSqlite3Bytes,
   isSqlitePathWeb,
+  MAX_GROUP_BY_GROUPS_WEB,
   mergeTablesThreeWayWeb,
+  parseCanonicalDateWeb,
   parseCreateTableColumnsWeb,
   parseFixedWidthTableWeb,
+  parseFlexibleNumberWeb,
   parseJsonlTableWeb,
   parseMarkdownTablesWeb,
   parseNumericTableCellWeb,
+  parseSqlDumpSheetWeb,
+  parseSqlDumpTablesWeb,
   parseSqlite3SheetWeb,
   parseSqlite3TablesWeb,
+  serializeJsonlTableWeb,
+  spliceMarkdownTableWeb,
+  type CompiledTableFilterWeb,
   type ParsedMarkdownTableWeb,
   type ParsedPlainTableWeb,
+  type ParsedSqlTableWeb,
   type ParsedSqliteDatabaseWeb,
   type ParsedTableSheetWeb,
+  type SqliteSchemaDiffItemWeb,
+  type SqliteSchemaDiffKindWeb,
+  type SqliteSchemaDiffResultWeb,
+  type SqliteSchemaObjectWeb,
   type SqliteTableDataWeb,
   type SqliteTextEncodingWeb,
   type TableColumnSummaryWeb,
+  type TableGroupByEntryWeb,
+  type TableGroupByResultWeb,
   type TableMergeCellWeb,
   type TableMergeInputWeb,
   type TableMergeOptionsWeb,
@@ -62,9 +91,17 @@ export {
   type TableMergeSummaryWeb,
 } from './sqliteTableWeb';
 
+export interface TableSortSpecWeb {
+  colIndex: number;
+  descending?: boolean;
+}
+
 export interface TableCompareOptionsWeb extends TableCompareOptions {
   sortBeforeCompare?: boolean;
   fixedWidths?: number[];
+  normalizeDates?: boolean;
+  normalizeCurrency?: boolean;
+  sortSpecs?: TableSortSpecWeb[];
 }
 
 export interface TableCompareResultWeb extends TableCompareResult {
@@ -138,7 +175,8 @@ export type TableTextFormatWeb =
   | 'jsonl'
   | 'markdown'
   | 'fixedWidth'
-  | 'html';
+  | 'html'
+  | 'sql';
 
 function parseTableTextToMatrix(
   txt: string,
@@ -146,11 +184,28 @@ function parseTableTextToMatrix(
   opts: TableCompareOptionsWeb,
   requestedSheet?: string | null,
 ): ParsedTableMatrix {
-  if (opts.fixedWidths && opts.fixedWidths.length > 0 && format !== 'json' && format !== 'jsonl' && format !== 'html' && format !== 'markdown') {
+  if (
+    opts.fixedWidths &&
+    opts.fixedWidths.length > 0 &&
+    format !== 'json' &&
+    format !== 'jsonl' &&
+    format !== 'html' &&
+    format !== 'markdown' &&
+    format !== 'sql'
+  ) {
     const parsed = parseFixedWidthTableWeb(txt, opts.fixedWidths, opts.hasHeader);
     return { headers: parsed.headers, rows: parsed.rows, sheets: [], activeSheet: null };
   }
   const mode = format === true ? 'json' : format === false ? 'csv' : format;
+  if (mode === 'sql') {
+    const parsed = parseSqlDumpSheetWeb(txt, requestedSheet);
+    return {
+      headers: parsed.headers,
+      rows: parsed.rows,
+      sheets: parsed.sheetNames,
+      activeSheet: parsed.activeSheet,
+    };
+  }
   if (mode === 'fixedWidth') {
     const parsed = parseFixedWidthTableWeb(txt, opts.fixedWidths ?? [], opts.hasHeader);
     return { headers: parsed.headers, rows: parsed.rows, sheets: [], activeSheet: null };
@@ -298,19 +353,73 @@ function compareTableMatricesWeb(
   }
 
   const cols = headers.length;
+  const ruleByCol = new Map<number, TableColumnRule>();
+  if (opts.columnRules && opts.columnRules.length > 0) {
+    for (const rule of opts.columnRules) {
+      ruleByCol.set(rule.colIndex, rule);
+    }
+  }
 
-  const eq = (a: string, b: string) => {
-    let sa = opts.ignoreWhitespace ? a.trim() : a;
-    let sb = opts.ignoreWhitespace ? b.trim() : b;
-    if (opts.numericTolerance != null) {
-      const fa = Number(sa);
-      const fb = Number(sb);
-      if (!Number.isNaN(fa) && !Number.isNaN(fb) && sa.trim() !== '' && sb.trim() !== '') {
-        if (Math.abs(fa - fb) <= opts.numericTolerance) return true;
+  const eq = (a: string, b: string, colIdx: number) => {
+    const sa = opts.ignoreWhitespace ? a.trim() : a;
+    const sb = opts.ignoreWhitespace ? b.trim() : b;
+    if (sa === sb) return true;
+
+    const rule = ruleByCol.get(colIdx);
+    const colType = rule?.colType ?? 'auto';
+    const tol = rule?.numericTolerance ?? opts.numericTolerance ?? null;
+    const ic = rule?.ignoreCase ?? opts.ignoreCase;
+
+    if (colType === 'number') {
+      const fa = parseFlexibleNumberWeb(sa);
+      const fb = parseFlexibleNumberWeb(sb);
+      if (fa !== null && fb !== null) {
+        const effTol = tol !== null && Number.isFinite(tol) && tol >= 0 ? tol : 0;
+        return Math.abs(fa - fb) <= effTol;
+      }
+    } else if (colType === 'date') {
+      const da = parseCanonicalDateWeb(sa);
+      const db = parseCanonicalDateWeb(sb);
+      if (da && db) {
+        return da[0] === db[0] && da[1] === db[1] && da[2] === db[2];
+      }
+    } else if (colType === 'auto') {
+      if (opts.normalizeDates) {
+        const da = canonicalizeDateStringWeb(sa);
+        const db = canonicalizeDateStringWeb(sb);
+        if (da !== null && db !== null && da === db) return true;
+      }
+      if (opts.normalizeCurrency) {
+        const fa = parseFlexibleNumberWeb(sa);
+        const fb = parseFlexibleNumberWeb(sb);
+        if (fa !== null && fb !== null) {
+          const effTol = tol !== null && Number.isFinite(tol) && tol >= 0 ? tol : 0;
+          if (Math.abs(fa - fb) <= effTol) return true;
+        }
+      } else if (tol !== null && Number.isFinite(tol) && tol >= 0) {
+        const fa = parseFlexibleNumberWeb(sa);
+        const fb = parseFlexibleNumberWeb(sb);
+        if (fa !== null && fb !== null && Math.abs(fa - fb) <= tol) return true;
       }
     }
-    if (opts.ignoreCase) { sa = sa.toLowerCase(); sb = sb.toLowerCase(); }
-    return sa === sb;
+
+    if (ic) {
+      return sa.toLowerCase() === sb.toLowerCase();
+    }
+    return false;
+  };
+
+  const normalizeCellForSignature = (raw: string): string => {
+    const trimmed = opts.ignoreWhitespace ? raw.trim() : raw;
+    if (opts.normalizeDates) {
+      const canon = canonicalizeDateStringWeb(trimmed);
+      if (canon !== null) return canon;
+    }
+    if (opts.normalizeCurrency) {
+      const num = parseFlexibleNumberWeb(trimmed);
+      if (num !== null) return String(Object.is(num, -0) ? 0 : num);
+    }
+    return opts.ignoreCase ? trimmed.toLowerCase() : trimmed;
   };
 
   const getCell = (row: string[], map: Array<number | null>, c: number): string => {
@@ -318,27 +427,113 @@ function compareTableMatricesWeb(
     return srcIdx == null ? '' : (row[srcIdx] ?? '');
   };
 
-  // Preserve original 1-based row numbers even when sortBeforeCompare reorders rows (B12)
+  type TypedSortVal =
+    | { rank: 0 }
+    | { rank: 1; y: number; m: number; d: number }
+    | { rank: 2; n: number }
+    | { rank: 3; s: string };
+
+  const buildTypedSortValue = (raw: string, colIdx: number): TypedSortVal => {
+    const trimmed = raw.trim();
+    if (!trimmed) return { rank: 0 };
+    const rule = ruleByCol.get(colIdx);
+    const colType = rule?.colType ?? 'auto';
+    const ic = rule?.ignoreCase ?? opts.ignoreCase;
+    if (colType === 'date' || (colType === 'auto' && opts.normalizeDates)) {
+      const dt = parseCanonicalDateWeb(trimmed);
+      if (dt) return { rank: 1, y: dt[0], m: dt[1], d: dt[2] };
+    }
+    if (colType !== 'text') {
+      const num =
+        colType === 'number' || opts.normalizeCurrency
+          ? parseFlexibleNumberWeb(trimmed)
+          : /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)
+            ? Number(trimmed)
+            : null;
+      if (num !== null && Number.isFinite(num)) {
+        return { rank: 2, n: Object.is(num, -0) ? 0 : num };
+      }
+    }
+    const val = opts.ignoreWhitespace ? trimmed : raw;
+    return { rank: 3, s: ic ? val.toLowerCase() : val };
+  };
+
+  const cmpTypedSortVals = (a: TypedSortVal, b: TypedSortVal): number => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.rank === 0) return 0;
+    if (a.rank === 1 && b.rank === 1) {
+      return a.y - b.y || a.m - b.m || a.d - b.d;
+    }
+    if (a.rank === 2 && b.rank === 2) {
+      return a.n < b.n ? -1 : a.n > b.n ? 1 : 0;
+    }
+    if (a.rank === 3 && b.rank === 3) {
+      return a.s < b.s ? -1 : a.s > b.s ? 1 : 0;
+    }
+    return 0;
+  };
+
+  const buildMultiColSortKey = (
+    row: string[],
+    map: Array<number | null>,
+    specs: TableSortSpecWeb[],
+  ): { primary: TypedSortVal[]; tie: string[] } => {
+    const primary = specs.map((spec) =>
+      spec.colIndex >= 0 && spec.colIndex < cols
+        ? buildTypedSortValue(getCell(row, map, spec.colIndex), spec.colIndex)
+        : ({ rank: 0 } as TypedSortVal),
+    );
+    const tie: string[] = [];
+    for (let c = 0; c < cols; c++) {
+      if (ignoredSet.has(c)) continue;
+      tie.push(normalizeCellForSignature(getCell(row, map, c)));
+    }
+    return { primary, tie };
+  };
+
+  const cmpMultiColKeys = (
+    a: { primary: TypedSortVal[]; tie: string[] },
+    b: { primary: TypedSortVal[]; tie: string[] },
+    specs: TableSortSpecWeb[],
+  ): number => {
+    for (let i = 0; i < specs.length; i++) {
+      const ord = cmpTypedSortVals(a.primary[i], b.primary[i]);
+      if (ord !== 0) return specs[i].descending ? -ord : ord;
+    }
+    const len = Math.min(a.tie.length, b.tie.length);
+    for (let i = 0; i < len; i++) {
+      if (a.tie[i] !== b.tie[i]) return a.tie[i] < b.tie[i] ? -1 : 1;
+    }
+    return a.tie.length - b.tie.length;
+  };
+
+  // Preserve original 1-based row numbers even when sortSpecs / sortBeforeCompare reorders rows
   let lIndexed: Array<[number, string[]]> = l.rows.map((row, idx) => [idx + 1, row]);
   let rIndexed: Array<[number, string[]]> = r.rows.map((row, idx) => [idx + 1, row]);
 
-  if (opts.sortBeforeCompare) {
+  const activeSortSpecs = opts.sortSpecs && opts.sortSpecs.length > 0 ? opts.sortSpecs : null;
+  if (activeSortSpecs) {
+    const sortBySpecs = (
+      indexed: Array<[number, string[]]>,
+      map: Array<number | null>,
+    ): Array<[number, string[]]> =>
+      indexed
+        .map((item) => ({ item, key: buildMultiColSortKey(item[1], map, activeSortSpecs) }))
+        .sort((a, b) => cmpMultiColKeys(a.key, b.key, activeSortSpecs) || a.item[0] - b.item[0])
+        .map((x) => x.item);
+    lIndexed = sortBySpecs(lIndexed, leftColMap);
+    rIndexed = sortBySpecs(rIndexed, rightColMap);
+  } else if (opts.sortBeforeCompare) {
     const sortCols: number[] =
       opts.keyColumns && opts.keyColumns.length > 0
         ? opts.keyColumns.filter((c) => c >= 0 && c < cols)
         : Array.from({ length: cols }, (_, i) => i).filter((c) => !ignoredSet.has(c));
 
-    const normCell = (row: string[], map: Array<number | null>, c: number): string => {
-      const raw = getCell(row, map, c);
-      const ws = opts.ignoreWhitespace ? raw.trim() : raw;
-      return opts.ignoreCase ? ws.toLowerCase() : ws;
-    };
-
     const makeComparator = (map: Array<number | null>) => (a: [number, string[]], b: [number, string[]]) => {
       for (let i = 0; i < sortCols.length; i++) {
         const c = sortCols[i];
-        const va = normCell(a[1], map, c);
-        const vb = normCell(b[1], map, c);
+        const va = normalizeCellForSignature(getCell(a[1], map, c));
+        const vb = normalizeCellForSignature(getCell(b[1], map, c));
         if (va !== vb) return va < vb ? -1 : 1;
       }
       return a[0] - b[0];
@@ -358,7 +553,7 @@ function compareTableMatricesWeb(
       for (let c = 0; c < cols; c++) {
         const lv = getCell(li[1], leftColMap, c);
         const rv = getCell(ri[1], rightColMap, c);
-        const isEq = ignoredSet.has(c) || eq(lv, rv);
+        const isEq = ignoredSet.has(c) || eq(lv, rv, c);
         if (!isEq) diffC++;
         cells.push({ left: lv, right: rv, equal: isEq });
       }
@@ -379,15 +574,11 @@ function compareTableMatricesWeb(
   if (opts.keyColumns && opts.keyColumns.length > 0) {
     const makeKey = (row: string[], map: Array<number | null>) =>
       opts.keyColumns
-        .map((c) => {
-          const raw = getCell(row, map, c);
-          const v = opts.ignoreWhitespace ? raw.trim() : raw;
-          return opts.ignoreCase ? v.toLowerCase() : v;
-        })
+        .map((c) => normalizeCellForSignature(getCell(row, map, c)))
         .join(' | ');
     const lb = new Map<string, Array<[number, string[]]>>();
     const rb = new Map<string, Array<[number, string[]]>>();
-    const order: string[] = [];
+    let order: string[] = [];
     lIndexed.forEach(([rowNo, row]) => {
       const k = makeKey(row, leftColMap);
       if (!lb.has(k)) { lb.set(k, []); order.push(k); }
@@ -399,6 +590,23 @@ function compareTableMatricesWeb(
       if (!rb.has(k)) rb.set(k, []);
       rb.get(k)!.push([rowNo, row]);
     });
+    if (activeSortSpecs) {
+      order = order
+        .map((k) => {
+          const firstL = lb.get(k)?.[0];
+          const firstR = rb.get(k)?.[0];
+          const sortKey = firstL
+            ? buildMultiColSortKey(firstL[1], leftColMap, activeSortSpecs)
+            : firstR
+              ? buildMultiColSortKey(firstR[1], rightColMap, activeSortSpecs)
+              : { primary: activeSortSpecs.map(() => ({ rank: 0 }) as TypedSortVal), tie: [] };
+          return { k, sortKey };
+        })
+        .sort((a, b) => cmpMultiColKeys(a.sortKey, b.sortKey, activeSortSpecs))
+        .map((x) => x.k);
+    } else if (opts.sortBeforeCompare) {
+      order.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    }
     for (const k of order) {
       const la = lb.get(k) ?? [];
       const ra = rb.get(k) ?? [];
@@ -411,9 +619,7 @@ function compareTableMatricesWeb(
       const parts: string[] = [];
       for (let c = 0; c < cols; c++) {
         if (ignoredSet.has(c)) continue;
-        const raw = getCell(row, map, c);
-        const v = opts.ignoreWhitespace ? raw.trim() : raw;
-        parts.push(opts.ignoreCase ? v.toLowerCase() : v);
+        parts.push(normalizeCellForSignature(getCell(row, map, c)));
       }
       return parts.join('\u001F');
     };
@@ -491,7 +697,7 @@ export function compareTablesWeb(
   leftText: string,
   rightText: string,
   opts?: Partial<TableCompareOptionsWeb> & {
-    format?: 'csv' | 'tsv' | 'json' | 'jsonl' | 'markdown' | 'fixedWidth' | 'html';
+    format?: 'csv' | 'tsv' | 'json' | 'jsonl' | 'markdown' | 'fixedWidth' | 'html' | 'sql';
     isJson?: boolean;
   },
 ): TableCompareResultWeb {
@@ -512,6 +718,9 @@ export function compareTablesWeb(
     compareFormulas: opts?.compareFormulas,
     sortBeforeCompare: opts?.sortBeforeCompare,
     fixedWidths: opts?.fixedWidths,
+    normalizeDates: opts?.normalizeDates,
+    normalizeCurrency: opts?.normalizeCurrency,
+    sortSpecs: opts?.sortSpecs,
   };
   return compareTableTextsWeb(leftText, rightText, format, fullOpts);
 }
@@ -578,17 +787,19 @@ export async function compareTableFilesWeb(
     }
     const doc = await readTextFileWeb(path);
     const lower = path.toLowerCase();
-    const fmt: 'csv' | 'tsv' | 'json' | 'jsonl' | 'markdown' | 'html' = isHtmlTablePathWeb(lower)
+    const fmt: 'csv' | 'tsv' | 'json' | 'jsonl' | 'markdown' | 'html' | 'sql' = isHtmlTablePathWeb(lower)
       ? 'html'
-      : isJsonlPathWeb(lower)
-        ? 'jsonl'
-        : isMarkdownTablePathWeb(lower)
-          ? 'markdown'
-          : lower.endsWith('.json')
-            ? 'json'
-            : lower.endsWith('.tsv')
-              ? 'tsv'
-              : 'csv';
+      : isSqlDumpPathWeb(lower)
+        ? 'sql'
+        : isJsonlPathWeb(lower)
+          ? 'jsonl'
+          : isMarkdownTablePathWeb(lower)
+            ? 'markdown'
+            : lower.endsWith('.json')
+              ? 'json'
+              : lower.endsWith('.tsv')
+                ? 'tsv'
+                : 'csv';
     return parseTableTextToMatrix(doc.content, fmt, opts, requestedSheet);
   };
   const [l, r] = await Promise.all([
@@ -667,6 +878,52 @@ export async function saveTableCellEditsWeb(
     }
     const nextBytes = await patchOdsSheetBytesWeb(rawBytes, parsed.activeSheet, rows);
     await writeRawBytesWeb(path, nextBytes);
+    return applied;
+  }
+  if (isJsonlPathWeb(lower)) {
+    const doc = await readTextFileWeb(path);
+    const parsed = parseJsonlTableWeb(doc.content);
+    const headers = parsed.headers.slice();
+    const rows = parsed.rows.map((r) => r.slice());
+    let applied = 0;
+    for (const edit of edits) {
+      const idx = Math.max(0, edit.rowNo - 1);
+      if (idx < 0 || idx >= rows.length || edit.column < 0) continue;
+      while (headers.length <= edit.column) headers.push(`Col ${headers.length + 1}`);
+      while (rows[idx].length <= edit.column) rows[idx].push('');
+      rows[idx][edit.column] = edit.value;
+      applied++;
+    }
+    const serialized = serializeJsonlTableWeb(headers, rows);
+    await saveTextFileWeb(path, serialized, doc.encoding || 'UTF-8', doc.lineEnding || 'LF', doc.hasBom);
+    return applied;
+  }
+  if (isMarkdownTablePathWeb(lower)) {
+    const doc = await readTextFileWeb(path);
+    const tables = parseMarkdownTablesWeb(doc.content);
+    if (tables.length === 0) return 0;
+    const wanted = (sheetName ?? '').trim();
+    let tableIdx = 0;
+    if (wanted) {
+      const found = tables.findIndex(
+        (tbl) => tbl.name === wanted || tbl.name.toLowerCase() === wanted.toLowerCase(),
+      );
+      if (found >= 0) tableIdx = found;
+    }
+    const chosen = tables[tableIdx];
+    const headers = chosen.headers.slice();
+    const rows = chosen.rows.map((r) => r.slice());
+    let applied = 0;
+    for (const edit of edits) {
+      const idx = Math.max(0, edit.rowNo - 1);
+      if (idx < 0 || idx >= rows.length || edit.column < 0) continue;
+      while (headers.length <= edit.column) headers.push(`Col ${headers.length + 1}`);
+      while (rows[idx].length <= edit.column) rows[idx].push('');
+      rows[idx][edit.column] = edit.value;
+      applied++;
+    }
+    const nextContent = spliceMarkdownTableWeb(doc.content, tableIdx, headers, rows);
+    await saveTextFileWeb(path, nextContent, doc.encoding || 'UTF-8', doc.lineEnding || 'LF', doc.hasBom);
     return applied;
   }
   if (lower.endsWith('.json')) {

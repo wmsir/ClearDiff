@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
 PackageIdentifier: fwpt.ClearDiff
-PackageVersion: 1.11.0
+PackageVersion: 1.12.0
 PackageLocale: zh-CN
 Publisher: fwpt.cn
 PublisherUrl: https://fwpt.cn/cleardiff.html
@@ -15,12 +15,14 @@ Copyright: Copyright (c) 2026 fwpt.cn. 保留所有权利。
 ShortDescription: 跨平台纯本地离线文件、目录、表格、十六进制、图片、注册表与 Git 对比合并工作台。
 Description: >-
   明镜比对 ClearDiff 是由 fwpt.cn 独立研发的跨平台纯本地离线专业文件与目录对比合并工作台，
-  内置 12 大核心比对与合并模块，覆盖文件夹对比/空间与重复分析/骨架复制/可视化批处理脚本/同步校验/三方合并、
-  文本语法元素重要性/行级选区复制/按行去重/Markdown 渲染预览/红线报告与结构化三路语义合并、
-  原生 SQLite 数据库与 Excel/ODS/JSONL/Markdown/定宽表格对比及三路表格合并、
-  十六进制多编码文本列与二进制深度分析抽屉、二路/三路图片对比及 SSIM/PSNR 指标、
-  办公文档与 PDF 逐页视觉对比及离线 OCR、Windows 注册表对比、带交互式提交拓扑图的内置 Git 工作台
-  以及 12 协议远程与全格式压缩包原地批量编辑。
+  内置 12 大核心比对与合并模块，覆盖有状态双向文件夹同步/实时监控与定时同步/限速并发/RHSA 属性/校验清单/重复文件分析/可视化批处理、
+  OFD/EPUB 与 Word 原生修订导出/办公文档逐页视觉对比/行内词级三路自动合并与贝塞尔连线/行内评审批注/同文件范围与剪贴板对比/大文件流式替换、
+  SQLite 库结构 DDL 对比与迁移 SQL/SQL 转储加载/表达式筛选/分组枢纽汇总/多列排序与三路表格合并、
+  十六进制三路合并/IPS 与 BPS 补丁/自定义 JSON 结构模板/多架构反汇编与偏移书签、
+  图片 ROI 局部对比/像素标尺/ICC 与位深/三路合成导出及双侧音频波形对比、
+  Git 进阶工作台（Amend/交互式变基/Reflog/Worktrees/在线评审）与 SVN 工作台、
+  Windows 注册表对比、12 协议远程（含 S3 分片上传）、全格式压缩包原子编辑（含 .tar.xz）、
+  独立窗口分离与双会话分屏对照工作台。
 Tags:
   - 文件对比
   - 目录对比
@@ -32,12 +34,12 @@ Tags:
   - 注册表对比
   - 离线工具
 ReleaseNotes: |-
-  明镜比对 ClearDiff v1.11.0 核心更新：
-  - 文本与文档审阅：新增语法元素重要性规则（忽略字符串/关键字/标识符及代码结构优先预设）、行级/选区级精细复制与按行去重、安全 Markdown 渲染差异预览及文档红线修订 HTML 报告；
-  - 文件夹与同步自动化：新增夏令时 ±1h 与手动时区偏移、空间分布与重复文件分析（SHA-256）、仅复制目录骨架、复制后 SHA-256 哈希复验与同步 HTML 报告，以及可视化批处理脚本编辑器与运行器；
-  - 表格与数据库：原生支持 SQLite 3 数据库文件（.db/.sqlite/.sqlite3）、JSONL/NDJSON、Markdown 表格与定宽分列对比，新增数值列统计汇总条与三路表格合并工作台；
-  - 图片与十六进制深度分析：新增图片 SSIM/PSNR 客观指标、自包含 HTML 图片对比报告与三路图片对比；十六进制新增多编码文本列及二进制分析抽屉（整文件/选区多算法校验、分块香农信息熵柱状图、可读字符串提取与差异）；
-  - Git 工作台新增交互式多泳道提交拓扑图（支持筛选与 Shift+单击两点提交对比），同步实现鸿蒙/网页端对齐与 17 国语言 2,905 词条全覆盖。
+  明镜比对 ClearDiff v1.12.0 核心更新：
+  - 文档与文本合并：新增 OFD 与 EPUB 支持、原生 Word (.docx) 修订追踪红线导出（内嵌批注）、办公文档逐页视觉对比、行内词级三路自动合并与三栏贝塞尔连线、多行字符串语法、行内评审批注、同文件两段范围与剪贴板对比、>64MB 流式批量替换与三路分窗及 12 种新语法高亮；
+  - 文件夹同步与压缩包：新增有状态双向同步数据库（精准传播删除）、实时监控与定时自动同步、限速与并发控制、Windows RHSA 文件属性、SHA-256/MD5/CRC32 校验清单、.tar.xz 原子回写与 S3 大文件分片流式上传；
+  - 表格、数据库与音图媒体：新增 SQLite 库结构 DDL 对比与双向迁移 SQL 生成、SQL INSERT 转储加载、表格表达式筛选/分组枢纽汇总/日期货币标准化/多列优先级排序及 JSONL/Markdown 原地编辑、图片 ROI 局部对比/像素标尺/ICC 与位深/三路合成导出、WAV/AIFF 等多格式音频波形与响度对比；
+  - 十六进制与二进制分析：新增三路十六进制合并、IPS/BPS 二进制补丁、7 种新二进制格式解析器、自定义 JSON 结构模板、x86_64/ARM64/WASM 反汇编器与持久化偏移书签；
+  - 版本控制与工作台：新增 Git 进阶工作台（Amend/交互式变基/Reflog/Worktrees/在线评审拉取）、SVN 日志/差异/追溯、标签页分离独立窗口、双会话分屏对照、Windows 11 现代一级右键菜单包导出、主流 IDE 三路合并集成与 17 国语言 3,376 词条全覆盖。
 ReleaseNotesUrl: https://fwpt.cn/cleardiff-changelog.html
 Documentations:
   - DocumentLabel: 中文帮助文档与企业部署手册

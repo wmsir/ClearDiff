@@ -5,22 +5,57 @@
  */
 import { extractZipEntry, parseZipIndex } from '../api/zipXlsxWeb';
 import {
-  documentExtractionNote,
-  documentKindFromPath,
-  isDocumentPath,
-  plainExportName,
-  type DocumentFormat,
-  type DocumentFormatId,
+  documentExtractionNote as baseDocumentExtractionNote,
+  documentKindFromPath as baseDocumentKindFromPath,
+  plainExportName as basePlainExportName,
+  type DocumentFormatId as BaseDocumentFormatId,
 } from './documentKinds';
 
-export {
-  documentExtractionNote,
-  documentKindFromPath,
-  isDocumentPath,
-  plainExportName,
-  type DocumentFormat,
-  type DocumentFormatId,
-};
+export type DocumentFormatId = BaseDocumentFormatId | 'ofd' | 'epub';
+export type DocumentFormat = DocumentFormatId;
+
+export function documentKindFromPath(path: string): DocumentFormatId | null {
+  const base = baseDocumentKindFromPath(path);
+  if (base) return base;
+  const fileName = (path || '').split(/[\\/]/).pop() || path || '';
+  const dot = fileName.lastIndexOf('.');
+  if (dot < 0) return null;
+  const ext = fileName.slice(dot + 1).toLowerCase();
+  if (ext === 'ofd') return 'ofd';
+  if (ext === 'epub') return 'epub';
+  return null;
+}
+
+export function isDocumentPath(path: string): boolean {
+  return documentKindFromPath(path) != null;
+}
+
+export function plainExportName(path: string): string {
+  const kind = documentKindFromPath(path);
+  if (kind === 'ofd' || kind === 'epub') {
+    const base = ((path || '').split(/[\\/]/).pop() || 'document').replace(/\.(ofd|epub)$/i, '');
+    return `${base || 'document'}.txt`;
+  }
+  return basePlainExportName(path);
+}
+
+export function documentExtractionNote(kind: DocumentFormat, isEn = false): string {
+  if (kind === 'ofd') {
+    return isEn
+      ? 'OFD fixed-layout document text extracted read-only page by page (stamps and images are not included)'
+      : '已按页提取 OFD 版式文档正文（只读，不含签章与图像）';
+  }
+  if (kind === 'epub') {
+    return isEn
+      ? 'EPUB e-book text extracted read-only in spine reading order (images are not included)'
+      : '已按目录阅读顺序提取 EPUB 电子书正文（只读，不含图片）';
+  }
+  return baseDocumentExtractionNote(kind, isEn);
+}
+
+const MAX_DOC_ZIP_ENTRIES = 20_000;
+const MAX_OFD_PAGES = 10_000;
+const MAX_EPUB_SPINE_ITEMS = 5_000;
 
 const MAX_DOC_DECOMPRESSED_BYTES = 48 * 1024 * 1024; // 48 MiB cumulative XML / PDF budget
 const MAX_MEDIA_MANIFEST_BYTES = 64 * 1024 * 1024; // 64 MiB cumulative embedded media hash budget
@@ -325,6 +360,10 @@ export async function extractDocumentFromBytes(
     text = extractOdfXml(await readZipText(bytes, 'content.xml'));
   } else if (format === 'rtf') {
     text = extractRtfText(bytes);
+  } else if (format === 'ofd') {
+    text = await extractOfdPackage(bytes);
+  } else if (format === 'epub') {
+    text = await extractEpubPackage(bytes);
   } else {
     text = await extractPdfText(bytes);
     if (!text.trim()) {
@@ -1267,6 +1306,913 @@ export function extractOdfXml(xml: string): string {
     }
   }
   return parts.join('');
+}
+
+// ============================================================================
+// Pure-TS OFD (GB/T 33190) & EPUB (ZIP + XML/XHTML) Document Extractors
+// ============================================================================
+
+function parentZipDir(entryPath: string): string {
+  const slash = entryPath.lastIndexOf('/');
+  return slash >= 0 ? entryPath.slice(0, slash) : '';
+}
+
+function percentDecodeUriPath(input: string): string {
+  if (!input.includes('%')) return input;
+  const out: number[] = [];
+  const utf8Enc = new TextEncoder();
+  let i = 0;
+  while (i < input.length) {
+    if (input.charCodeAt(i) === 37 && i + 2 < input.length) {
+      const hex = input.slice(i + 1, i + 3);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        out.push(Number.parseInt(hex, 16));
+        i += 3;
+        continue;
+      }
+    }
+    const cp = input.codePointAt(i) ?? 0;
+    const ch = String.fromCodePoint(cp);
+    const enc = utf8Enc.encode(ch);
+    for (let k = 0; k < enc.length; k++) out.push(enc[k]);
+    i += ch.length;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(out));
+}
+
+function resolveZipMemberPath(baseDir: string, rawRef: string): string {
+  const hashIdx = rawRef.indexOf('#');
+  const withoutFrag = (hashIdx >= 0 ? rawRef.slice(0, hashIdx) : rawRef).trim();
+  const decoded = percentDecodeUriPath(withoutFrag).replace(/\\/g, '/');
+  if (!decoded) {
+    throw new Error('文档内部引用路径为空 / Empty internal package path reference');
+  }
+  const combined = decoded.startsWith('/')
+    ? decoded.slice(1)
+    : baseDir
+      ? `${baseDir}/${decoded}`
+      : decoded;
+
+  const stack: string[] = [];
+  for (const seg of combined.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) {
+        throw new Error(
+          `文档内部引用路径包含非法越界跳转 / Document package reference escapes archive root: ${rawRef}`,
+        );
+      }
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (stack.length === 0) {
+    throw new Error(`文档内部引用路径无效 / Invalid internal package reference: ${rawRef}`);
+  }
+  return stack.join('/');
+}
+
+function decodeXmlBytesSmart(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return getCachedDecoder('utf-16le').decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return UTF16BE_DECODER.decode(bytes.subarray(2));
+  }
+  const headAscii = LATIN1_DECODER.decode(bytes.subarray(0, Math.min(bytes.length, 256))).toLowerCase();
+  if (headAscii.includes('gbk') || headAscii.includes('gb2312') || headAscii.includes('gb18030')) {
+    return getCachedDecoder('gb18030').decode(bytes);
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return getCachedDecoder('gb18030').decode(bytes);
+  }
+}
+
+function findXmlAttrCI(tagRaw: string, localKey: string): string | null {
+  const wantLower = localKey.toLowerCase();
+  const len = tagRaw.length;
+  let i = 0;
+  while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+  if (i < len && tagRaw.charCodeAt(i) === 47) return null;
+  while (i < len && tagRaw.charCodeAt(i) > 32 && tagRaw.charCodeAt(i) !== 47) i++;
+
+  while (i < len) {
+    while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+    if (i >= len || tagRaw.charCodeAt(i) === 47) break;
+    const nameStart = i;
+    while (
+      i < len &&
+      tagRaw.charCodeAt(i) !== 61 &&
+      tagRaw.charCodeAt(i) > 32 &&
+      tagRaw.charCodeAt(i) !== 47
+    ) {
+      i++;
+    }
+    const nameEnd = i;
+    while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+    if (i >= len || tagRaw.charCodeAt(i) !== 61) continue;
+    i++;
+    while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const quote = tagRaw.charCodeAt(i);
+    if (quote !== 34 && quote !== 39) {
+      while (i < len && tagRaw.charCodeAt(i) > 32 && tagRaw.charCodeAt(i) !== 47) i++;
+      continue;
+    }
+    i++;
+    const valStart = i;
+    while (i < len && tagRaw.charCodeAt(i) !== quote) i++;
+    const valEnd = i;
+    if (i < len && tagRaw.charCodeAt(i) === quote) i++;
+
+    const attrName = tagRaw.slice(nameStart, nameEnd);
+    const colon = attrName.lastIndexOf(':');
+    const attrLocal = (colon >= 0 ? attrName.slice(colon + 1) : attrName).toLowerCase();
+    if (attrLocal === wantLower) {
+      return xmlUnescape(tagRaw.slice(valStart, valEnd));
+    }
+  }
+  return null;
+}
+
+function takeUntilCloseLocalCI(
+  src: string,
+  start: number,
+  wantLocal: string,
+): { inner: string; nextPos: number } {
+  const wantLower = wantLocal.toLowerCase();
+  let i = start;
+  while (i + 1 < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt < 0) return { inner: src.slice(start), nextPos: src.length };
+    if (src.startsWith('<![CDATA[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      if (end < 0) return { inner: src.slice(start), nextPos: src.length };
+      i = end + 3;
+      continue;
+    }
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      if (end < 0) return { inner: src.slice(start), nextPos: src.length };
+      i = end + 3;
+      continue;
+    }
+    if (src.charCodeAt(lt + 1) === 47) {
+      const gt = findTagEnd(src, lt);
+      if (gt > lt && localName(src.slice(lt + 2, gt)).toLowerCase() === wantLower) {
+        return { inner: src.slice(start, lt), nextPos: gt + 1 };
+      }
+    }
+    i = lt + 1;
+  }
+  return { inner: src.slice(start), nextPos: src.length };
+}
+
+function parseOfdDocRoots(ofdXml: string): string[] {
+  const src = ofdXml.charCodeAt(0) === 0xfeff ? ofdXml.slice(1) : ofdXml;
+  const roots: string[] = [];
+  let pos = 0;
+  while (pos < src.length) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt;
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+    if (!tag.closing && !tag.selfClosing && tag.local.toLowerCase() === 'docroot') {
+      const taken = takeUntilCloseLocalCI(src, pos, 'DocRoot');
+      pos = taken.nextPos;
+      const val = plainInner(taken.inner).trim();
+      if (val) roots.push(val);
+    }
+  }
+  return roots;
+}
+
+function parseOfdPageLocations(docXml: string): string[] {
+  const src = docXml.charCodeAt(0) === 0xfeff ? docXml.slice(1) : docXml;
+  const pages: string[] = [];
+  const fallbackPages: string[] = [];
+  let inPagesBlock = false;
+  let sawPagesBlock = false;
+  let pos = 0;
+
+  while (pos < src.length) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt;
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+    const low = tag.local.toLowerCase();
+    if (low === 'pages') {
+      if (tag.closing) inPagesBlock = false;
+      else if (!tag.selfClosing) {
+        inPagesBlock = true;
+        sawPagesBlock = true;
+      }
+      continue;
+    }
+    if (!tag.closing && low === 'page') {
+      const loc = findXmlAttrCI(tag.raw, 'BaseLoc')?.trim();
+      if (loc) {
+        if (inPagesBlock) pages.push(loc);
+        else fallbackPages.push(loc);
+        if (pages.length >= MAX_OFD_PAGES) break;
+      }
+    }
+  }
+  return sawPagesBlock || pages.length > 0 ? pages : fallbackPages;
+}
+
+export function extractOfdPageText(contentXml: string): string {
+  const src = contentXml.charCodeAt(0) === 0xfeff ? contentXml.slice(1) : contentXml;
+  const parts: string[] = [];
+  let outLen = 0;
+  let pos = 0;
+  let inTextObject = false;
+  let lastY: number | null = null;
+  let wroteInObject = false;
+
+  const endsWithNewline = (): boolean =>
+    parts.length > 0 && parts[parts.length - 1].endsWith('\n');
+  const push = (s: string) => {
+    if (!s) return;
+    parts.push(s);
+    outLen += s.length;
+  };
+
+  while (pos < src.length && outLen < MAX_EXTRACTED_CHARS) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt;
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', pos)) {
+      const end = src.indexOf(']]>', pos + 9);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+    const low = tag.local.toLowerCase();
+
+    if (low === 'textobject') {
+      if (tag.closing) {
+        if (wroteInObject && !endsWithNewline()) push('\n');
+        inTextObject = false;
+        lastY = null;
+        wroteInObject = false;
+      } else if (!tag.selfClosing) {
+        if (outLen > 0 && !endsWithNewline()) push('\n');
+        inTextObject = true;
+        lastY = null;
+        wroteInObject = false;
+      }
+      continue;
+    }
+    if (!tag.closing && !tag.selfClosing && low === 'textcode') {
+      const yAttr = findXmlAttrCI(tag.raw, 'Y');
+      const curY = yAttr != null && yAttr.trim() !== '' ? Number(yAttr.trim()) : null;
+      const validY = curY !== null && Number.isFinite(curY) ? curY : null;
+      const taken = takeUntilCloseLocalCI(src, pos, 'TextCode');
+      pos = taken.nextPos;
+      const text = plainInner(taken.inner);
+      if (!text) continue;
+      if (inTextObject) {
+        if (wroteInObject && lastY !== null && validY !== null && Math.abs(validY - lastY) > 1.5) {
+          if (!endsWithNewline()) push('\n');
+        }
+        push(text);
+        wroteInObject = true;
+        if (validY !== null) lastY = validY;
+      } else {
+        if (outLen > 0 && !endsWithNewline()) push('\n');
+        push(text);
+        push('\n');
+      }
+    }
+  }
+
+  return normalizeExtracted(parts.join(''));
+}
+
+function ofdPageNumericSortKey(entryPath: string): [string, number, string] {
+  const lower = entryPath.toLowerCase();
+  const segs = lower.split('/');
+  let num = Number.MAX_SAFE_INTEGER;
+  for (const seg of segs) {
+    const m = /^page_?(\d+)$/.exec(seg);
+    if (m) {
+      num = Number.parseInt(m[1], 10);
+      break;
+    }
+  }
+  return [segs[0] ?? '', num, lower];
+}
+
+/**
+ * Extracts structured page-by-page text from an OFD (GB/T 33190) ZIP+XML document.
+ */
+export async function extractOfdPackage(bytes: Uint8Array): Promise<string> {
+  const index = parseZipIndex(bytes);
+  if (index.entries.length > MAX_DOC_ZIP_ENTRIES) {
+    throw new Error(
+      `文档压缩包条目数超过安全上限 ${MAX_DOC_ZIP_ENTRIES} / Document package has too many entries`,
+    );
+  }
+  let totalXmlBytes = 0;
+
+  const entryByLower = new Map<string, string>();
+  for (const e of index.entries) {
+    if (e.isDir) continue;
+    const norm = e.relPath.replace(/\\/g, '/');
+    const key = norm.toLowerCase();
+    if (!entryByLower.has(key)) entryByLower.set(key, e.relPath);
+  }
+
+  const readEntryBytes = async (rel: string): Promise<Uint8Array | null> => {
+    const orig = entryByLower.get(rel.replace(/\\/g, '/').toLowerCase());
+    if (!orig) return null;
+    const raw = await extractZipEntry(index, orig);
+    totalXmlBytes += raw.byteLength;
+    if (totalXmlBytes > MAX_DOC_DECOMPRESSED_BYTES) {
+      throw new Error(
+        `文档 XML 解压体积超出安全上限 (48 MB) / Document XML decompressed size exceeds safety limit (48 MB): ${rel}`,
+      );
+    }
+    return raw;
+  };
+
+  let pagePaths: string[] = [];
+  const ofdBytes = await readEntryBytes('OFD.xml');
+  if (ofdBytes) {
+    const ofdXml = decodeXmlBytesSmart(ofdBytes);
+    const docRoots = parseOfdDocRoots(ofdXml);
+    for (const docRoot of docRoots) {
+      const resolvedDoc = resolveZipMemberPath('', docRoot);
+      const docDir = parentZipDir(resolvedDoc);
+      const docBytes = await readEntryBytes(resolvedDoc);
+      if (!docBytes) continue;
+      const docXml = decodeXmlBytesSmart(docBytes);
+      const locs = parseOfdPageLocations(docXml);
+      for (const loc of locs) {
+        const candidate = resolveZipMemberPath(docDir, loc);
+        pagePaths.push(candidate);
+        if (pagePaths.length >= MAX_OFD_PAGES) break;
+      }
+      if (pagePaths.length >= MAX_OFD_PAGES) break;
+    }
+  }
+
+  if (pagePaths.length === 0) {
+    const discovered: string[] = [];
+    for (const e of index.entries) {
+      if (e.isDir) continue;
+      const norm = e.relPath.replace(/\\/g, '/');
+      const low = norm.toLowerCase();
+      if (low.endsWith('/content.xml') && low.includes('page')) {
+        discovered.push(norm);
+      }
+    }
+    discovered.sort((a, b) => {
+      const ka = ofdPageNumericSortKey(a);
+      const kb = ofdPageNumericSortKey(b);
+      if (ka[0] !== kb[0]) return ka[0] < kb[0] ? -1 : 1;
+      if (ka[1] !== kb[1]) return ka[1] - kb[1];
+      return ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0;
+    });
+    pagePaths = discovered.slice(0, MAX_OFD_PAGES);
+  }
+
+  if (pagePaths.length === 0) {
+    throw new Error(
+      'OFD 压缩包中缺少有效的 OFD.xml 或页面内容 / OFD package is missing valid OFD.xml or page content',
+    );
+  }
+
+  const pageBlocks: string[] = [];
+  let totalChars = 0;
+  let foundAnyPage = false;
+
+  for (let idx = 0; idx < pagePaths.length; idx++) {
+    const pBytes = await readEntryBytes(pagePaths[idx]);
+    if (!pBytes) continue;
+    foundAnyPage = true;
+    const xml = decodeXmlBytesSmart(pBytes);
+    const pageText = extractOfdPageText(xml);
+    const header = `--- Page ${idx + 1} ---`;
+    const block = pageText ? `${header}\n${pageText}` : header;
+    pageBlocks.push(block);
+    totalChars += block.length + 2;
+    if (totalChars > MAX_EXTRACTED_CHARS) break;
+  }
+
+  if (!foundAnyPage) {
+    throw new Error(
+      'OFD 页面引用的 Content.xml 不存在 / Referenced OFD page Content.xml entries are missing',
+    );
+  }
+
+  return pageBlocks.join('\n\n');
+}
+
+const EPUB_HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ensp: ' ',
+  emsp: ' ',
+  thinsp: ' ',
+  mdash: '\u2014',
+  ndash: '\u2013',
+  hellip: '\u2026',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201c',
+  rdquo: '\u201d',
+  laquo: '\u00ab',
+  raquo: '\u00bb',
+  copy: '\u00a9',
+  reg: '\u00ae',
+  trade: '\u2122',
+  bull: '\u2022',
+  middot: '\u00b7',
+  times: '\u00d7',
+  divide: '\u00f7',
+  deg: '\u00b0',
+  plusmn: '\u00b1',
+  euro: '\u20ac',
+  pound: '\u00a3',
+  yen: '\u00a5',
+  cent: '\u00a2',
+};
+
+function htmlUnescapeDoc(input: string): string {
+  if (!input.includes('&')) return input;
+  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, (all, ent: string) => {
+    if (ent[0] === '#') {
+      const code =
+        ent[1] === 'x' || ent[1] === 'X'
+          ? Number.parseInt(ent.slice(2), 16)
+          : Number.parseInt(ent.slice(1), 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : all;
+    }
+    const mapped = EPUB_HTML_NAMED_ENTITIES[ent.toLowerCase()];
+    return mapped !== undefined ? mapped : all;
+  });
+}
+
+function parseEpubContainerRootfile(containerXml: string): string | null {
+  const src = containerXml.charCodeAt(0) === 0xfeff ? containerXml.slice(1) : containerXml;
+  let pos = 0;
+  while (pos < src.length) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt;
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+    if (!tag.closing && tag.local.toLowerCase() === 'rootfile') {
+      const fullPath = findXmlAttrCI(tag.raw, 'full-path')?.trim();
+      if (fullPath) return fullPath;
+    }
+  }
+  return null;
+}
+
+function isEpubReadableMediaType(mediaType: string, href: string): boolean {
+  const mt = mediaType.trim().toLowerCase();
+  if (
+    mt === 'application/xhtml+xml' ||
+    mt === 'text/html' ||
+    mt === 'application/x-dtbook+xml' ||
+    mt === 'text/xml'
+  ) {
+    return true;
+  }
+  if (!mt) {
+    const hashIdx = href.indexOf('#');
+    const clean = (hashIdx >= 0 ? href.slice(0, hashIdx) : href).toLowerCase();
+    return (
+      clean.endsWith('.xhtml') ||
+      clean.endsWith('.html') ||
+      clean.endsWith('.htm') ||
+      clean.endsWith('.xml')
+    );
+  }
+  return false;
+}
+
+function parseEpubOpfChapterHrefs(opfXml: string): string[] {
+  const src = opfXml.charCodeAt(0) === 0xfeff ? opfXml.slice(1) : opfXml;
+  const manifest = new Map<string, { href: string; mediaType: string }>();
+  const manifestOrder: Array<{ href: string; mediaType: string }> = [];
+  const spineIds: string[] = [];
+  let inManifest = false;
+  let inSpine = false;
+  let pos = 0;
+
+  while (pos < src.length) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt;
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+    const low = tag.local.toLowerCase();
+    if (low === 'manifest') {
+      if (tag.closing) inManifest = false;
+      else if (!tag.selfClosing) inManifest = true;
+      continue;
+    }
+    if (low === 'spine') {
+      if (tag.closing) inSpine = false;
+      else if (!tag.selfClosing) inSpine = true;
+      continue;
+    }
+    if (inManifest && !tag.closing && low === 'item') {
+      const id = findXmlAttrCI(tag.raw, 'id')?.trim() ?? '';
+      const href = findXmlAttrCI(tag.raw, 'href')?.trim() ?? '';
+      const mediaType = findXmlAttrCI(tag.raw, 'media-type')?.trim() ?? '';
+      if (id && href) {
+        manifestOrder.push({ href, mediaType });
+        manifest.set(id, { href, mediaType });
+      }
+      continue;
+    }
+    if (inSpine && !tag.closing && low === 'itemref') {
+      const idref = findXmlAttrCI(tag.raw, 'idref')?.trim() ?? '';
+      if (idref && spineIds.length < MAX_EPUB_SPINE_ITEMS) {
+        spineIds.push(idref);
+      }
+    }
+  }
+
+  const hrefs: string[] = [];
+  const seen = new Set<string>();
+  const addIfReadable = (href: string, mediaType: string) => {
+    if (!isEpubReadableMediaType(mediaType, href)) return;
+    const hashIdx = href.indexOf('#');
+    const dedupKey = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+    hrefs.push(href);
+  };
+
+  if (spineIds.length > 0) {
+    for (const idref of spineIds) {
+      const item = manifest.get(idref);
+      if (item) addIfReadable(item.href, item.mediaType);
+    }
+  } else {
+    for (const item of manifestOrder) {
+      addIfReadable(item.href, item.mediaType);
+      if (hrefs.length >= MAX_EPUB_SPINE_ITEMS) break;
+    }
+  }
+  return hrefs;
+}
+
+export function extractXhtmlChapterText(html: string): string {
+  const src = html.charCodeAt(0) === 0xfeff ? html.slice(1) : html;
+  const parts: string[] = [];
+  let outLen = 0;
+  let pos = 0;
+  let skipDepth = 0;
+  let preDepth = 0;
+  let cellDepth = 0;
+
+  const lastChar = (): string => {
+    if (parts.length === 0) return '';
+    const s = parts[parts.length - 1];
+    return s.length > 0 ? s[s.length - 1] : '';
+  };
+  const endsWithDoubleNl = (): boolean => {
+    let seen = 0;
+    for (let i = parts.length - 1; i >= 0 && seen < 2; i--) {
+      const p = parts[i];
+      for (let k = p.length - 1; k >= 0 && seen < 2; k--) {
+        if (p[k] === '\n') seen++;
+        else return false;
+      }
+    }
+    return seen >= 2;
+  };
+  const push = (s: string) => {
+    if (!s) return;
+    parts.push(s);
+    outLen += s.length;
+  };
+  const pushCollapsed = (text: string, preserveWs: boolean) => {
+    if (!text) return;
+    if (preserveWs) {
+      push(text);
+      return;
+    }
+    let chunk = '';
+    let pendingSpace = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+        pendingSpace = true;
+        continue;
+      }
+      if (pendingSpace) {
+        const prev = chunk.length > 0 ? chunk[chunk.length - 1] : lastChar();
+        if (prev && prev !== '\n' && prev !== '\t' && prev !== ' ') {
+          chunk += ' ';
+        }
+        pendingSpace = false;
+      }
+      chunk += ch;
+    }
+    if (pendingSpace) {
+      const prev = chunk.length > 0 ? chunk[chunk.length - 1] : lastChar();
+      if (prev && prev !== '\n' && prev !== '\t' && prev !== ' ') {
+        chunk += ' ';
+      }
+    }
+    push(chunk);
+  };
+  const ensureLineBreak = (dbl: boolean) => {
+    outLen -= trimTrailingSpacesParts(parts);
+    if (outLen === 0) return;
+    if (dbl) {
+      if (!endsWithDoubleNl()) {
+        if (lastChar() !== '\n') push('\n');
+        push('\n');
+      }
+    } else if (lastChar() !== '\n') {
+      push('\n');
+    }
+  };
+
+  while (pos < src.length && outLen < MAX_EXTRACTED_CHARS) {
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', pos)) {
+      const end = src.indexOf(']]>', pos + 9);
+      const inner = end < 0 ? src.slice(pos + 9) : src.slice(pos + 9, end);
+      if (skipDepth === 0) pushCollapsed(inner, preDepth > 0);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    if (src.charCodeAt(pos) !== 60) {
+      const lt = src.indexOf('<', pos);
+      const chunk = lt < 0 ? src.slice(pos) : src.slice(pos, lt);
+      if (skipDepth === 0) {
+        pushCollapsed(htmlUnescapeDoc(chunk), preDepth > 0);
+      }
+      if (lt < 0) break;
+      pos = lt;
+      continue;
+    }
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+    const low = tag.local.toLowerCase();
+
+    if (low === 'head' || low === 'script' || low === 'style' || low === 'noscript' || low === 'title') {
+      if (tag.closing) skipDepth = Math.max(0, skipDepth - 1);
+      else if (!tag.selfClosing) skipDepth += 1;
+      continue;
+    }
+    if (skipDepth > 0) continue;
+
+    if (low === 'pre') {
+      if (tag.closing) {
+        preDepth = Math.max(0, preDepth - 1);
+        ensureLineBreak(true);
+      } else if (!tag.selfClosing) {
+        ensureLineBreak(true);
+        preDepth += 1;
+      }
+    } else if (low === 'h1' || low === 'h2' || low === 'h3' || low === 'h4' || low === 'h5' || low === 'h6') {
+      if (tag.closing || !tag.selfClosing) ensureLineBreak(true);
+    } else if (
+      low === 'p' ||
+      low === 'div' ||
+      low === 'section' ||
+      low === 'article' ||
+      low === 'blockquote' ||
+      low === 'header' ||
+      low === 'footer' ||
+      low === 'aside' ||
+      low === 'dt' ||
+      low === 'dd' ||
+      low === 'figcaption' ||
+      low === 'caption' ||
+      low === 'ul' ||
+      low === 'ol' ||
+      low === 'dl' ||
+      low === 'table'
+    ) {
+      if (cellDepth === 0) {
+        if (tag.closing) ensureLineBreak(low === 'p' || low === 'blockquote');
+        else if (!tag.selfClosing) ensureLineBreak(false);
+      } else if (tag.closing) {
+        outLen -= trimTrailingSpacesParts(parts);
+        const lc = lastChar();
+        if (lc && lc !== '\t' && lc !== '\n' && lc !== ' ') push(' ');
+      }
+    } else if (low === 'li') {
+      if (tag.closing) ensureLineBreak(false);
+      else if (!tag.selfClosing) {
+        ensureLineBreak(false);
+        push('- ');
+      }
+    } else if (low === 'td' || low === 'th') {
+      if (tag.closing) {
+        cellDepth = Math.max(0, cellDepth - 1);
+        outLen -= trimTrailingSpacesParts(parts);
+        push('\t');
+      } else if (!tag.selfClosing) {
+        cellDepth += 1;
+      }
+    } else if (low === 'tr') {
+      if (tag.closing) {
+        outLen -= trimTrailingSpacesParts(parts);
+        if (lastChar() === '\t') {
+          const last = parts[parts.length - 1];
+          if (last.length === 1) parts.pop();
+          else parts[parts.length - 1] = last.slice(0, -1);
+          outLen -= 1;
+        }
+        ensureLineBreak(false);
+      }
+    } else if (low === 'br') {
+      outLen -= trimTrailingSpacesParts(parts);
+      push('\n');
+    } else if (low === 'hr') {
+      ensureLineBreak(false);
+      push('---\n');
+    }
+  }
+
+  return normalizeExtracted(parts.join(''));
+}
+
+/**
+ * Extracts readable chapter text in `<spine>` reading order from an EPUB (ZIP+XML) e-book.
+ */
+export async function extractEpubPackage(bytes: Uint8Array): Promise<string> {
+  const index = parseZipIndex(bytes);
+  if (index.entries.length > MAX_DOC_ZIP_ENTRIES) {
+    throw new Error(
+      `文档压缩包条目数超过安全上限 ${MAX_DOC_ZIP_ENTRIES} / Document package has too many entries`,
+    );
+  }
+  let totalXmlBytes = 0;
+
+  const entryByLower = new Map<string, string>();
+  for (const e of index.entries) {
+    if (e.isDir) continue;
+    const norm = e.relPath.replace(/\\/g, '/');
+    const key = norm.toLowerCase();
+    if (!entryByLower.has(key)) entryByLower.set(key, e.relPath);
+  }
+
+  const readEntryBytes = async (rel: string): Promise<Uint8Array | null> => {
+    const orig = entryByLower.get(rel.replace(/\\/g, '/').toLowerCase());
+    if (!orig) return null;
+    const raw = await extractZipEntry(index, orig);
+    totalXmlBytes += raw.byteLength;
+    if (totalXmlBytes > MAX_DOC_DECOMPRESSED_BYTES) {
+      throw new Error(
+        `文档 XML 解压体积超出安全上限 (48 MB) / Document XML decompressed size exceeds safety limit (48 MB): ${rel}`,
+      );
+    }
+    return raw;
+  };
+
+  let opfPath: string | null = null;
+  const containerBytes = await readEntryBytes('META-INF/container.xml');
+  if (containerBytes) {
+    const containerXml = decodeXmlBytesSmart(containerBytes);
+    const fullPath = parseEpubContainerRootfile(containerXml);
+    if (fullPath) {
+      opfPath = resolveZipMemberPath('', fullPath);
+    }
+  }
+
+  if (!opfPath) {
+    const candidates = index.entries
+      .filter((e) => !e.isDir && e.relPath.replace(/\\/g, '/').toLowerCase().endsWith('.opf'))
+      .map((e) => e.relPath.replace(/\\/g, '/'))
+      .sort();
+    opfPath = candidates[0] ?? null;
+  }
+
+  if (!opfPath) {
+    throw new Error(
+      'EPUB 压缩包中缺少 META-INF/container.xml 或 .opf 清单 / EPUB package is missing META-INF/container.xml or root .opf manifest',
+    );
+  }
+
+  const opfBytes = await readEntryBytes(opfPath);
+  if (!opfBytes) {
+    throw new Error(
+      `EPUB 压缩包中缺少根清单文件 ${opfPath} / EPUB package is missing root manifest ${opfPath}`,
+    );
+  }
+
+  const opfDir = parentZipDir(opfPath);
+  const opfXml = decodeXmlBytesSmart(opfBytes);
+  const chapterHrefs = parseEpubOpfChapterHrefs(opfXml);
+  if (chapterHrefs.length === 0) {
+    throw new Error(
+      'EPUB 清单中未找到可读章节 / EPUB manifest contains no readable chapters',
+    );
+  }
+
+  const chapters: string[] = [];
+  let totalChars = 0;
+  for (const href of chapterHrefs) {
+    const resolved = resolveZipMemberPath(opfDir, href);
+    const chBytes = await readEntryBytes(resolved);
+    if (!chBytes) continue;
+    const html = decodeXmlBytesSmart(chBytes);
+    const text = extractXhtmlChapterText(html);
+    if (text) {
+      chapters.push(text);
+      totalChars += text.length;
+      if (totalChars > MAX_EXTRACTED_CHARS) break;
+    }
+  }
+
+  if (chapters.length === 0) {
+    throw new Error(
+      'EPUB 章节中没有可提取的正文文本 / EPUB chapters contain no extractable body text',
+    );
+  }
+
+  if (chapters.length === 1) {
+    return chapters[0];
+  }
+
+  return chapters.map((ch, idx) => `--- Chapter ${idx + 1} ---\n${ch}`).join('\n\n');
 }
 
 // Note: 'field' is intentionally NOT skipped so visible text inside {\fldrslt ...}

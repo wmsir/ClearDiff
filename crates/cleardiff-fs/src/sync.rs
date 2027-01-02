@@ -2,6 +2,8 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use cleardiff_core::{
     is_archive_path, resolve_report_locale, resolve_user_path, split_archive_virtual_path,
@@ -12,9 +14,11 @@ use sha2::{Digest, Sha256};
 
 use crate::compare::{FolderCompareResult, FolderDiffStatus};
 use crate::ops::{
-    batch_delete_files_with_mode, copy_path_bulk, delete_empty_dir_with_mode,
-    is_symlink_or_reparse, resolve_confined_child_with_canon, validate_rel_path,
+    batch_delete_files_with_mode, copy_path_bulk, copy_path_bulk_throttled,
+    delete_empty_dir_with_mode, is_symlink_or_reparse, resolve_confined_child_with_canon,
+    sync_win_attributes as mirror_win_attributes, validate_rel_path,
 };
+use crate::sync_db::{entry_matches_meta, SyncStateDb, DEFAULT_STATE_MTIME_TOLERANCE_MS};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -80,6 +84,16 @@ pub struct SyncOptions {
     /// to verify bit-for-bit integrity.
     #[serde(default)]
     pub verify_after_copy: bool,
+    /// Optional aggregate transfer rate cap in bytes per second (`None` or `Some(0)` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes_per_sec: Option<u64>,
+    /// Optional upper bound on concurrent copy worker threads (`1..=16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_jobs: Option<usize>,
+    /// On Windows, mirror RHSA (`ReadOnly | Hidden | System | Archive`) file attributes after copy;
+    /// on non-Windows platforms, safely mirrors the read-only flag.
+    #[serde(default)]
+    pub sync_win_attributes: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -311,6 +325,353 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
         delete_right_count,
         conflict_count,
         total_transfer_bytes,
+    }
+}
+
+/// Plans a stateful two-way folder synchronization using an optional persisted baseline
+/// (`prev_db`, `.cdsyncdb`).
+///
+/// - When `prev_db` is `None`, behaves identically to [`plan_folder_sync`] with
+///   [`SyncPreset::TwoWayUpdate`].
+/// - When an orphan existed in `prev_db`:
+///   - If the surviving side's `(size, mtime_ms)` matches `prev_db` within tolerance, the missing
+///     opposite side deleted it -> emits [`SyncActionKind::DeleteLeft`] / [`SyncActionKind::DeleteRight`]
+///     instead of resurrecting the deleted item.
+///   - If the surviving side was ALSO modified since `prev_db`, emits [`SyncActionKind::Conflict`]
+///     (delete-vs-modify conflict).
+/// - When a paired item differs and existed in `prev_db`:
+///   - If only one side diverged from `prev_db`, propagates that side cleanly.
+///   - If both sides diverged from `prev_db`, emits [`SyncActionKind::Conflict`].
+/// - Newly created orphans absent from `prev_db` keep standard two-way copy behavior.
+pub fn plan_stateful_two_way_sync(
+    compare: &FolderCompareResult,
+    prev_db: Option<&SyncStateDb>,
+) -> SyncPlan {
+    let Some(db) = prev_db else {
+        return plan_folder_sync(compare, SyncPreset::TwoWayUpdate);
+    };
+
+    let mut items = Vec::new();
+    let mut copy_to_right_count = 0usize;
+    let mut copy_to_left_count = 0usize;
+    let mut delete_left_count = 0usize;
+    let mut delete_right_count = 0usize;
+    let mut conflict_count = 0usize;
+    let mut total_transfer_bytes = 0u64;
+
+    for entry in &compare.entries {
+        if entry.manually_ignored {
+            continue;
+        }
+        if let (Some(l), Some(r)) = (&entry.left, &entry.right) {
+            if l.is_dir != r.is_dir {
+                conflict_count += 1;
+                items.push(SyncActionItem {
+                    rel_path: entry.rel_path.clone(),
+                    is_dir: false,
+                    action: SyncActionKind::Conflict,
+                    enabled: false,
+                    size: l.size.max(r.size),
+                    reason: "类型冲突（文件 vs 文件夹）/ Type conflict (file vs folder)".into(),
+                });
+                continue;
+            }
+        }
+
+        let prev_entry = db.entries.get(&entry.rel_path);
+
+        if entry.is_dir {
+            if let Some(prev) = prev_entry {
+                if prev.is_dir {
+                    match entry.status {
+                        FolderDiffStatus::LeftOrphan => {
+                            delete_left_count += 1;
+                            items.push(SyncActionItem {
+                                rel_path: entry.rel_path.clone(),
+                                is_dir: true,
+                                action: SyncActionKind::DeleteLeft,
+                                enabled: true,
+                                size: 0,
+                                reason: "右侧已删除目录 → 双向同步清理左侧空目录 / Deleted on right -> remove left empty folder"
+                                    .into(),
+                            });
+                        }
+                        FolderDiffStatus::RightOrphan => {
+                            delete_right_count += 1;
+                            items.push(SyncActionItem {
+                                rel_path: entry.rel_path.clone(),
+                                is_dir: true,
+                                action: SyncActionKind::DeleteRight,
+                                enabled: true,
+                                size: 0,
+                                reason: "左侧已删除目录 → 双向同步清理右侧空目录 / Deleted on left -> remove right empty folder"
+                                    .into(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+
+        let l_size = entry.left.as_ref().map(|m| m.size).unwrap_or(0);
+        let r_size = entry.right.as_ref().map(|m| m.size).unwrap_or(0);
+
+        let effective_status = match entry.status {
+            FolderDiffStatus::Renamed => {
+                if entry.left.is_some() {
+                    FolderDiffStatus::LeftOrphan
+                } else {
+                    FolderDiffStatus::RightOrphan
+                }
+            }
+            other => other,
+        };
+
+        let decision = match effective_status {
+            FolderDiffStatus::Same | FolderDiffStatus::Error => None,
+
+            FolderDiffStatus::LeftOrphan => match (prev_entry, entry.left.as_ref()) {
+                (Some(prev), Some(l_meta)) => {
+                    if entry_matches_meta(prev, l_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS) {
+                        Some((
+                            SyncActionKind::DeleteLeft,
+                            l_size,
+                            "右侧已删除且左侧未变更 → 同步删除左侧 / Deleted on right (left unchanged) -> delete left",
+                        ))
+                    } else {
+                        Some((
+                            SyncActionKind::Conflict,
+                            l_size,
+                            "删除与修改冲突（右侧已删除，左侧已修改）/ Delete-vs-modify conflict (deleted on right, modified on left)",
+                        ))
+                    }
+                }
+                _ => Some((
+                    SyncActionKind::CopyLeftToRight,
+                    l_size,
+                    "双向同步 → 左侧新增复制到右侧 / New on left -> copy to right",
+                )),
+            },
+
+            FolderDiffStatus::RightOrphan => match (prev_entry, entry.right.as_ref()) {
+                (Some(prev), Some(r_meta)) => {
+                    if entry_matches_meta(prev, r_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS) {
+                        Some((
+                            SyncActionKind::DeleteRight,
+                            r_size,
+                            "左侧已删除且右侧未变更 → 同步删除右侧 / Deleted on left (right unchanged) -> delete right",
+                        ))
+                    } else {
+                        Some((
+                            SyncActionKind::Conflict,
+                            r_size,
+                            "删除与修改冲突（左侧已删除，右侧已修改）/ Delete-vs-modify conflict (deleted on left, modified on right)",
+                        ))
+                    }
+                }
+                _ => Some((
+                    SyncActionKind::CopyRightToLeft,
+                    r_size,
+                    "双向同步 → 右侧新增复制到左侧 / New on right -> copy to left",
+                )),
+            },
+
+            FolderDiffStatus::LeftNewer => {
+                match (prev_entry, entry.left.as_ref(), entry.right.as_ref()) {
+                    (Some(prev), Some(l_meta), Some(r_meta)) => {
+                        let l_same =
+                            entry_matches_meta(prev, l_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS);
+                        let r_same =
+                            entry_matches_meta(prev, r_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS);
+                        match (l_same, r_same) {
+                            (false, true) => Some((
+                                SyncActionKind::CopyLeftToRight,
+                                l_size,
+                                "双向同步 → 仅左侧已修改，更新右侧 / Modified on left only -> copy to right",
+                            )),
+                            (true, false) => Some((
+                                SyncActionKind::CopyRightToLeft,
+                                r_size,
+                                "双向同步 → 仅右侧已修改，更新左侧 / Modified on right only -> copy to left",
+                            )),
+                            (false, false) => Some((
+                                SyncActionKind::Conflict,
+                                l_size.max(r_size),
+                                "双向修改冲突（上次同步后两侧均有变更）/ Dual-modify conflict (both sides modified since last sync)",
+                            )),
+                            (true, true) => Some((
+                                SyncActionKind::CopyLeftToRight,
+                                l_size,
+                                "双向同步 → 左侧较新复制到右侧",
+                            )),
+                        }
+                    }
+                    _ => Some((
+                        SyncActionKind::CopyLeftToRight,
+                        l_size,
+                        "双向同步 → 左侧较新复制到右侧",
+                    )),
+                }
+            }
+
+            FolderDiffStatus::RightNewer => {
+                match (prev_entry, entry.left.as_ref(), entry.right.as_ref()) {
+                    (Some(prev), Some(l_meta), Some(r_meta)) => {
+                        let l_same =
+                            entry_matches_meta(prev, l_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS);
+                        let r_same =
+                            entry_matches_meta(prev, r_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS);
+                        match (l_same, r_same) {
+                            (true, false) => Some((
+                                SyncActionKind::CopyRightToLeft,
+                                r_size,
+                                "双向同步 → 仅右侧已修改，更新左侧 / Modified on right only -> copy to left",
+                            )),
+                            (false, true) => Some((
+                                SyncActionKind::CopyLeftToRight,
+                                l_size,
+                                "双向同步 → 仅左侧已修改，更新右侧 / Modified on left only -> copy to right",
+                            )),
+                            (false, false) => Some((
+                                SyncActionKind::Conflict,
+                                l_size.max(r_size),
+                                "双向修改冲突（上次同步后两侧均有变更）/ Dual-modify conflict (both sides modified since last sync)",
+                            )),
+                            (true, true) => Some((
+                                SyncActionKind::CopyRightToLeft,
+                                r_size,
+                                "双向同步 → 右侧较新复制到左侧",
+                            )),
+                        }
+                    }
+                    _ => Some((
+                        SyncActionKind::CopyRightToLeft,
+                        r_size,
+                        "双向同步 → 右侧较新复制到左侧",
+                    )),
+                }
+            }
+
+            FolderDiffStatus::Diff => {
+                match (prev_entry, entry.left.as_ref(), entry.right.as_ref()) {
+                    (Some(prev), Some(l_meta), Some(r_meta)) => {
+                        let l_same =
+                            entry_matches_meta(prev, l_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS);
+                        let r_same =
+                            entry_matches_meta(prev, r_meta, DEFAULT_STATE_MTIME_TOLERANCE_MS);
+                        match (l_same, r_same) {
+                            (false, true) => Some((
+                                SyncActionKind::CopyLeftToRight,
+                                l_size,
+                                "双向同步 → 仅左侧已修改，更新右侧 / Modified on left only -> copy to right",
+                            )),
+                            (true, false) => Some((
+                                SyncActionKind::CopyRightToLeft,
+                                r_size,
+                                "双向同步 → 仅右侧已修改，更新左侧 / Modified on right only -> copy to left",
+                            )),
+                            _ => Some((
+                                SyncActionKind::Conflict,
+                                l_size.max(r_size),
+                                "时间戳相近或两侧均有修改（冲突）/ Both sides differ (conflict)",
+                            )),
+                        }
+                    }
+                    _ => Some((
+                        SyncActionKind::Conflict,
+                        l_size.max(r_size),
+                        "时间戳相近但内容不同（冲突）",
+                    )),
+                }
+            }
+
+            FolderDiffStatus::Renamed => unreachable!(),
+        };
+
+        if let Some((action, size, reason)) = decision {
+            match action {
+                SyncActionKind::CopyLeftToRight => {
+                    copy_to_right_count += 1;
+                    total_transfer_bytes += size;
+                }
+                SyncActionKind::CopyRightToLeft => {
+                    copy_to_left_count += 1;
+                    total_transfer_bytes += size;
+                }
+                SyncActionKind::DeleteLeft => delete_left_count += 1,
+                SyncActionKind::DeleteRight => delete_right_count += 1,
+                SyncActionKind::Conflict => conflict_count += 1,
+                SyncActionKind::Skip => {}
+            }
+            items.push(SyncActionItem {
+                rel_path: entry.rel_path.clone(),
+                is_dir: false,
+                action,
+                enabled: action != SyncActionKind::Conflict,
+                size,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    SyncPlan {
+        preset: SyncPreset::TwoWayUpdate,
+        left_root: compare.left_root.clone(),
+        right_root: compare.right_root.clone(),
+        items,
+        copy_to_right_count,
+        copy_to_left_count,
+        delete_left_count,
+        delete_right_count,
+        conflict_count,
+        total_transfer_bytes,
+    }
+}
+
+/// Shared aggregate rate-pacer enforcing `max_bytes_per_sec` across one or more copy workers.
+struct BandwidthLimiter {
+    bytes_per_sec: u64,
+    chunk_size: usize,
+    state: Mutex<(Instant, u64)>,
+}
+
+impl BandwidthLimiter {
+    fn new(bytes_per_sec: u64) -> Self {
+        const DEFAULT_CHUNK: usize = 64 * 1024;
+        let chunk_size = if bytes_per_sec >= DEFAULT_CHUNK as u64 {
+            DEFAULT_CHUNK
+        } else {
+            (bytes_per_sec as usize).clamp(1024, DEFAULT_CHUNK)
+        };
+        Self {
+            bytes_per_sec: bytes_per_sec.max(1),
+            chunk_size,
+            state: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    fn record_and_throttle(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let sleep_dur = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1 = guard.1.saturating_add(bytes as u64);
+            let target_nanos = (u128::from(guard.1) * 1_000_000_000u128)
+                / u128::from(self.bytes_per_sec);
+            let target_elapsed =
+                Duration::from_nanos(target_nanos.min(u128::from(u64::MAX)) as u64);
+            target_elapsed.saturating_sub(guard.0.elapsed())
+        };
+        if !sleep_dur.is_zero() {
+            std::thread::sleep(sleep_dur);
+        }
     }
 }
 
@@ -665,10 +1026,15 @@ where
         copy_jobs = surviving_jobs;
     }
 
-    // 1. Execute planned file copies (parallelized for multi-file local copies without per-file fsync)
+    // 1. Execute planned file copies (with optional bandwidth throttling & bounded concurrency)
     let any_arch = left_is_arch || right_is_arch;
     let sync_perms = options.sync_permissions;
+    let sync_win_attrs = options.sync_win_attributes;
     let verify_copy = options.verify_after_copy;
+    let limiter = options
+        .max_bytes_per_sec
+        .filter(|&bps| bps > 0)
+        .map(BandwidthLimiter::new);
     enum CopyOutcome {
         Ok { bytes: u64, verified: bool },
         VerifyFailed { bytes: u64, error: String },
@@ -676,9 +1042,18 @@ where
     }
 
     let run_copy = |job: &CopyJob| -> CopyOutcome {
-        let res = copy_path_bulk(&job.src, &job.dst).and_then(|bytes| {
+        let copy_res = if let Some(ref lim) = limiter {
+            let on_chunk = |n: usize| lim.record_and_throttle(n);
+            copy_path_bulk_throttled(&job.src, &job.dst, lim.chunk_size(), Some(&on_chunk))
+        } else {
+            copy_path_bulk(&job.src, &job.dst)
+        };
+        let res = copy_res.and_then(|bytes| {
             if sync_perms && job.can_sync_perm {
                 mirror_posix_permissions(&job.src, &job.dst)?;
+            }
+            if sync_win_attrs && job.can_sync_perm {
+                mirror_win_attributes(&job.src, &job.dst)?;
             }
             Ok(bytes)
         });
@@ -706,10 +1081,30 @@ where
         }
     };
 
-    let copy_results: Vec<CopyOutcome> = if !any_arch && copy_jobs.len() >= 8 {
-        copy_jobs.par_iter().map(run_copy).collect()
-    } else {
-        copy_jobs.iter().map(run_copy).collect()
+    let copy_results: Vec<CopyOutcome> = match options.max_parallel_jobs {
+        Some(raw_jobs) => {
+            let threads = raw_jobs.clamp(1, 16);
+            if threads <= 1 || any_arch || copy_jobs.len() <= 1 {
+                copy_jobs.iter().map(run_copy).collect()
+            } else {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .map_err(|e| {
+                        CoreError::Internal(format!(
+                            "无法创建同步工作线程池 / Failed to create sync worker pool: {e}"
+                        ))
+                    })?;
+                pool.install(|| copy_jobs.par_iter().map(run_copy).collect())
+            }
+        }
+        None => {
+            if !any_arch && copy_jobs.len() >= 8 {
+                copy_jobs.par_iter().map(run_copy).collect()
+            } else {
+                copy_jobs.iter().map(run_copy).collect()
+            }
+        }
     };
     for outcome in copy_results {
         match outcome {
@@ -1994,5 +2389,302 @@ mod tests {
         assert!(rtl_ar.contains("lang=\"ar\""));
         assert!(rtl_ar.contains("dir=\"rtl\""));
         assert!(rtl_ar.contains("نجح التحقق للكل"));
+    }
+
+    #[test]
+    fn stateful_two_way_sync_propagates_deletions_flags_delete_vs_modify_and_copies_new_orphans() {
+        use crate::sync_db::{
+            build_sync_state_db_from_compare, default_sync_state_db_path, load_sync_state_db,
+            save_sync_state_db,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_stateful_sync_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let state_dir = tmp.join("state");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let base_ms = 1_700_000_000_000i64;
+        for (name, body) in [
+            ("del_on_right.txt", b"deleted right payload".as_slice()),
+            ("del_on_left.txt", b"deleted left payload".as_slice()),
+            ("conflict_r_del_l_mod.txt", b"v1 left conflict".as_slice()),
+            ("conflict_l_del_r_mod.txt", b"v1 right conflict".as_slice()),
+            ("both_mod.txt", b"v1 shared".as_slice()),
+            ("keep_same.txt", b"steady".as_slice()),
+        ] {
+            let lp = left.join(name);
+            let rp = right.join(name);
+            std::fs::write(&lp, body).unwrap();
+            std::fs::write(&rp, body).unwrap();
+            crate::ops::touch_path(&lp, Some(base_ms)).unwrap();
+            crate::ops::touch_path(&rp, Some(base_ms)).unwrap();
+        }
+
+        // First sync with prev_db = None -> already identical, build & persist .cdsyncdb
+        let cmp0 = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        assert_eq!(plan_stateful_two_way_sync(&cmp0, None).items.len(), 0);
+        let db0 = build_sync_state_db_from_compare(&cmp0);
+        assert_eq!(db0.entries.len(), 6);
+
+        let db_path = default_sync_state_db_path(
+            &state_dir,
+            &left.to_string_lossy(),
+            &right.to_string_lossy(),
+        );
+        save_sync_state_db(&db_path, &db0).unwrap();
+        let loaded_db = load_sync_state_db(&db_path).unwrap().unwrap();
+        assert_eq!(loaded_db.entries.len(), 6);
+
+        // Apply mutations between sync runs:
+        // 1. Delete `del_on_right.txt` on right (left untouched -> should emit DeleteLeft)
+        std::fs::remove_file(right.join("del_on_right.txt")).unwrap();
+        // 2. Delete `del_on_left.txt` on left (right untouched -> should emit DeleteRight)
+        std::fs::remove_file(left.join("del_on_left.txt")).unwrap();
+        // 3. Delete `conflict_r_del_l_mod.txt` on right AND modify it on left -> Conflict!
+        std::fs::remove_file(right.join("conflict_r_del_l_mod.txt")).unwrap();
+        std::fs::write(left.join("conflict_r_del_l_mod.txt"), b"v2 modified on left!").unwrap();
+        crate::ops::touch_path(&left.join("conflict_r_del_l_mod.txt"), Some(base_ms + 10_000))
+            .unwrap();
+        // 4. Delete `conflict_l_del_r_mod.txt` on left AND modify it on right -> Conflict!
+        std::fs::remove_file(left.join("conflict_l_del_r_mod.txt")).unwrap();
+        std::fs::write(right.join("conflict_l_del_r_mod.txt"), b"v2 modified on right!").unwrap();
+        crate::ops::touch_path(&right.join("conflict_l_del_r_mod.txt"), Some(base_ms + 10_000))
+            .unwrap();
+        // 5. Modify `both_mod.txt` on BOTH sides with different timestamps -> Conflict!
+        std::fs::write(left.join("both_mod.txt"), b"left edit v2").unwrap();
+        std::fs::write(right.join("both_mod.txt"), b"right edit v3").unwrap();
+        crate::ops::touch_path(&left.join("both_mod.txt"), Some(base_ms + 10_000)).unwrap();
+        crate::ops::touch_path(&right.join("both_mod.txt"), Some(base_ms + 20_000)).unwrap();
+        // 6. Newly created orphans on both sides (not in prev_db) -> copy to opposite side
+        std::fs::write(left.join("brand_new_left.txt"), b"new L").unwrap();
+        std::fs::write(right.join("brand_new_right.txt"), b"new R").unwrap();
+
+        let cmp1 = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        let plan = plan_stateful_two_way_sync(&cmp1, Some(&loaded_db));
+
+        let by_rel: std::collections::BTreeMap<&str, &SyncActionItem> = plan
+            .items
+            .iter()
+            .map(|i| (i.rel_path.as_str(), i))
+            .collect();
+
+        assert_eq!(by_rel["del_on_right.txt"].action, SyncActionKind::DeleteLeft);
+        assert!(by_rel["del_on_right.txt"].enabled);
+        assert_eq!(by_rel["del_on_left.txt"].action, SyncActionKind::DeleteRight);
+        assert!(by_rel["del_on_left.txt"].enabled);
+
+        assert_eq!(
+            by_rel["conflict_r_del_l_mod.txt"].action,
+            SyncActionKind::Conflict
+        );
+        assert!(!by_rel["conflict_r_del_l_mod.txt"].enabled);
+        assert_eq!(
+            by_rel["conflict_l_del_r_mod.txt"].action,
+            SyncActionKind::Conflict
+        );
+        assert!(!by_rel["conflict_l_del_r_mod.txt"].enabled);
+        assert_eq!(by_rel["both_mod.txt"].action, SyncActionKind::Conflict);
+        assert!(!by_rel["both_mod.txt"].enabled);
+
+        assert_eq!(
+            by_rel["brand_new_left.txt"].action,
+            SyncActionKind::CopyLeftToRight
+        );
+        assert_eq!(
+            by_rel["brand_new_right.txt"].action,
+            SyncActionKind::CopyRightToLeft
+        );
+
+        assert_eq!(plan.delete_left_count, 1);
+        assert_eq!(plan.delete_right_count, 1);
+        assert_eq!(plan.copy_to_right_count, 1);
+        assert_eq!(plan.copy_to_left_count, 1);
+        assert_eq!(plan.conflict_count, 3);
+
+        // Execute plan: deletions propagate cleanly, conflicts are skipped safely, new files copy!
+        let exec = execute_folder_sync_with_options(&left, &right, &plan.items, true).unwrap();
+        assert!(exec.errors.is_empty(), "errors: {:?}", exec.errors);
+        assert_eq!(exec.copied_files, 2);
+        assert_eq!(exec.deleted_items, 2);
+        assert_eq!(exec.skipped_items, 3);
+        assert!(!left.join("del_on_right.txt").exists());
+        assert!(!right.join("del_on_left.txt").exists());
+        assert!(right.join("brand_new_left.txt").is_file());
+        assert!(left.join("brand_new_right.txt").is_file());
+        assert!(left.join("conflict_r_del_l_mod.txt").is_file());
+        assert!(right.join("conflict_l_del_r_mod.txt").is_file());
+
+        // User folders must remain completely clean of .cdsyncdb files
+        assert!(!left.join(".cdsyncdb").exists());
+        assert!(!right.join(".cdsyncdb").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_bandwidth_throttle_and_max_parallel_jobs_honor_limits_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_sync_throttle_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        // 1. Bandwidth throttling: 256 KiB payload capped at 512 KiB/s -> must take >= 350 ms
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(left.join("stream.bin"), &payload).unwrap();
+
+        let cmp = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        let plan = plan_folder_sync(&cmp, SyncPreset::UpdateLeftToRight);
+
+        let started = Instant::now();
+        let rep = execute_folder_sync_with_config(
+            &left,
+            &right,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                max_bytes_per_sec: Some(512 * 1024),
+                max_parallel_jobs: Some(1),
+                verify_after_copy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
+        assert_eq!(rep.copied_files, 1);
+        assert_eq!(rep.verified_files, 1);
+        assert_eq!(rep.bytes_transferred, payload.len() as u64);
+        assert_eq!(std::fs::read(right.join("stream.bin")).unwrap(), payload);
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "expected throttled copy to take >= 350ms, took {:?}",
+            elapsed
+        );
+
+        // 2. Concurrency cap (`max_parallel_jobs = Some(2)` across 10 files): peak concurrency <= 2
+        let left2 = tmp.join("left2");
+        let right2 = tmp.join("right2");
+        std::fs::create_dir_all(&left2).unwrap();
+        std::fs::create_dir_all(&right2).unwrap();
+        for i in 0..10 {
+            std::fs::write(left2.join(format!("f_{i:02}.txt")), format!("payload-{i}")).unwrap();
+        }
+        let cmp2 = compare_folders(&left2, &right2, &FolderCompareOptions::default()).unwrap();
+        let plan2 = plan_folder_sync(&cmp2, SyncPreset::UpdateLeftToRight);
+        assert_eq!(plan2.copy_to_right_count, 10);
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let rep2 = execute_folder_sync_inner(
+            &left2,
+            &right2,
+            &plan2.items,
+            &SyncOptions {
+                permanent_delete: true,
+                max_parallel_jobs: Some(2),
+                verify_after_copy: true,
+                ..Default::default()
+            },
+            |src, dst| {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(15));
+                let res = verify_copied_file_sha256(src, dst);
+                active.fetch_sub(1, Ordering::SeqCst);
+                res
+            },
+        )
+        .unwrap();
+        assert!(rep2.errors.is_empty(), "errors: {:?}", rep2.errors);
+        assert_eq!(rep2.copied_files, 10);
+        assert_eq!(rep2.verified_files, 10);
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "expected peak concurrency <= 2, observed {}",
+            peak.load(Ordering::SeqCst)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_win_attributes_mirrors_rhsa_bits_on_windows() {
+        use crate::compare::{WIN_ATTR_ARCHIVE, WIN_ATTR_HIDDEN, WIN_ATTR_READONLY};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_sync_winattr_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = crate::ops::delete_path_with_mode(&tmp, true);
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let lf = left.join("secret.ini");
+        std::fs::write(&lf, b"key=value\n").unwrap();
+        let target_mask = WIN_ATTR_READONLY | WIN_ATTR_HIDDEN | WIN_ATTR_ARCHIVE;
+        crate::ops::set_win_attributes(&lf, target_mask).unwrap();
+
+        let cmp = compare_folders(
+            &left,
+            &right,
+            &FolderCompareOptions {
+                compare_win_attributes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = plan_folder_sync(&cmp, SyncPreset::UpdateLeftToRight);
+        let rep = execute_folder_sync_with_config(
+            &left,
+            &right,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                sync_win_attributes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
+        assert_eq!(rep.copied_files, 1);
+
+        let rf = right.join("secret.ini");
+        assert_eq!(crate::ops::get_win_attributes(&rf).unwrap(), Some(target_mask));
+
+        let _ = crate::ops::set_win_attributes(&lf, 0);
+        let _ = crate::ops::set_win_attributes(&rf, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

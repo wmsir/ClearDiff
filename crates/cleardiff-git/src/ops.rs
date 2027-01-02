@@ -3,8 +3,11 @@
 //! and single-file stage / unstage.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cleardiff_core::{CoreError, CoreResult};
@@ -16,8 +19,9 @@ use crate::repo::{
     run_git_with_stdin_owned, scrub_git_credentials, validate_git_ref, validate_rel_path,
 };
 use crate::{
-    GitActionResult, GitCommitInfo, GitCommitResult, GitCompareResult, GitStatusEntry,
-    GIT_EMPTY_TREE_SHA, REF_INDEX, REF_WORKING_TREE,
+    GitActionResult, GitCommitInfo, GitCommitResult, GitCompareResult, GitRebaseStep,
+    GitStatusEntry, PrDiffPatchResult, PrDiffUrlTarget, GIT_EMPTY_TREE_SHA, REF_INDEX,
+    REF_WORKING_TREE,
 };
 
 /// Treat every user-supplied path literally (no `:(glob)` magic, no `*` expansion).
@@ -1389,6 +1393,1002 @@ pub fn git_mark_conflict_resolved(
     ))
 }
 
+/// Amends the current `HEAD` commit (`git commit --amend`), either keeping the existing commit
+/// message (`no_edit == true`) or replacing it via safe stdin (`--file=-`) when `no_edit == false`.
+pub fn git_commit_amend(
+    repo_path: impl AsRef<Path>,
+    message: Option<&str>,
+    no_edit: bool,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    if !has_head_commit(&root)? {
+        return Err(CoreError::InvalidInput(
+            "当前仓库尚无提交记录，无法执行修改提交 / Repository has no HEAD commit to amend"
+                .to_string(),
+        ));
+    }
+
+    let output = if no_edit {
+        run_git_local_timeout(
+            &root,
+            &[],
+            &["commit", "--amend", "--no-edit"],
+            MAX_ACTION_OUTPUT_BYTES,
+            GIT_LOCAL_OP_TIMEOUT,
+            "git commit --amend",
+        )?
+    } else {
+        let raw_msg = message.ok_or_else(|| {
+            CoreError::InvalidInput(
+                "修改提交说明不能为空 / Commit message cannot be empty when no_edit is false"
+                    .to_string(),
+            )
+        })?;
+        if raw_msg.contains('\0') {
+            return Err(CoreError::InvalidInput(
+                "提交说明包含非法空字符 / Commit message contains NUL byte".to_string(),
+            ));
+        }
+        if raw_msg.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "提交说明不能为空 / Commit message cannot be empty".to_string(),
+            ));
+        }
+        if raw_msg.len() > MAX_COMMIT_MESSAGE_BYTES {
+            return Err(CoreError::InvalidInput(
+                "提交说明超过 256 KB 上限 / Commit message exceeds 256 KB limit".to_string(),
+            ));
+        }
+        let mut stdin_payload = raw_msg.as_bytes().to_vec();
+        if !stdin_payload.ends_with(b"\n") {
+            stdin_payload.push(b'\n');
+        }
+        run_git_with_stdin_owned(
+            Some(&root),
+            &[],
+            &["commit", "--amend", "--file=-"],
+            stdin_payload,
+            MAX_ACTION_OUTPUT_BYTES,
+            "git commit --amend",
+        )?
+    };
+
+    let short_sha = run_git_optional(&root, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    let ok_summary = if short_sha.is_empty() {
+        "已修改最新提交 / Amended HEAD commit".to_string()
+    } else {
+        format!("已修改最新提交 ({short_sha}) / Amended HEAD commit ({short_sha})")
+    };
+    Ok(build_action_result(
+        &output,
+        ok_summary,
+        "修改最新提交失败 / git commit --amend failed",
+        false,
+        None,
+    ))
+}
+
+const MAX_REBASE_STEPS: usize = 500;
+static REBASE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_verified_commit_sha(root: &Path, ref_str: &str) -> CoreResult<String> {
+    let valid = validate_non_virtual_ref(ref_str)?;
+    if valid == GIT_EMPTY_TREE_SHA {
+        return Err(CoreError::InvalidInput(
+            "该操作不支持空树对象 / Empty tree is not a valid commit ref".to_string(),
+        ));
+    }
+    let spec = format!("{valid}^{{commit}}");
+    let verify = run_git_local_timeout(
+        root,
+        &[],
+        &["rev-parse", "--verify", "--quiet", spec.as_str()],
+        64 * 1024,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git rev-parse",
+    )?;
+    if !verify.status.success() {
+        return Err(CoreError::NotFound(format!(
+            "无效的 Git 提交引用 / Invalid Git commit ref: {valid}"
+        )));
+    }
+    let sha = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::NotFound(format!(
+            "无效的 Git 提交引用 / Invalid Git commit ref: {valid}"
+        )));
+    }
+    Ok(sha)
+}
+
+/// Previews the ordered list of commits between `onto_ref..HEAD` as default `"pick"` interactive
+/// rebase steps (oldest first, matching `git rebase -i`).
+pub fn git_rebase_todo_preview(
+    repo_path: impl AsRef<Path>,
+    onto_ref: &str,
+) -> CoreResult<Vec<GitRebaseStep>> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let onto_sha = resolve_verified_commit_sha(&root, onto_ref)?;
+    let range = format!("{onto_sha}..HEAD");
+    let limit_str = MAX_REBASE_STEPS.to_string();
+    let output = run_git_local_timeout(
+        &root,
+        NO_OPTIONAL_LOCKS,
+        &[
+            "log",
+            "-z",
+            "--reverse",
+            "--no-merges",
+            "-n",
+            limit_str.as_str(),
+            "--format=%H%x1f%s",
+            range.as_str(),
+        ],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git log rebase preview",
+    )?;
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "生成交互式变基预览失败 / Failed to preview rebase commits: {}",
+            stderr_text(&output)
+        )));
+    }
+
+    let mut steps = Vec::new();
+    for chunk in output.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(chunk);
+        let mut fields = text.splitn(2, '\x1f');
+        let hash = fields
+            .next()
+            .unwrap_or("")
+            .trim_matches(['\r', '\n'])
+            .to_string();
+        let subject = fields
+            .next()
+            .unwrap_or("")
+            .trim_matches(['\r', '\n'])
+            .to_string();
+        if !hash.is_empty() {
+            steps.push(GitRebaseStep {
+                action: "pick".to_string(),
+                hash,
+                subject,
+            });
+        }
+    }
+    Ok(steps)
+}
+
+struct TempRebaseDirGuard {
+    dir: PathBuf,
+}
+
+impl TempRebaseDirGuard {
+    fn create() -> CoreResult<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..32 {
+            let seq = REBASE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("cleardiff_rebase_{}_{}", std::process::id(), seq));
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&candidate)
+            };
+            #[cfg(not(unix))]
+            let created = std::fs::create_dir(&candidate);
+            match created {
+                Ok(()) => return Ok(Self { dir: candidate }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(CoreError::Io(e)),
+            }
+        }
+        Err(CoreError::Internal(
+            "无法创建交互式变基临时目录 / Failed to create temporary rebase directory".to_string(),
+        ))
+    }
+
+    fn write_file(&self, name: &str, content: &str) -> CoreResult<PathBuf> {
+        let path = self.dir.join(name);
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(content.as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            file.write_all(content.as_bytes())?;
+        }
+        Ok(path)
+    }
+}
+
+impl Drop for TempRebaseDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn posix_shell_path(path: &Path) -> String {
+    cleardiff_core::clean_display_path(path).replace('\\', "/")
+}
+
+fn escape_posix_single_quoted(value: &str) -> String {
+    value.replace('\'', "'\\''")
+}
+
+/// Executes a non-interactive `git rebase -i <onto_ref>` driven by a validated sequence plan
+/// (`pick`, `reword`, `squash`, `fixup`, `drop`) via a private temporary `GIT_SEQUENCE_EDITOR`
+/// script and strict timeout / ref validation.
+pub fn git_run_interactive_rebase(
+    repo_path: impl AsRef<Path>,
+    onto_ref: &str,
+    steps: &[GitRebaseStep],
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let onto_sha = resolve_verified_commit_sha(&root, onto_ref)?;
+    if steps.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "交互式变基步骤不能为空 / Rebase steps cannot be empty".to_string(),
+        ));
+    }
+    if steps.len() > MAX_REBASE_STEPS {
+        return Err(CoreError::InvalidInput(format!(
+            "交互式变基步骤过多（最多 {MAX_REBASE_STEPS} 条）/ Too many rebase steps"
+        )));
+    }
+
+    let mut todo_lines = String::new();
+    let mut reword_messages: Vec<String> = Vec::new();
+    let mut saw_kept_commit = false;
+
+    for step in steps {
+        let action = step.action.trim().to_ascii_lowercase();
+        if !matches!(
+            action.as_str(),
+            "pick" | "reword" | "squash" | "fixup" | "drop"
+        ) {
+            return Err(CoreError::InvalidInput(format!(
+                "不支持的变基动作（仅允许 pick/reword/squash/fixup/drop）/ Unsupported rebase action: {}",
+                step.action
+            )));
+        }
+        let raw_hash = step.hash.trim();
+        if !(7..=40).contains(&raw_hash.len())
+            || !raw_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "非法的提交哈希 / Invalid commit hash in rebase step: {}",
+                step.hash
+            )));
+        }
+        let resolved_hash = resolve_verified_commit_sha(&root, raw_hash)?;
+
+        if matches!(action.as_str(), "squash" | "fixup") && !saw_kept_commit {
+            return Err(CoreError::InvalidInput(
+                "首个保留提交不能设置为 squash 或 fixup / Cannot squash or fixup without a previous kept commit"
+                    .to_string(),
+            ));
+        }
+        if action != "drop" {
+            saw_kept_commit = true;
+        }
+        if action == "reword" {
+            if step.subject.contains('\0') {
+                return Err(CoreError::InvalidInput(
+                    "重命名提交说明包含非法空字符 / Reword message contains NUL byte".to_string(),
+                ));
+            }
+            if step.subject.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "reword 步骤必须提供非空提交说明 / Reword step requires a non-empty commit message"
+                        .to_string(),
+                ));
+            }
+            if step.subject.len() > MAX_COMMIT_MESSAGE_BYTES {
+                return Err(CoreError::InvalidInput(
+                    "reword 提交说明超过 256 KB 上限 / Reword message exceeds 256 KB limit"
+                        .to_string(),
+                ));
+            }
+            let mut msg = step.subject.clone();
+            if !msg.ends_with('\n') {
+                msg.push('\n');
+            }
+            reword_messages.push(msg);
+        }
+
+        let clean_subject: String = step
+            .subject
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(120)
+            .collect();
+        todo_lines.push_str(&format!("{action} {resolved_hash} {clean_subject}\n"));
+    }
+
+    let tmp_dir = TempRebaseDirGuard::create()?;
+    let todo_path = tmp_dir.write_file("todo.txt", &todo_lines)?;
+    let todo_posix = escape_posix_single_quoted(&posix_shell_path(&todo_path));
+    let seq_script = format!("#!/bin/sh\nset -eu\ncp '{todo_posix}' \"$1\"\n");
+    let seq_script_path = tmp_dir.write_file("seq_editor.sh", &seq_script)?;
+    let seq_editor_env = format!(
+        "sh '{}'",
+        escape_posix_single_quoted(&posix_shell_path(&seq_script_path))
+    );
+
+    let msg_editor_env = if reword_messages.is_empty() {
+        ":".to_string()
+    } else {
+        for (idx, msg) in reword_messages.iter().enumerate() {
+            tmp_dir.write_file(&format!("reword_{idx}.txt"), msg)?;
+        }
+        let dir_posix = escape_posix_single_quoted(&posix_shell_path(&tmp_dir.dir));
+        let msg_script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             target=\"$1\"\n\
+             if grep -q '^# This is a combination of ' \"$target\" 2>/dev/null; then\n\
+               exit 0\n\
+             fi\n\
+             idx_file='{dir_posix}/reword_idx.txt'\n\
+             idx=0\n\
+             if [ -f \"$idx_file\" ]; then\n\
+               idx=$(cat \"$idx_file\")\n\
+             fi\n\
+             msg_file='{dir_posix}/reword_'\"$idx\"'.txt'\n\
+             if [ -f \"$msg_file\" ]; then\n\
+               cp \"$msg_file\" \"$target\"\n\
+               next=$((idx + 1))\n\
+               printf '%s\\n' \"$next\" > \"$idx_file\"\n\
+             fi\n\
+             exit 0\n"
+        );
+        let msg_script_path = tmp_dir.write_file("msg_editor.sh", &msg_script)?;
+        format!(
+            "sh '{}'",
+            escape_posix_single_quoted(&posix_shell_path(&msg_script_path))
+        )
+    };
+
+    let output = run_git_local_timeout(
+        &root,
+        &[
+            ("GIT_SEQUENCE_EDITOR", seq_editor_env.as_str()),
+            ("GIT_EDITOR", msg_editor_env.as_str()),
+            ("EDITOR", ":"),
+        ],
+        &["rebase", "-i", onto_sha.as_str()],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git rebase -i",
+    )?;
+
+    let conflicts = if output.status.success() {
+        Vec::new()
+    } else {
+        list_conflict_files(&root)
+    };
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let has_conflicts = !output.status.success()
+        && (!conflicts.is_empty() || output_mentions_conflict(&stdout_raw, &stderr_raw));
+    let conflict_summary = if has_conflicts {
+        Some(format!(
+            "交互式变基产生冲突（{} 个文件），请解决冲突后继续或中止 / Interactive rebase hit conflicts ({} files)",
+            conflicts.len().max(1),
+            conflicts.len().max(1)
+        ))
+    } else {
+        None
+    };
+
+    Ok(build_action_result(
+        &output,
+        format!(
+            "已完成交互式变基（共 {} 步）/ Completed interactive rebase ({} steps)",
+            steps.len(),
+            steps.len()
+        ),
+        "交互式变基失败 / git rebase -i failed",
+        has_conflicts,
+        conflict_summary,
+    ))
+}
+
+/// Aborts an in-progress Git rebase (`git rebase --abort`) and restores the original HEAD.
+pub fn git_abort_rebase(repo_path: impl AsRef<Path>) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["rebase", "--abort"],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git rebase --abort",
+    )?;
+    let remaining_conflicts = list_conflict_files(&root);
+    Ok(build_action_result(
+        &output,
+        "已中止变基并恢复原分支状态 / Aborted rebase and restored original branch".to_string(),
+        "中止变基失败 / git rebase --abort failed",
+        !remaining_conflicts.is_empty(),
+        None,
+    ))
+}
+
+/// Continues an in-progress Git rebase (`git rebase --continue`) non-interactively with `GIT_EDITOR=:`.
+pub fn git_continue_rebase(repo_path: impl AsRef<Path>) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let output = run_git_local_timeout(
+        &root,
+        &[("GIT_EDITOR", ":"), ("EDITOR", ":")],
+        &["rebase", "--continue"],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git rebase --continue",
+    )?;
+    let conflicts = if output.status.success() {
+        Vec::new()
+    } else {
+        list_conflict_files(&root)
+    };
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let has_conflicts = !output.status.success()
+        && (!conflicts.is_empty() || output_mentions_conflict(&stdout_raw, &stderr_raw));
+    let conflict_summary = if has_conflicts {
+        Some(format!(
+            "继续变基仍存在冲突（{} 个文件）/ Rebase continue hit conflicts ({} files)",
+            conflicts.len().max(1),
+            conflicts.len().max(1)
+        ))
+    } else {
+        None
+    };
+
+    Ok(build_action_result(
+        &output,
+        "已继续并完成变基 / Continued rebase successfully".to_string(),
+        "继续变基失败 / git rebase --continue failed",
+        has_conflicts,
+        conflict_summary,
+    ))
+}
+
+// ============================================================================
+// Pull Request / Merge Request Diff URL Parsing & SSRF-Hardened Patch Fetching
+// ============================================================================
+
+const MAX_PR_DIFF_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PR_REDIRECT_HOPS: usize = 3;
+
+fn is_forbidden_pr_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // Block unspecified (0.0.0.0/8), loopback (127.0.0.0/8), RFC1918 private,
+    // CGNAT & Alibaba metadata (100.64.0.0/10), link-local & cloud metadata (169.254.0.0/16),
+    // documentation/benchmark/multicast/broadcast/reserved ranges.
+    o[0] == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || (o[0] == 169 && o[1] == 254)
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || o[0] >= 240
+}
+
+fn is_forbidden_pr_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xfe00) == 0xfc00
+        || ip.is_multicast()
+    {
+        return true;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
+    if segs[0..5] == [0, 0, 0, 0, 0] && (segs[5] == 0xffff || segs[5] == 0) {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_forbidden_pr_ipv4(v4);
+    }
+    false
+}
+
+fn is_forbidden_pr_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_pr_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_pr_ipv6(v6),
+    }
+}
+
+fn parse_https_url_host_port_path(raw_url: &str) -> CoreResult<(String, String, u16, String)> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "PR/MR 链接不能为空 / Pull/Merge Request URL cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CoreError::InvalidInput(
+            "PR/MR 链接包含非法空白或控制字符 / URL contains whitespace or control characters"
+                .to_string(),
+        ));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(CoreError::InvalidInput(
+            "仅支持 HTTPS PR/MR 链接 / Only HTTPS PR/MR URLs are supported".to_string(),
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(CoreError::InvalidInput(format!(
+            "安全拦截：仅允许 HTTPS 协议的 PR/MR 链接，拒绝 {scheme}:// / Only HTTPS PR/MR URLs are permitted"
+        )));
+    }
+    let (authority, path_and_more) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "PR/MR 链接缺少主机名 / URL missing host".to_string(),
+        ));
+    }
+    if authority.contains('@') {
+        return Err(CoreError::PermissionDenied(
+            "安全拦截：拒绝包含用户信息 (@) 的链接 / URLs with userinfo (@) are rejected"
+                .to_string(),
+        ));
+    }
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_str, tail)) = after_open.split_once(']') else {
+            return Err(CoreError::InvalidInput(
+                "无效的 IPv6 主机格式 / Invalid IPv6 host syntax".to_string(),
+            ));
+        };
+        let port = if tail.is_empty() {
+            443u16
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            let p = p_str.parse::<u16>().map_err(|_| {
+                CoreError::InvalidInput(format!("无效端口号 / Invalid port: {p_str}"))
+            })?;
+            if p == 0 {
+                return Err(CoreError::InvalidInput("端口号不能为 0 / Invalid port 0".to_string()));
+            }
+            p
+        } else {
+            return Err(CoreError::InvalidInput(
+                "主机名格式无效 / Malformed authority".to_string(),
+            ));
+        };
+        (ipv6_str.to_ascii_lowercase(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().map_err(|_| {
+            CoreError::InvalidInput(format!("无效端口号 / Invalid port: {p_str}"))
+        })?;
+        if p == 0 {
+            return Err(CoreError::InvalidInput("端口号不能为 0 / Invalid port 0".to_string()));
+        }
+        (h.to_ascii_lowercase(), p)
+    } else {
+        (authority.to_ascii_lowercase(), 443u16)
+    };
+
+    if host.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "PR/MR 链接缺少主机名 / URL missing host".to_string(),
+        ));
+    }
+    validate_public_https_host(&host)?;
+
+    let canonical_authority = if port == 443 {
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        }
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let clean_path = path_and_more
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    Ok((canonical_authority, host, port, clean_path))
+}
+
+fn validate_public_https_host(host: &str) -> CoreResult<()> {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err(CoreError::InvalidInput("主机名不能为空 / Host cannot be empty".to_string()));
+    }
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+        || lower == "metadata.goog"
+        || lower == "metadata.azure.internal"
+        || lower == "instance-data"
+    {
+        return Err(CoreError::PermissionDenied(format!(
+            "安全拦截：禁止访问本地或内网元数据主机 / Blocked loopback or internal host: {host}"
+        )));
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        if is_forbidden_pr_ip(ip) {
+            return Err(CoreError::PermissionDenied(format!(
+                "安全拦截：禁止访问回环、内网或云元数据 IP / Blocked private, loopback, or metadata IP: {host}"
+            )));
+        }
+        return Ok(());
+    }
+    // Reject single-label hostnames or integer/hex/octal obfuscated IP literals (e.g. 2130706433, 0x7f000001).
+    let Some((_, tld)) = lower.rsplit_once('.') else {
+        return Err(CoreError::PermissionDenied(format!(
+            "安全拦截：拒绝无顶级域名的内网主机名 / Blocked non-FQDN host: {host}"
+        )));
+    };
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(CoreError::PermissionDenied(format!(
+            "安全拦截：无效的公网域名主机 / Invalid public domain host: {host}"
+        )));
+    }
+    if !lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "主机名包含非法字符 / Host contains illegal characters: {host}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pr_repo_segment(seg: &str) -> CoreResult<()> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "PR/MR 路径段包含非法字符 / Invalid repository path segment: {seg}"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_pr_number_segment(raw: &str) -> CoreResult<u64> {
+    let stripped = raw
+        .strip_suffix(".diff")
+        .or_else(|| raw.strip_suffix(".patch"))
+        .unwrap_or(raw);
+    let num = stripped.parse::<u64>().map_err(|_| {
+        CoreError::InvalidInput(format!(
+            "无效的 PR/MR 编号 / Invalid Pull/Merge Request number: {raw}"
+        ))
+    })?;
+    if num == 0 {
+        return Err(CoreError::InvalidInput(
+            "PR/MR 编号必须大于 0 / Pull/Merge Request number must be positive".to_string(),
+        ));
+    }
+    Ok(num)
+}
+
+/// Parses and strictly validates a Pull Request / Merge Request HTTPS URL from
+/// GitHub (`/pull/N`), GitLab (`/-/merge_requests/N`), or Gitee (`/pulls/N`),
+/// normalizing it to the corresponding `.diff` patch endpoint while enforcing HTTPS-only SSRF guards.
+pub fn parse_pr_diff_url(raw_url: &str) -> CoreResult<PrDiffUrlTarget> {
+    let (authority, host, _port, clean_path) = parse_https_url_host_port_path(raw_url)?;
+    let segs: Vec<&str> = clean_path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if segs.len() < 4 {
+        return Err(CoreError::InvalidInput(
+            "不支持的 PR/MR 链接格式（支持 GitHub /pull/N、GitLab /-/merge_requests/N、Gitee /pulls/N）/ Unsupported PR/MR URL format"
+                .to_string(),
+        ));
+    }
+
+    // 1. GitLab: /<group>[/<subgroup>...]/<project>/-/merge_requests/<N>[/diffs|/commits|.diff]
+    if let Some(dash_idx) = segs
+        .windows(2)
+        .position(|w| w[0] == "-" && w[1] == "merge_requests")
+    {
+        if dash_idx < 2 || segs.len() <= dash_idx + 2 {
+            return Err(CoreError::InvalidInput(
+                "无效的 GitLab Merge Request 链接格式 / Invalid GitLab MR URL".to_string(),
+            ));
+        }
+        let repo_segs = &segs[..dash_idx];
+        for seg in repo_segs {
+            validate_pr_repo_segment(seg)?;
+        }
+        let number = parse_pr_number_segment(segs[dash_idx + 2])?;
+        let repository = repo_segs.join("/");
+        let canonical_url = format!("https://{authority}/{repository}/-/merge_requests/{number}");
+        let diff_url = format!("{canonical_url}.diff");
+        return Ok(PrDiffUrlTarget {
+            provider: "gitlab".to_string(),
+            host,
+            repository,
+            number,
+            canonical_url,
+            diff_url,
+        });
+    }
+
+    // 2. GitHub: /<owner>/<repo>/pull/<N>[/files|/commits|.diff]
+    if segs[2] == "pull" {
+        validate_pr_repo_segment(segs[0])?;
+        validate_pr_repo_segment(segs[1])?;
+        let number = parse_pr_number_segment(segs[3])?;
+        let repository = format!("{}/{}", segs[0], segs[1]);
+        let canonical_url = format!("https://{authority}/{repository}/pull/{number}");
+        let diff_url = format!("{canonical_url}.diff");
+        return Ok(PrDiffUrlTarget {
+            provider: "github".to_string(),
+            host,
+            repository,
+            number,
+            canonical_url,
+            diff_url,
+        });
+    }
+
+    // 3. Gitee: /<owner>/<repo>/pulls/<N>[/files|/commits|.diff]
+    if segs[2] == "pulls" {
+        validate_pr_repo_segment(segs[0])?;
+        validate_pr_repo_segment(segs[1])?;
+        let number = parse_pr_number_segment(segs[3])?;
+        let repository = format!("{}/{}", segs[0], segs[1]);
+        let canonical_url = format!("https://{authority}/{repository}/pulls/{number}");
+        let diff_url = format!("{canonical_url}.diff");
+        return Ok(PrDiffUrlTarget {
+            provider: "gitee".to_string(),
+            host,
+            repository,
+            number,
+            canonical_url,
+            diff_url,
+        });
+    }
+
+    // 4. Legacy GitLab URL without `/-/`: /<group>/<repo>/merge_requests/<N>
+    if let Some(mr_idx) = segs.iter().position(|&s| s == "merge_requests") {
+        if mr_idx >= 2 && segs.len() > mr_idx + 1 {
+            let repo_segs = &segs[..mr_idx];
+            for seg in repo_segs {
+                validate_pr_repo_segment(seg)?;
+            }
+            let number = parse_pr_number_segment(segs[mr_idx + 1])?;
+            let repository = repo_segs.join("/");
+            let canonical_url =
+                format!("https://{authority}/{repository}/-/merge_requests/{number}");
+            let diff_url = format!("{canonical_url}.diff");
+            return Ok(PrDiffUrlTarget {
+                provider: "gitlab".to_string(),
+                host,
+                repository,
+                number,
+                canonical_url,
+                diff_url,
+            });
+        }
+    }
+
+    Err(CoreError::InvalidInput(
+        "无法识别的 PR/MR 链接（仅支持 GitHub /pull/N、GitLab /-/merge_requests/N、Gitee /pulls/N）/ Unrecognized PR/MR URL"
+            .to_string(),
+    ))
+}
+
+fn verify_dns_resolves_public_ips(host: &str, port: u16) -> CoreResult<()> {
+    let addrs = (host, port).to_socket_addrs().map_err(|e| {
+        CoreError::Internal(format!(
+            "解析主机地址失败 ({host}) / Failed to resolve host ({host}): {e}"
+        ))
+    })?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_forbidden_pr_ip(addr.ip()) {
+            return Err(CoreError::PermissionDenied(format!(
+                "安全拦截：目标域名解析到内网、回环或元数据 IP ({}) / Blocked DNS resolution to private or loopback IP",
+                addr.ip()
+            )));
+        }
+    }
+    if !saw_any {
+        return Err(CoreError::Internal(format!(
+            "主机未能解析到任何 IP 地址 / Host resolved to no IP addresses: {host}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn count_unified_diff_files(diff_text: &str) -> usize {
+    let git_headers = diff_text
+        .lines()
+        .filter(|line| line.starts_with("diff --git "))
+        .count();
+    if git_headers > 0 {
+        return git_headers;
+    }
+    diff_text
+        .lines()
+        .filter(|line| line.starts_with("+++ "))
+        .count()
+}
+
+fn fetch_bounded_diff_with_agent(
+    agent: &ureq::Agent,
+    target: PrDiffUrlTarget,
+    initial_url: &str,
+    auth_token: Option<&str>,
+    enforce_https_and_dns: bool,
+) -> CoreResult<PrDiffPatchResult> {
+    let clean_token = match auth_token {
+        Some(tok) => {
+            let trimmed = tok.trim();
+            if trimmed.chars().any(char::is_control) {
+                return Err(CoreError::InvalidInput(
+                    "访问令牌包含非法控制字符 / Auth token contains control characters".to_string(),
+                ));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let mut current_url = initial_url.to_string();
+    let mut current_host = target.host.clone();
+
+    for hop in 0..=MAX_PR_REDIRECT_HOPS {
+        if enforce_https_and_dns {
+            let (_, host, port, _) = parse_https_url_host_port_path(&current_url)?;
+            verify_dns_resolves_public_ips(&host, port)?;
+            current_host = host;
+        }
+
+        let mut req = agent.get(&current_url).set("Accept", "text/plain, text/x-diff, */*");
+        // Only attach credentials to the originally requested host (never leak across redirects).
+        if current_host.eq_ignore_ascii_case(&target.host) {
+            if let Some(ref tok) = clean_token {
+                if target.provider == "gitlab" && tok.starts_with("glpat-") {
+                    req = req.set("PRIVATE-TOKEN", tok);
+                } else {
+                    req = req.set("Authorization", &format!("Bearer {tok}"));
+                }
+            }
+        }
+
+        match req.call() {
+            Ok(resp) => {
+                let status = resp.status();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if hop >= MAX_PR_REDIRECT_HOPS {
+                        return Err(CoreError::Internal(
+                            "PR/MR 补丁下载重定向次数过多 / Too many redirects fetching PR/MR diff"
+                                .to_string(),
+                        ));
+                    }
+                    let location = resp
+                        .header("Location")
+                        .ok_or_else(|| {
+                            CoreError::Internal(
+                                "重定向响应缺少 Location 头 / Redirect missing Location header"
+                                    .to_string(),
+                            )
+                        })?
+                        .trim()
+                        .to_string();
+                    if enforce_https_and_dns {
+                        let _ = parse_https_url_host_port_path(&location)?;
+                    }
+                    current_url = location;
+                    continue;
+                }
+
+                let mut buf = Vec::new();
+                resp.into_reader()
+                    .take(MAX_PR_DIFF_BYTES.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        CoreError::Internal(format!(
+                            "读取 PR/MR 差异内容失败 / Failed to read PR/MR diff body: {e}"
+                        ))
+                    })?;
+                if buf.len() as u64 > MAX_PR_DIFF_BYTES {
+                    return Err(CoreError::FileTooLarge(
+                        "PR/MR 差异补丁超过 16 MiB 安全上限 / PR/MR diff exceeds 16 MiB limit"
+                            .to_string(),
+                    ));
+                }
+                let diff_text = String::from_utf8_lossy(&buf).into_owned();
+                let byte_len = buf.len();
+                let file_count = count_unified_diff_files(&diff_text);
+                return Ok(PrDiffPatchResult {
+                    target,
+                    diff_text,
+                    byte_len,
+                    file_count,
+                });
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(CoreError::Internal(format!(
+                    "拉取 PR/MR 差异失败（HTTP {code}）/ Failed to fetch PR/MR diff (HTTP {code})"
+                )));
+            }
+            Err(err) => {
+                let safe_err = scrub_git_credentials(&err.to_string());
+                return Err(CoreError::Internal(format!(
+                    "拉取 PR/MR 差异失败 / Failed to fetch PR/MR diff: {safe_err}"
+                )));
+            }
+        }
+    }
+
+    Err(CoreError::Internal(
+        "PR/MR 补丁下载重定向次数过多 / Too many redirects fetching PR/MR diff".to_string(),
+    ))
+}
+
+/// Fetches a unified diff patch directly from a GitHub, GitLab, or Gitee PR/MR URL.
+/// Enforces HTTPS-only SSRF validation (blocking private, loopback, link-local, and cloud
+/// metadata IPs at both URL and DNS resolution layers) and a strict 16 MiB payload cap.
+pub fn fetch_pr_diff_patch(
+    raw_url: &str,
+    auth_token: Option<&str>,
+) -> CoreResult<PrDiffPatchResult> {
+    let target = parse_pr_diff_url(raw_url)?;
+    let initial_url = target.diff_url.clone();
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .user_agent("ClearDiff-Git/1.12")
+        .build();
+    fetch_bounded_diff_with_agent(&agent, target, &initial_url, auth_token, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1533,5 +2533,95 @@ mod tests {
                 "expected remote rejection for {bad_remote:?}"
             );
         }
+    }
+
+    #[test]
+    fn pr_diff_fetch_enforces_size_cap_and_counts_files_over_mock_http() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let sample_diff = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/src/b.rs b/src/b.rs\n",
+            "--- a/src/b.rs\n",
+            "+++ b/src/b.rs\n",
+            "@@ -1 +1 @@\n",
+            "-x\n",
+            "+y\n",
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sample_owned = sample_diff.to_string();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let mut sock = stream;
+                if first.contains("/huge.diff") {
+                    let oversized = vec![b'a'; (MAX_PR_DIFF_BYTES as usize) + 64];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        oversized.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&oversized);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sample_owned.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(sample_owned.as_bytes());
+                }
+            }
+        });
+
+        let target = PrDiffUrlTarget {
+            provider: "github".into(),
+            host: "127.0.0.1".into(),
+            repository: "example-org/example-repo".into(),
+            number: 7,
+            canonical_url: "https://github.com/example-org/example-repo/pull/7".into(),
+            diff_url: format!("http://{addr}/pr.diff"),
+        };
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+
+        let ok = fetch_bounded_diff_with_agent(
+            &agent,
+            target.clone(),
+            &format!("http://{addr}/pr.diff"),
+            Some("test-token"),
+            false,
+        )
+        .expect("fetch mock diff");
+        assert_eq!(ok.file_count, 2);
+        assert_eq!(ok.byte_len, sample_diff.len());
+        assert!(ok.diff_text.contains("+new"));
+
+        // >16 MiB payload must return FileTooLarge
+        let too_big = fetch_bounded_diff_with_agent(
+            &agent,
+            target,
+            &format!("http://{addr}/huge.diff"),
+            None,
+            false,
+        );
+        assert!(matches!(too_big, Err(CoreError::FileTooLarge(_))));
     }
 }

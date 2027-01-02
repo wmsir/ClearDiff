@@ -1,8 +1,8 @@
 {
   "name": "cleardiff-vscode",
   "displayName": "ClearDiff — File & Folder Compare",
-  "description": "Compare files, folders, clipboard text, and Git HEAD versions side-by-side in ClearDiff directly from VS Code.",
-  "version": "1.6.3",
+  "description": "Compare files, folders, clipboard text, Git HEAD versions, and resolve 3-way Git merge conflicts in ClearDiff directly from VS Code.",
+  "version": "1.12.0",
   "publisher": "fwpt",
   "license": "MIT",
   "homepage": "https://fwpt.cn/cleardiff.html",
@@ -33,6 +33,7 @@
     "onCommand:cleardiff.compareWithActiveEditor",
     "onCommand:cleardiff.compareWithClipboard",
     "onCommand:cleardiff.compareWithGitHead",
+    "onCommand:cleardiff.mergeConflict3Way",
     "onCommand:cleardiff.openSettings"
   ],
   "contributes": {
@@ -68,6 +69,11 @@
         "category": "ClearDiff"
       },
       {
+        "command": "cleardiff.mergeConflict3Way",
+        "title": "3-Way Merge Git Conflict",
+        "category": "ClearDiff"
+      },
+      {
         "command": "cleardiff.openSettings",
         "title": "Open Settings",
         "category": "ClearDiff"
@@ -99,6 +105,11 @@
           "command": "cleardiff.compareWithGitHead",
           "group": "cleardiff@5",
           "when": "resourceScheme == file && !explorerResourceIsFolder"
+        },
+        {
+          "command": "cleardiff.mergeConflict3Way",
+          "group": "cleardiff@6",
+          "when": "resourceScheme == file && !explorerResourceIsFolder"
         }
       ],
       "editor/context": [
@@ -120,6 +131,11 @@
         {
           "command": "cleardiff.compareWithGitHead",
           "group": "cleardiff@4",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.mergeConflict3Way",
+          "group": "cleardiff@5",
           "when": "resourceScheme == file"
         }
       ],
@@ -143,6 +159,18 @@
           "command": "cleardiff.compareWithGitHead",
           "group": "cleardiff@4",
           "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.mergeConflict3Way",
+          "group": "cleardiff@5",
+          "when": "resourceScheme == file"
+        }
+      ],
+      "scm/resourceState/context": [
+        {
+          "command": "cleardiff.mergeConflict3Way",
+          "group": "cleardiff@1",
+          "when": "scmProvider == git"
         }
       ]
     },

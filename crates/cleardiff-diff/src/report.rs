@@ -1,9 +1,510 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 use crate::merge::{MergeHunkKind, MergeResolution, ThreeWayMergeResult};
 use crate::text::{DiffRowKind, InlineSpan, TextDiffResult};
+
+/// A review comment anchored to a side (`"left"`, `"right"`, or `"both"`) and 1-based line
+/// number for embedding into exported HTML and Document Redline reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportReviewComment {
+    pub id: String,
+    pub side: String,
+    pub line_no: usize,
+    pub author: String,
+    pub body: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommentSide {
+    Left,
+    Right,
+    Both,
+}
+
+fn parse_comment_side(raw: &str) -> CommentSide {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" | "l" | "orig" | "original" => CommentSide::Left,
+        "right" | "r" | "rev" | "revised" => CommentSide::Right,
+        _ => CommentSide::Both,
+    }
+}
+
+fn is_comment_resolved(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "resolved" | "closed" | "approved" | "done"
+    )
+}
+
+struct ReviewCommentLabels {
+    heading: &'static str,
+    total: &'static str,
+    open: &'static str,
+    resolved: &'static str,
+    col_id: &'static str,
+    col_location: &'static str,
+    col_status: &'static str,
+    col_author: &'static str,
+    col_comment: &'static str,
+    col_created: &'static str,
+    both_sides: &'static str,
+}
+
+impl ReviewCommentLabels {
+    fn for_locale(locale: &str) -> Self {
+        match cleardiff_core::resolve_report_locale(locale) {
+            "zh-CN" => Self {
+                heading: "审阅批注签核汇总",
+                total: "批注总数",
+                open: "待处理",
+                resolved: "已解决",
+                col_id: "编号",
+                col_location: "位置",
+                col_status: "状态",
+                col_author: "审阅人",
+                col_comment: "批注内容",
+                col_created: "时间",
+                both_sides: "双侧",
+            },
+            "zh-TW" => Self {
+                heading: "審閱批註簽核彙總",
+                total: "批註總數",
+                open: "待處理",
+                resolved: "已解決",
+                col_id: "編號",
+                col_location: "位置",
+                col_status: "狀態",
+                col_author: "審閱人",
+                col_comment: "批註內容",
+                col_created: "時間",
+                both_sides: "雙側",
+            },
+            "de-DE" => Self {
+                heading: "Prüfkommentare & Freigabe",
+                total: "Gesamt",
+                open: "Offen",
+                resolved: "Erledigt",
+                col_id: "ID",
+                col_location: "Position",
+                col_status: "Status",
+                col_author: "Autor",
+                col_comment: "Kommentar",
+                col_created: "Erstellt",
+                both_sides: "Beide",
+            },
+            "ja-JP" => Self {
+                heading: "レビューコメント承認サマリー",
+                total: "合計",
+                open: "未解決",
+                resolved: "解決済み",
+                col_id: "ID",
+                col_location: "位置",
+                col_status: "状態",
+                col_author: "作成者",
+                col_comment: "コメント",
+                col_created: "日時",
+                both_sides: "両方",
+            },
+            "hi-IN" => Self {
+                heading: "समीक्षा टिप्पणी स्वीकृति सारांश",
+                total: "कुल",
+                open: "खुला",
+                resolved: "सुलझाया गया",
+                col_id: "आईडी",
+                col_location: "स्थान",
+                col_status: "स्थिति",
+                col_author: "लेखक",
+                col_comment: "टिप्पणी",
+                col_created: "समय",
+                both_sides: "दोनों",
+            },
+            "fr-FR" => Self {
+                heading: "Synthèse des commentaires de révision",
+                total: "Total",
+                open: "Ouvert",
+                resolved: "Résolu",
+                col_id: "ID",
+                col_location: "Emplacement",
+                col_status: "Statut",
+                col_author: "Auteur",
+                col_comment: "Commentaire",
+                col_created: "Date",
+                both_sides: "Deux côtés",
+            },
+            "ru-RU" => Self {
+                heading: "Сводка замечаний проверки",
+                total: "Всего",
+                open: "Открыто",
+                resolved: "Решено",
+                col_id: "ID",
+                col_location: "Позиция",
+                col_status: "Статус",
+                col_author: "Автор",
+                col_comment: "Комментарий",
+                col_created: "Дата",
+                both_sides: "Обе стороны",
+            },
+            "it-IT" => Self {
+                heading: "Riepilogo commenti di revisione",
+                total: "Totale",
+                open: "Aperto",
+                resolved: "Risolto",
+                col_id: "ID",
+                col_location: "Posizione",
+                col_status: "Stato",
+                col_author: "Autore",
+                col_comment: "Commento",
+                col_created: "Data",
+                both_sides: "Entrambi",
+            },
+            "pt-BR" => Self {
+                heading: "Resumo de aprovação dos comentários",
+                total: "Total",
+                open: "Aberto",
+                resolved: "Resolvido",
+                col_id: "ID",
+                col_location: "Local",
+                col_status: "Status",
+                col_author: "Autor",
+                col_comment: "Comentário",
+                col_created: "Data",
+                both_sides: "Ambos",
+            },
+            "ko-KR" => Self {
+                heading: "검토 의견 승인 요약",
+                total: "전체",
+                open: "미해결",
+                resolved: "해결됨",
+                col_id: "ID",
+                col_location: "위치",
+                col_status: "상태",
+                col_author: "작성자",
+                col_comment: "의견",
+                col_created: "작성 시각",
+                both_sides: "양쪽",
+            },
+            "es-ES" => Self {
+                heading: "Resumen de aprobación de comentarios",
+                total: "Total",
+                open: "Abierto",
+                resolved: "Resuelto",
+                col_id: "ID",
+                col_location: "Ubicación",
+                col_status: "Estado",
+                col_author: "Autor",
+                col_comment: "Comentario",
+                col_created: "Fecha",
+                both_sides: "Ambos",
+            },
+            "tr-TR" => Self {
+                heading: "İnceleme Yorumları Onay Özeti",
+                total: "Toplam",
+                open: "Açık",
+                resolved: "Çözüldü",
+                col_id: "ID",
+                col_location: "Konum",
+                col_status: "Durum",
+                col_author: "Yazar",
+                col_comment: "Yorum",
+                col_created: "Tarih",
+                both_sides: "Her ikisi",
+            },
+            "id-ID" => Self {
+                heading: "Ringkasan Persetujuan Komentar Tinjauan",
+                total: "Total",
+                open: "Terbuka",
+                resolved: "Selesai",
+                col_id: "ID",
+                col_location: "Lokasi",
+                col_status: "Status",
+                col_author: "Penulis",
+                col_comment: "Komentar",
+                col_created: "Waktu",
+                both_sides: "Keduanya",
+            },
+            "nl-NL" => Self {
+                heading: "Overzicht beoordelingsopmerkingen",
+                total: "Totaal",
+                open: "Open",
+                resolved: "Opgelost",
+                col_id: "ID",
+                col_location: "Locatie",
+                col_status: "Status",
+                col_author: "Auteur",
+                col_comment: "Opmerking",
+                col_created: "Datum",
+                both_sides: "Beide",
+            },
+            "ar-SA" => Self {
+                heading: "ملخص اعتماد ملاحظات المراجعة",
+                total: "الإجمالي",
+                open: "مفتوح",
+                resolved: "تم الحل",
+                col_id: "المعرّف",
+                col_location: "الموضع",
+                col_status: "الحالة",
+                col_author: "المراجع",
+                col_comment: "الملاحظة",
+                col_created: "التاريخ",
+                both_sides: "الجانبان",
+            },
+            "vi-VN" => Self {
+                heading: "Tổng hợp phê duyệt nhận xét rà soát",
+                total: "Tổng số",
+                open: "Đang mở",
+                resolved: "Đã giải quyết",
+                col_id: "ID",
+                col_location: "Vị trí",
+                col_status: "Trạng thái",
+                col_author: "Người nhận xét",
+                col_comment: "Nội dung",
+                col_created: "Thời gian",
+                both_sides: "Hai bên",
+            },
+            "bn-BD" => Self {
+                heading: "পর্যালোচনা মন্তব্য অনুমোদন সারসংক্ষেপ",
+                total: "মোট",
+                open: "খোলা",
+                resolved: "সমাধানকৃত",
+                col_id: "আইডি",
+                col_location: "অবস্থান",
+                col_status: "অবস্থা",
+                col_author: "লেখক",
+                col_comment: "মন্তব্য",
+                col_created: "সময়",
+                both_sides: "উভয়",
+            },
+            _ => Self {
+                heading: "Review Comments Sign-Off",
+                total: "Total",
+                open: "Open",
+                resolved: "Resolved",
+                col_id: "ID",
+                col_location: "Location",
+                col_status: "Status",
+                col_author: "Author",
+                col_comment: "Comment",
+                col_created: "Created",
+                both_sides: "Both",
+            },
+        }
+    }
+}
+
+struct ReviewCommentIndex {
+    left: HashMap<usize, Vec<usize>>,
+    right: HashMap<usize, Vec<usize>>,
+    both: HashMap<usize, Vec<usize>>,
+}
+
+impl ReviewCommentIndex {
+    fn build(comments: &[ReportReviewComment]) -> Self {
+        let mut idx = Self {
+            left: HashMap::new(),
+            right: HashMap::new(),
+            both: HashMap::new(),
+        };
+        for (i, c) in comments.iter().enumerate() {
+            match parse_comment_side(&c.side) {
+                CommentSide::Left => idx.left.entry(c.line_no).or_default().push(i),
+                CommentSide::Right => idx.right.entry(c.line_no).or_default().push(i),
+                CommentSide::Both => idx.both.entry(c.line_no).or_default().push(i),
+            }
+        }
+        idx
+    }
+
+    fn matching_indices(&self, left_line: Option<usize>, right_line: Option<usize>) -> Vec<usize> {
+        let mut found = Vec::new();
+        if let Some(l) = left_line {
+            if let Some(v) = self.left.get(&l) {
+                found.extend_from_slice(v);
+            }
+            if let Some(v) = self.both.get(&l) {
+                found.extend_from_slice(v);
+            }
+        }
+        if let Some(r) = right_line {
+            if let Some(v) = self.right.get(&r) {
+                found.extend_from_slice(v);
+            }
+            if let Some(v) = self.both.get(&r) {
+                found.extend_from_slice(v);
+            }
+        }
+        if found.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
+        found
+    }
+}
+
+fn format_comment_location(
+    comment: &ReportReviewComment,
+    lbl: &cleardiff_core::ReportLabels,
+    clbl: &ReviewCommentLabels,
+) -> String {
+    let side_label = match parse_comment_side(&comment.side) {
+        CommentSide::Left => lbl.left,
+        CommentSide::Right => lbl.right,
+        CommentSide::Both => clbl.both_sides,
+    };
+    format!("{} #{}", escape_html(side_label), comment.line_no)
+}
+
+fn format_comment_status_badge(
+    comment: &ReportReviewComment,
+    clbl: &ReviewCommentLabels,
+) -> (&'static str, String) {
+    let resolved = is_comment_resolved(&comment.status);
+    let cls = if resolved { "rc-resolved" } else { "rc-open" };
+    let trimmed = comment.status.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let label = if resolved {
+        if lower == "resolved" || lower.is_empty() {
+            escape_html(clbl.resolved)
+        } else {
+            format!("{} ({})", escape_html(clbl.resolved), escape_html(trimmed))
+        }
+    } else if lower == "open" || lower.is_empty() {
+        escape_html(clbl.open)
+    } else {
+        format!("{} ({})", escape_html(clbl.open), escape_html(trimmed))
+    };
+    (cls, label)
+}
+
+fn render_inline_comment_cards(
+    indices: &[usize],
+    comments: &[ReportReviewComment],
+    attached: &mut [bool],
+    lbl: &cleardiff_core::ReportLabels,
+    clbl: &ReviewCommentLabels,
+    card_class: &str,
+) -> String {
+    let mut html = String::new();
+    for &idx in indices {
+        let c = &comments[idx];
+        let anchor_attr = if !attached[idx] {
+            attached[idx] = true;
+            format!(" id=\"rc-inline-{idx}\"")
+        } else {
+            String::new()
+        };
+        let (st_cls, st_label) = format_comment_status_badge(c, clbl);
+        let loc_html = format_comment_location(c, lbl, clbl);
+        let safe_id = escape_html(&c.id);
+        let safe_author = escape_html(&c.author);
+        let safe_time = escape_html(&c.created_at);
+        let safe_body = escape_html(&c.body);
+        html.push_str(&format!(
+            "<div class=\"{card_class} {st_cls}\"{anchor_attr}>\
+               <div class=\"rc-card-head\">\
+                 <span class=\"rc-badge {st_cls}\">{st_label}</span>\
+                 <span class=\"rc-loc\">{loc_html}</span>\
+                 <strong class=\"rc-author\">{safe_author}</strong>\
+                 <span class=\"rc-id\">#{safe_id}</span>\
+                 <span class=\"rc-time\">{safe_time}</span>\
+               </div>\
+               <div class=\"rc-card-body\">{safe_body}</div>\
+             </div>"
+        ));
+    }
+    html
+}
+
+fn render_review_summary_section(
+    comments: &[ReportReviewComment],
+    attached: &[bool],
+    lbl: &cleardiff_core::ReportLabels,
+    clbl: &ReviewCommentLabels,
+    section_class: &str,
+) -> String {
+    if comments.is_empty() {
+        return String::new();
+    }
+    let resolved_count = comments
+        .iter()
+        .filter(|c| is_comment_resolved(&c.status))
+        .count();
+    let open_count = comments.len() - resolved_count;
+
+    let mut rows = String::with_capacity(comments.len() * 200);
+    for (idx, c) in comments.iter().enumerate() {
+        let (st_cls, st_label) = format_comment_status_badge(c, clbl);
+        let loc_text = format_comment_location(c, lbl, clbl);
+        let loc_cell = if attached.get(idx).copied().unwrap_or(false) {
+            format!("<a class=\"rc-jump\" href=\"#rc-inline-{idx}\">{loc_text}</a>")
+        } else {
+            loc_text
+        };
+        let safe_id = escape_html(&c.id);
+        let safe_author = escape_html(&c.author);
+        let safe_body = escape_html(&c.body);
+        let safe_time = escape_html(&c.created_at);
+        rows.push_str(&format!(
+            "        <tr>\
+               <td class=\"rc-col-id\">{safe_id}</td>\
+               <td class=\"rc-col-loc\">{loc_cell}</td>\
+               <td class=\"rc-col-st\"><span class=\"rc-badge {st_cls}\">{st_label}</span></td>\
+               <td class=\"rc-col-author\">{safe_author}</td>\
+               <td class=\"rc-col-body\">{safe_body}</td>\
+               <td class=\"rc-col-time\">{safe_time}</td>\
+             </tr>\n"
+        ));
+    }
+
+    format!(
+        r#"<section class="{section_class}" aria-label="{heading}">
+  <div class="rc-summary-head">
+    <h2>{heading}</h2>
+    <div class="rc-summary-pills">
+      <span class="rc-pill rc-pill-total">{total_lbl}: {total}</span>
+      <span class="rc-pill rc-open">{open_lbl}: {open_count}</span>
+      <span class="rc-pill rc-resolved">{resolved_lbl}: {resolved_count}</span>
+    </div>
+  </div>
+  <table class="rc-summary-table">
+    <thead>
+      <tr>
+        <th>{col_id}</th>
+        <th>{col_loc}</th>
+        <th>{col_st}</th>
+        <th>{col_author}</th>
+        <th>{col_comment}</th>
+        <th>{col_created}</th>
+      </tr>
+    </thead>
+    <tbody>
+{rows}    </tbody>
+  </table>
+</section>
+"#,
+        section_class = section_class,
+        heading = escape_html(clbl.heading),
+        total_lbl = escape_html(clbl.total),
+        total = comments.len(),
+        open_lbl = escape_html(clbl.open),
+        open_count = open_count,
+        resolved_lbl = escape_html(clbl.resolved),
+        resolved_count = resolved_count,
+        col_id = escape_html(clbl.col_id),
+        col_loc = escape_html(clbl.col_location),
+        col_st = escape_html(clbl.col_status),
+        col_author = escape_html(clbl.col_author),
+        col_comment = escape_html(clbl.col_comment),
+        col_created = escape_html(clbl.col_created),
+        rows = rows,
+    )
+}
 
 pub fn export_unified_patch(
     left_label: &str,
@@ -73,8 +574,36 @@ pub fn export_text_diff_html_localized(
     result: &TextDiffResult,
     locale: &str,
 ) -> String {
+    export_text_diff_html_inner(title, left_label, right_label, result, &[], locale)
+}
+
+/// Exports a localized standalone HTML text diff report with inline review comment cards
+/// embedded beneath matching lines and a top review sign-off summary table.
+pub fn export_text_diff_html_with_comments(
+    left_title: &str,
+    right_title: &str,
+    diff: &TextDiffResult,
+    comments: &[ReportReviewComment],
+    locale: &str,
+) -> String {
+    let title = format!("{left_title} → {right_title}");
+    export_text_diff_html_inner(&title, left_title, right_title, diff, comments, locale)
+}
+
+fn export_text_diff_html_inner(
+    title: &str,
+    left_label: &str,
+    right_label: &str,
+    result: &TextDiffResult,
+    comments: &[ReportReviewComment],
+    locale: &str,
+) -> String {
     let lbl = cleardiff_core::ReportLabels::for_locale(locale);
-    let mut rows_html = String::with_capacity(result.rows.len() * 140);
+    let clbl = ReviewCommentLabels::for_locale(locale);
+    let comment_index = (!comments.is_empty()).then(|| ReviewCommentIndex::build(comments));
+    let mut attached = vec![false; comments.len()];
+
+    let mut rows_html = String::with_capacity(result.rows.len() * 140 + comments.len() * 200);
     for row in &result.rows {
         let (l_cls, r_cls) = match row.kind {
             DiffRowKind::Equal => ("eq", "eq"),
@@ -121,7 +650,76 @@ pub fn export_text_diff_html_localized(
             "<tr><td class=\"ln\">{l_no}</td><td class=\"code {l_cls}\"><pre>{l_html}</pre></td>\
              <td class=\"ln\">{r_no}</td><td class=\"code {r_cls}\"><pre>{r_html}</pre></td></tr>\n"
         ));
+
+        if let Some(ref cidx) = comment_index {
+            let matched = cidx.matching_indices(row.left_line_no, row.right_line_no);
+            if !matched.is_empty() {
+                let cards = render_inline_comment_cards(
+                    &matched,
+                    comments,
+                    &mut attached,
+                    &lbl,
+                    &clbl,
+                    "rc-card",
+                );
+                rows_html.push_str(&format!(
+                    "<tr class=\"review-row\"><td colspan=\"4\"><div class=\"rc-thread\">{cards}</div></td></tr>\n"
+                ));
+            }
+        }
     }
+
+    let review_summary_html =
+        render_review_summary_section(comments, &attached, &lbl, &clbl, "rc-summary");
+    let review_meta_html = if comments.is_empty() {
+        String::new()
+    } else {
+        let resolved_count = comments
+            .iter()
+            .filter(|c| is_comment_resolved(&c.status))
+            .count();
+        let open_count = comments.len() - resolved_count;
+        format!(
+            "\n    <span>{}: {} ({}: {}, {}: {})</span>",
+            escape_html(clbl.total),
+            comments.len(),
+            escape_html(clbl.open),
+            open_count,
+            escape_html(clbl.resolved),
+            resolved_count,
+        )
+    };
+    let review_styles = if comments.is_empty() {
+        ""
+    } else {
+        r#"
+  .rc-summary { margin: 14px 20px; padding: 14px 16px; background: #25272b; border: 1px solid #393b40; border-radius: 8px; }
+  .rc-summary-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+  .rc-summary h2 { margin: 0; font-size: 14px; font-weight: 600; color: #f1f5f9; }
+  .rc-summary-pills { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+  .rc-pill { padding: 2px 9px; border-radius: 999px; font-weight: 600; }
+  .rc-pill-total { background: rgba(148, 163, 184, 0.16); color: #e2e8f0; }
+  .rc-pill.rc-open, .rc-badge.rc-open { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+  .rc-pill.rc-resolved, .rc-badge.rc-resolved { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+  .rc-summary-table { width: 100%; border-collapse: collapse; table-layout: auto; font-family: inherit; font-size: 12px; }
+  .rc-summary-table th { background: #1e1f22; color: #cbd5e1; padding: 6px 8px; border-bottom: 1px solid #393b40; text-align: left; }
+  .rc-summary-table td { padding: 6px 8px; border-bottom: 1px solid #313338; vertical-align: top; }
+  .rc-col-id, .rc-col-loc, .rc-col-st, .rc-col-time { white-space: nowrap; }
+  .rc-col-body { white-space: pre-wrap; word-break: break-word; }
+  .rc-jump { color: #60a5fa; text-decoration: none; }
+  .rc-jump:hover { text-decoration: underline; }
+  .rc-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  tr.review-row td { background: #1a1c20; padding: 6px 14px; border-bottom: 1px solid #323438; }
+  .rc-thread { display: flex; flex-direction: column; gap: 6px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; }
+  .rc-card { background: #262930; border: 1px solid #3a3d45; border-inline-start: 3px solid #f59e0b; border-radius: 6px; padding: 8px 10px; }
+  .rc-card.rc-resolved { border-inline-start-color: #10b981; opacity: 0.9; }
+  .rc-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 11.5px; color: #9da1a8; margin-bottom: 4px; }
+  .rc-author { color: #f1f5f9; }
+  .rc-loc { padding: 1px 6px; border-radius: 4px; background: #1e2026; color: #cbd5e1; font-family: ui-monospace, Consolas, monospace; }
+  .rc-id { color: #7e8490; font-family: ui-monospace, Consolas, monospace; }
+  .rc-time { margin-inline-start: auto; color: #8c929d; }
+  .rc-card-body { font-size: 12.5px; line-height: 1.5; color: #e5e7eb; white-space: pre-wrap; word-break: break-word; }"#
+    };
 
     format!(
         r#"<!DOCTYPE html>
@@ -145,7 +743,7 @@ pub fn export_text_diff_html_localized(
   .unimp {{ background: rgba(148, 163, 184, 0.08); color: #9da1a8; }}
   .empty {{ background: repeating-linear-gradient(-45deg, #222428, #222428 6px, #1e1f22 6px, #1e1f22 12px); }}
   mark.hl-l {{ background: rgba(239, 68, 68, 0.42); color: #fff; border-radius: 2px; }}
-  mark.hl-r {{ background: rgba(16, 185, 129, 0.42); color: #fff; border-radius: 2px; }}
+  mark.hl-r {{ background: rgba(16, 185, 129, 0.42); color: #fff; border-radius: 2px; }}{review_styles}
 </style>
 </head>
 <body>
@@ -156,10 +754,10 @@ pub fn export_text_diff_html_localized(
     <span>{chg_lbl}: {chg}</span>
     <span>{lo_lbl}: {lo}</span>
     <span>{ro_lbl}: {ro}</span>
-    <span>{hunks_lbl}: {hunks}</span>
+    <span>{hunks_lbl}: {hunks}</span>{review_meta_html}
   </div>
 </header>
-<table>
+{review_summary_html}<table>
   <thead>
     <tr><th style="width:52px">#</th><th>{left}</th><th style="width:52px">#</th><th>{right}</th></tr>
   </thead>
@@ -185,6 +783,9 @@ pub fn export_text_diff_html_localized(
         lo = result.stats.left_only_lines,
         ro = result.stats.right_only_lines,
         hunks = result.stats.total_hunks,
+        review_styles = review_styles,
+        review_meta_html = review_meta_html,
+        review_summary_html = review_summary_html,
         rows = rows_html,
     )
 }
@@ -215,6 +816,7 @@ pub fn export_three_way_merge_html_localized(
             (MergeHunkKind::Equal, _) => lbl.same,
             (MergeHunkKind::LeftChanged, _) => "Left → Merged",
             (MergeHunkKind::RightChanged, _) => "Right → Merged",
+            (MergeHunkKind::BothSame, _) if h.word_auto_merged => "Auto-Merged (Word-Level)",
             (MergeHunkKind::BothSame, _) => "Both Identical",
             (MergeHunkKind::Conflict, MergeResolution::Unresolved) => "Conflict (Unresolved)",
             (MergeHunkKind::Conflict, MergeResolution::TakeLeft) => "Conflict → Left",
@@ -600,10 +1202,25 @@ pub fn export_document_redline_html_localized(
     diff: &TextDiffResult,
     locale: &str,
 ) -> String {
+    export_document_redline_html_with_comments(left_title, right_title, diff, &[], locale)
+}
+
+/// Exports a self-contained, print-friendly legal/document inline redline HTML report with
+/// inline review annotation cards embedded under matching lines and a top sign-off summary table.
+pub fn export_document_redline_html_with_comments(
+    left_title: &str,
+    right_title: &str,
+    diff: &TextDiffResult,
+    comments: &[ReportReviewComment],
+    locale: &str,
+) -> String {
     let lbl = cleardiff_core::ReportLabels::for_locale(locale);
     let rl = RedlineLabels::for_locale(locale);
+    let clbl = ReviewCommentLabels::for_locale(locale);
+    let comment_index = (!comments.is_empty()).then(|| ReviewCommentIndex::build(comments));
+    let mut attached = vec![false; comments.len()];
 
-    let mut body_html = String::with_capacity(diff.rows.len() * 160 + 256);
+    let mut body_html = String::with_capacity(diff.rows.len() * 160 + comments.len() * 200 + 256);
     let inline_deadline = Instant::now() + REDLINE_INLINE_BUDGET;
     let mut inline_lines_used = 0usize;
 
@@ -710,8 +1327,164 @@ pub fn export_document_redline_html_localized(
                     ));
                 }
             }
+
+            if let Some(ref cidx) = comment_index {
+                let matched = cidx.matching_indices(row.left_line_no, row.right_line_no);
+                if !matched.is_empty() {
+                    let cards = render_inline_comment_cards(
+                        &matched,
+                        comments,
+                        &mut attached,
+                        &lbl,
+                        &clbl,
+                        "rl-review-card",
+                    );
+                    body_html.push_str(&format!(
+                        "    <aside class=\"rl-review-thread\" aria-label=\"{}\">{cards}</aside>\n",
+                        escape_html(clbl.heading)
+                    ));
+                }
+            }
         }
     }
+
+    let review_summary_html = if comments.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n  {}",
+            render_review_summary_section(comments, &attached, &lbl, &clbl, "rl-review-summary")
+        )
+    };
+    let review_styles = if comments.is_empty() {
+        ""
+    } else {
+        r#"
+  .rl-review-summary {
+    margin: 0;
+    padding: 16px 30px 18px;
+    border-bottom: 1px solid var(--border-hairline);
+    background: #fcfdff;
+  }
+  .rc-summary-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .rl-review-summary h2 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--ink-primary);
+  }
+  .rc-summary-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .rc-pill {
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .rc-pill-total {
+    background: #f1f5f9;
+    color: #334155;
+  }
+  .rc-pill.rc-open, .rc-badge.rc-open {
+    background: #fef3c7;
+    color: #92400e;
+  }
+  .rc-pill.rc-resolved, .rc-badge.rc-resolved {
+    background: #d1fae5;
+    color: #065f46;
+  }
+  .rc-summary-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .rc-summary-table th {
+    background: #f8fafc;
+    color: var(--ink-muted);
+    font-weight: 600;
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .rc-summary-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid #eef2f6;
+    vertical-align: top;
+  }
+  .rc-col-id, .rc-col-loc, .rc-col-st, .rc-col-time { white-space: nowrap; }
+  .rc-col-body { white-space: pre-wrap; word-break: break-word; }
+  .rc-jump { color: #2563eb; text-decoration: none; font-weight: 600; }
+  .rc-jump:hover { text-decoration: underline; }
+  .rc-badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .rl-review-thread {
+    margin: 4px 0 8px 72px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .rl-review-card {
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-inline-start: 3px solid #d97706;
+    border-radius: 6px;
+    padding: 8px 12px;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .rl-review-card.rc-resolved {
+    background: #f0fdf4;
+    border-color: #bbf7d0;
+    border-inline-start-color: #059669;
+  }
+  .rc-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    margin-bottom: 4px;
+  }
+  .rc-author { color: var(--ink-primary); }
+  .rc-loc {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.05);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .rc-id {
+    color: var(--ink-subtle);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .rc-time {
+    margin-inline-start: auto;
+    color: var(--ink-subtle);
+  }
+  .rc-card-body {
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--ink-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }"#
+    };
 
     let safe_left_title = escape_html(left_title);
     let safe_right_title = escape_html(right_title);
@@ -981,7 +1754,7 @@ pub fn export_document_redline_html_localized(
     ins.rl-ins-inline {{
       text-decoration: underline !important;
     }}
-  }}
+  }}{review_styles}
 </style>
 </head>
 <body>
@@ -1022,7 +1795,7 @@ pub fn export_document_redline_html_localized(
       <span class="rl-legend-item">± {modified_lbl}</span>
       <span class="rl-legend-item">· {unimp_lbl}</span>
     </div>
-  </header>
+  </header>{review_summary_html}
   <main class="rl-body">
 {body}  </main>
 </article>
@@ -1048,6 +1821,8 @@ pub fn export_document_redline_html_localized(
         unimportant = diff.stats.unimportant_lines,
         same_lbl = escape_html(lbl.same),
         same = diff.stats.same_lines,
+        review_styles = review_styles,
+        review_summary_html = review_summary_html,
         body = body_html,
     )
 }
@@ -1265,5 +2040,197 @@ mod tests {
         let fallback = export_document_redline_html_localized("a", "b", &diff, "zz-UNKNOWN");
         assert!(fallback.contains("<html lang=\"en\" dir=\"ltr\">"));
         assert!(fallback.contains("ClearDiff Document Redline Report"));
+    }
+
+    #[test]
+    fn text_diff_and_redline_html_embed_inline_review_comments_and_signoff_summary() {
+        let left = "Clause 1: Scope\nClause 2: Fee is $1,000\nClause 3: Legacy";
+        let right = "Clause 1: Scope\nClause 2: Fee is $1,500\nClause 3: Modern\nClause 4: Extra";
+        let diff = diff_texts(left, right, &TextDiffOptions::default());
+
+        let comments = vec![
+            ReportReviewComment {
+                id: "C-101".into(),
+                side: "right".into(),
+                line_no: 2,
+                author: "Alice".into(),
+                body: "Confirm updated fee schedule.\nSecond detail line.".into(),
+                status: "open".into(),
+                created_at: "2027-01-02 10:00".into(),
+            },
+            ReportReviewComment {
+                id: "C-102".into(),
+                side: "left".into(),
+                line_no: 3,
+                author: "Bob".into(),
+                body: "Legacy wording superseded.".into(),
+                status: "resolved".into(),
+                created_at: "2027-01-02 10:15".into(),
+            },
+            ReportReviewComment {
+                id: "C-103".into(),
+                side: "both".into(),
+                line_no: 1,
+                author: "Carol".into(),
+                body: "Header verified.".into(),
+                status: "resolved".into(),
+                created_at: "2027-01-02 10:30".into(),
+            },
+            ReportReviewComment {
+                id: "C-999".into(),
+                side: "right".into(),
+                line_no: 99,
+                author: "Dave".into(),
+                body: "Unmatched trailing note stays in summary.".into(),
+                status: "open".into(),
+                created_at: "2027-01-02 11:00".into(),
+            },
+        ];
+
+        // 1. Side-by-side HTML diff report with comments
+        let diff_html = export_text_diff_html_with_comments(
+            "contract_v1.txt",
+            "contract_v2.txt",
+            &diff,
+            &comments,
+            "en",
+        );
+        assert!(diff_html.contains("Review Comments Sign-Off"));
+        assert!(diff_html.contains("Total: 4"));
+        assert!(diff_html.contains("Open: 2"));
+        assert!(diff_html.contains("Resolved: 2"));
+        assert!(diff_html.contains("rc-summary-table"));
+        assert!(diff_html.contains("href=\"#rc-inline-0\""));
+        assert!(diff_html.contains("href=\"#rc-inline-1\""));
+        assert!(diff_html.contains("href=\"#rc-inline-2\""));
+        // Unmatched comment C-999 is in summary table but does not emit broken inline link
+        assert!(diff_html.contains("C-999"));
+        assert!(!diff_html.contains("href=\"#rc-inline-3\""));
+        // Inline annotation rows placed under matching lines
+        assert!(diff_html.contains("<tr class=\"review-row\">"));
+        assert!(diff_html.contains("id=\"rc-inline-0\""));
+        assert!(diff_html.contains("Confirm updated fee schedule.\nSecond detail line."));
+        // `both` comment on equal line 1 renders once (deduplicated)
+        assert_eq!(diff_html.matches("id=\"rc-inline-2\"").count(), 1);
+        // Summary table precedes the diff table
+        let summary_pos = diff_html.find("rc-summary-table").expect("summary table");
+        let diff_table_pos = diff_html.find("<thead>\n    <tr><th style=\"width:52px\">").expect("diff table");
+        assert!(summary_pos < diff_table_pos);
+
+        // 2. Document Redline HTML report with comments
+        let redline_html = export_document_redline_html_with_comments(
+            "contract_v1.docx",
+            "contract_v2.docx",
+            &diff,
+            &comments,
+            "zh-CN",
+        );
+        assert!(redline_html.contains("审阅批注签核汇总"));
+        assert!(redline_html.contains("批注总数: 4"));
+        assert!(redline_html.contains("待处理: 2"));
+        assert!(redline_html.contains("已解决: 2"));
+        assert!(redline_html.contains("rl-review-summary"));
+        assert!(redline_html.contains("rl-review-thread"));
+        assert!(redline_html.contains("rl-review-card"));
+        assert!(redline_html.contains("id=\"rc-inline-0\""));
+        assert!(redline_html.contains("Alice"));
+        assert!(redline_html.contains("C-999"));
+        let rl_sum_pos = redline_html.find("rl-review-summary").expect("rl summary");
+        let rl_body_pos = redline_html.find("<main class=\"rl-body\">").expect("rl body");
+        assert!(rl_sum_pos < rl_body_pos);
+
+        // Empty comments produces identical redline output to export_document_redline_html_localized
+        assert_eq!(
+            export_document_redline_html_with_comments("a", "b", &diff, &[], "en"),
+            export_document_redline_html_localized("a", "b", &diff, "en")
+        );
+
+        // Serde camelCase round-trip for ReportReviewComment
+        let json = serde_json::to_string(&comments[0]).expect("serialize comment");
+        assert!(json.contains("\"lineNo\":2"));
+        assert!(json.contains("\"createdAt\":\"2027-01-02 10:00\""));
+        let parsed: ReportReviewComment =
+            serde_json::from_str(&json).expect("deserialize comment");
+        assert_eq!(parsed, comments[0]);
+    }
+
+    #[test]
+    fn review_comment_reports_escape_xss_strictly_and_obey_copy_policy_all_locales() {
+        let diff = diff_texts("line 1", "line 1 updated", &TextDiffOptions::default());
+        let evil_comments = vec![ReportReviewComment {
+            id: "\"><script>alert('id')</script>".into(),
+            side: "right".into(),
+            line_no: 1,
+            author: "<img src=x onerror=\"alert('author')\">".into(),
+            body: "<svg onload=alert('body')>Review & 'quotes' \"ok\"</svg>".into(),
+            status: "<iframe src=javascript:alert('st')>".into(),
+            created_at: "2027<script>alert('t')</script>".into(),
+        }];
+
+        let html_diff = export_text_diff_html_with_comments(
+            "<script>alert('L')</script>",
+            "<script>alert('R')</script>",
+            &diff,
+            &evil_comments,
+            "en",
+        );
+        let html_redline = export_document_redline_html_with_comments(
+            "<script>alert('L')</script>",
+            "<script>alert('R')</script>",
+            &diff,
+            &evil_comments,
+            "en",
+        );
+
+        for out in [&html_diff, &html_redline] {
+            assert!(!out.contains("<script>"));
+            assert!(!out.contains("<img "));
+            assert!(!out.contains("<svg "));
+            assert!(!out.contains("<iframe "));
+            assert!(out.contains("&lt;script&gt;alert(&#39;id&#39;)&lt;/script&gt;"));
+            assert!(out.contains("&lt;img src=x onerror=&quot;alert(&#39;author&#39;)&quot;&gt;"));
+            assert!(out.contains("&lt;svg onload=alert(&#39;body&#39;)&gt;"));
+            assert!(out.contains("&lt;iframe src=javascript:alert(&#39;st&#39;)&gt;"));
+            assert!(out.contains("2027&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;"));
+        }
+
+        // Verify all 17 canonical locales obey FWPT copy policy with embedded review comments
+        let clean_comments = vec![ReportReviewComment {
+            id: "R1".into(),
+            side: "right".into(),
+            line_no: 1,
+            author: "Reviewer".into(),
+            body: "Looks good".into(),
+            status: "resolved".into(),
+            created_at: "2027-01-02".into(),
+        }];
+        let forbidden_terms = [
+            concat!("git", "hub.com"),
+            concat!("tau", "ri"),
+            concat!("ru", "st"),
+            concat!("v", "ue"),
+            concat!("elec", "tron"),
+            concat!("web", "view2"),
+            concat!("beyond ", "compare"),
+            concat!("win", "merge"),
+            concat!("ara", "xis"),
+            concat!("kaleido", "scope"),
+        ];
+        for locale in [
+            "en", "zh-CN", "zh-TW", "de", "ja", "hi", "fr", "ru", "it", "pt", "ko", "es", "tr",
+            "id", "nl", "ar", "vi",
+        ] {
+            let td = export_text_diff_html_with_comments("a.txt", "b.txt", &diff, &clean_comments, locale);
+            let rl = export_document_redline_html_with_comments("a.docx", "b.docx", &diff, &clean_comments, locale);
+            for out in [&td, &rl] {
+                let lower = out.to_ascii_lowercase();
+                for term in forbidden_terms {
+                    assert!(
+                        !lower.contains(term),
+                        "Locale {locale} review report violated copy policy with term: {term}"
+                    );
+                }
+            }
+        }
     }
 }

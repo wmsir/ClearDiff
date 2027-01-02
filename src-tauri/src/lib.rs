@@ -1108,15 +1108,51 @@ pub fn run() {
             commands::compute_hex_checksums_cmd,
             commands::compute_hex_entropy_cmd,
             commands::extract_hex_strings_cmd,
+            commands::export_docx_redline_cmd,
+            commands::export_text_diff_html_with_comments_cmd,
+            commands::export_document_redline_html_with_comments_cmd,
+            commands::compare_office_pages_visual_cmd,
+            commands::replace_in_large_text_cmd,
+            commands::read_large_text_three_way_window_cmd,
+            commands::start_realtime_sync_watch_cmd,
+            commands::stop_realtime_sync_watch_cmd,
+            commands::generate_checksum_manifest_cmd,
+            commands::verify_checksum_manifest_cmd,
+            commands::export_win11_modern_menu_cmd,
+            commands::compare_sqlite_schemas_cmd,
+            commands::evaluate_table_filter_cmd,
+            commands::compute_table_group_by_cmd,
+            commands::compose_three_way_image_merge_cmd,
+            commands::compare_audio_waveforms_cmd,
+            commands::read_hex_three_way_page_cmd,
+            commands::merge_hex_three_way_cmd,
+            commands::export_binary_patch_cmd,
+            commands::apply_binary_patch_cmd,
+            commands::parse_binary_custom_template_cmd,
+            commands::disassemble_hex_slice_cmd,
+            commands::git_commit_amend_cmd,
+            commands::git_list_reflog_cmd,
+            commands::git_list_worktrees_cmd,
+            commands::git_rebase_todo_preview_cmd,
+            commands::git_run_interactive_rebase_cmd,
+            commands::git_abort_rebase_cmd,
+            commands::git_continue_rebase_cmd,
+            commands::fetch_pr_diff_patch_cmd,
+            commands::svn_log_cmd,
+            commands::svn_diff_cmd,
+            commands::svn_blame_cmd,
+            commands::open_detached_session_window_cmd,
+            commands::consume_detached_session_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");
 
     app.run(|app_handle, event| {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = app_handle;
         match event {
             tauri::RunEvent::Exit => {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.stop_all_realtime_watchers();
+                }
                 if !cfg!(feature = "mac-app-store") {
                     shell_integration::cleanup_instance_ipc_file();
                 }

@@ -5,10 +5,17 @@ import { t, tr } from '../../i18n';
 import {
   computeHexChecksums,
   computeHexEntropyProfile,
+  disassembleHexSlice,
   extractAndCompareHexStrings,
+  parseBinaryCustomTemplate,
+  readHexPage,
   writeClipboardText,
 } from '../../api/ipc';
 import type {
+  BinaryFieldNode,
+  BinaryStructureReport,
+  DisasmArch,
+  DisasmInstruction,
   HexChecksumReport,
   HexEntropyBin,
   HexEntropyProfile,
@@ -17,9 +24,32 @@ import type {
 } from '../../api/types';
 import { formatBytes } from '../../utils/format';
 
-type AnalysisTab = 'checksums' | 'entropy' | 'strings';
+type AnalysisTab = 'checksums' | 'entropy' | 'strings' | 'customTemplate' | 'disasm';
 type ChecksumScope = 'full' | 'selection';
 type StringStatusFilter = 'all' | 'diffs' | 'leftOnly' | 'rightOnly';
+
+interface FlatCustomFieldRow {
+  key: string;
+  node: BinaryFieldNode;
+  depth: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+}
+
+const SAMPLE_CUSTOM_TEMPLATE_JSON = JSON.stringify(
+  {
+    name: 'Sample Header Spec',
+    endian: 'le',
+    fields: [
+      { name: 'magic', type: 'ascii', length: 4 },
+      { name: 'version', type: 'u16' },
+      { name: 'flags', type: 'u32' },
+      { name: 'payload', type: 'bytes', length: 16 },
+    ],
+  },
+  null,
+  2,
+);
 
 const props = defineProps<{
   leftPath: string;
@@ -41,14 +71,38 @@ const uid = useId();
 const tabChecksumsId = `${uid}-tab-checksums`;
 const tabEntropyId = `${uid}-tab-entropy`;
 const tabStringsId = `${uid}-tab-strings`;
+const tabCustomTemplateId = `${uid}-tab-custom-template`;
+const tabDisasmId = `${uid}-tab-disasm`;
 const minLenInputId = `${uid}-min-len`;
 const utf16CheckId = `${uid}-utf16`;
 const stringSearchId = `${uid}-str-search`;
+const disasmArchSelectId = `${uid}-disasm-arch`;
 
 const activeTab = ref<AnalysisTab>('checksums');
 const expanded = ref(false);
 
-const TAB_ORDER: readonly AnalysisTab[] = ['checksums', 'entropy', 'strings'];
+const TAB_ORDER: readonly AnalysisTab[] = [
+  'checksums',
+  'entropy',
+  'strings',
+  'customTemplate',
+  'disasm',
+];
+
+function tabElementId(tab: AnalysisTab): string {
+  switch (tab) {
+    case 'checksums':
+      return tabChecksumsId;
+    case 'entropy':
+      return tabEntropyId;
+    case 'strings':
+      return tabStringsId;
+    case 'customTemplate':
+      return tabCustomTemplateId;
+    case 'disasm':
+      return tabDisasmId;
+  }
+}
 
 function onTabListKeydown(ev: KeyboardEvent) {
   const idx = TAB_ORDER.indexOf(activeTab.value);
@@ -62,8 +116,7 @@ function onTabListKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     const nextTab = TAB_ORDER[nextIdx];
     activeTab.value = nextTab;
-    const id = nextTab === 'checksums' ? tabChecksumsId : nextTab === 'entropy' ? tabEntropyId : tabStringsId;
-    document.getElementById(id)?.focus();
+    document.getElementById(tabElementId(nextTab))?.focus();
   }
 }
 
@@ -375,6 +428,159 @@ function jumpToStringOffset(item: HexExtractedString, side: 'left' | 'right') {
 }
 
 // ---------------------------------------------------------------------------
+// Tab 4: Custom Struct Template Parser
+// ---------------------------------------------------------------------------
+const templateSide = ref<'left' | 'right'>('left');
+const templateJsonInput = ref(SAMPLE_CUSTOM_TEMPLATE_JSON);
+const templateLoading = ref(false);
+const templateError = ref<string | null>(null);
+const templateReport = shallowRef<BinaryStructureReport | null>(null);
+const collapsedTemplateKeys = shallowRef<Set<string>>(new Set());
+let templateSeq = 0;
+
+const flatTemplateRows = computed<FlatCustomFieldRow[]>(() => {
+  const report = templateReport.value;
+  if (!report || !report.nodes.length) return [];
+  const collapsed = collapsedTemplateKeys.value;
+  const out: FlatCustomFieldRow[] = [];
+  const walk = (nodes: BinaryFieldNode[], depth: number, prefix: string) => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const key = `${prefix}/${i}:${node.name}:${node.offset}`;
+      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+      const isExpanded = hasChildren && !collapsed.has(key);
+      out.push({ key, node, depth, hasChildren, isExpanded });
+      if (isExpanded) {
+        walk(node.children, depth + 1, key);
+      }
+    }
+  };
+  walk(report.nodes, 0, '');
+  return out;
+});
+
+function toggleTemplateNode(key: string) {
+  const next = new Set(collapsedTemplateKeys.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  collapsedTemplateKeys.value = next;
+}
+
+function resetSampleTemplate() {
+  templateJsonInput.value = SAMPLE_CUSTOM_TEMPLATE_JSON;
+  templateError.value = null;
+}
+
+async function runCustomTemplateParse() {
+  const sidePath = templateSide.value === 'left' ? props.leftPath.trim() : props.rightPath.trim();
+  if (!sidePath) {
+    templateError.value = tr('当前侧尚未加载二进制文件', 'No binary file loaded on selected side');
+    return;
+  }
+  const rawJson = templateJsonInput.value.trim();
+  if (!rawJson) {
+    templateError.value = tr('请输入 JSON 结构模板定义', 'Please enter a JSON struct template');
+    return;
+  }
+  const seq = ++templateSeq;
+  templateLoading.value = true;
+  templateError.value = null;
+  try {
+    const res = await parseBinaryCustomTemplate(sidePath, rawJson);
+    if (seq !== templateSeq) return;
+    templateReport.value = res;
+    collapsedTemplateKeys.value = new Set();
+  } catch (err) {
+    if (seq !== templateSeq) return;
+    templateError.value = String(err);
+    templateReport.value = null;
+  } finally {
+    if (seq === templateSeq) templateLoading.value = false;
+  }
+}
+
+function setTemplateSide(side: 'left' | 'right') {
+  if (templateSide.value === side) return;
+  templateSide.value = side;
+  if (templateReport.value) {
+    void runCustomTemplateParse();
+  }
+}
+
+function jumpToTemplateField(node: BinaryFieldNode) {
+  emit('jump-offset', node.offset, templateSide.value, Math.min(Math.max(1, node.length), 64));
+}
+
+// ---------------------------------------------------------------------------
+// Tab 5: Multi-Architecture Disassembly View
+// ---------------------------------------------------------------------------
+const disasmArch = ref<DisasmArch>('x86_64');
+const disasmSide = ref<'left' | 'right'>(props.selectionSide || 'left');
+const disasmLoading = ref(false);
+const disasmError = ref<string | null>(null);
+const disasmInstructions = shallowRef<DisasmInstruction[]>([]);
+const disasmWindowBase = ref(0);
+const disasmWindowByteLen = ref(0);
+let disasmSeq = 0;
+let disasmDebounce: ReturnType<typeof setTimeout> | null = null;
+
+async function runDisassembly() {
+  const sidePath = disasmSide.value === 'left' ? props.leftPath.trim() : props.rightPath.trim();
+  if (!sidePath) {
+    disasmError.value = tr('当前侧尚未加载二进制文件', 'No binary file loaded on selected side');
+    disasmInstructions.value = [];
+    return;
+  }
+  const startOff = disasmSide.value === 'left' ? effectiveLeftSelOffset.value : effectiveRightSelOffset.value;
+  const reqLen = props.selectionLength > 1 ? Math.min(props.selectionLength, 2048) : 256;
+  const seq = ++disasmSeq;
+  disasmLoading.value = true;
+  disasmError.value = null;
+  try {
+    const slice = await readHexPage(sidePath, sidePath, startOff, Math.max(16, reqLen));
+    if (seq !== disasmSeq) return;
+    const rawBytes = slice.leftBytes.slice(0, reqLen);
+    disasmWindowBase.value = startOff;
+    disasmWindowByteLen.value = rawBytes.length;
+    if (rawBytes.length === 0) {
+      disasmInstructions.value = [];
+      return;
+    }
+    const insns = await disassembleHexSlice(rawBytes, disasmArch.value, startOff, 256);
+    if (seq !== disasmSeq) return;
+    disasmInstructions.value = insns;
+  } catch (err) {
+    if (seq !== disasmSeq) return;
+    disasmError.value = String(err);
+    disasmInstructions.value = [];
+  } finally {
+    if (seq === disasmSeq) disasmLoading.value = false;
+  }
+}
+
+function setDisasmSide(side: 'left' | 'right') {
+  if (disasmSide.value === side) return;
+  disasmSide.value = side;
+  void runDisassembly();
+}
+
+function jumpToDisasmInsn(insn: DisasmInstruction) {
+  const parts = insn.bytesHex.trim().split(/\s+/).filter(Boolean);
+  emit('jump-offset', insn.offset, disasmSide.value, Math.max(1, parts.length));
+}
+
+async function copyDisasmListing() {
+  if (disasmInstructions.value.length === 0) return;
+  const text = disasmInstructions.value
+    .map(
+      (i) =>
+        `${fmtHexOff(i.offset)}  ${i.bytesHex.padEnd(24, ' ')}  ${i.mnemonic.padEnd(12, ' ')} ${i.operands}`.trimEnd(),
+    )
+    .join('\n');
+  await copyHashOrText(tr('反汇编列表', 'Disassembly'), text);
+}
+
+// ---------------------------------------------------------------------------
 // Lifecycle & Reactive Refresh
 // ---------------------------------------------------------------------------
 function ensureCurrentTabLoaded() {
@@ -384,6 +590,10 @@ function ensureCurrentTabLoaded() {
     void runEntropy();
   } else if (activeTab.value === 'strings' && !stringsResult.value && !stringsLoading.value) {
     void runStrings();
+  } else if (activeTab.value === 'customTemplate' && !templateReport.value && !templateLoading.value && !templateError.value) {
+    void runCustomTemplateParse();
+  } else if (activeTab.value === 'disasm' && disasmInstructions.value.length === 0 && !disasmLoading.value) {
+    void runDisassembly();
   }
 }
 
@@ -398,6 +608,10 @@ watch(
     rightChecksum.value = null;
     entropyProfile.value = null;
     stringsResult.value = null;
+    templateReport.value = null;
+    templateError.value = null;
+    disasmInstructions.value = [];
+    disasmError.value = null;
     hoveredBin.value = null;
     ensureCurrentTabLoaded();
   },
@@ -412,14 +626,27 @@ watch(
     props.selectionRightOffset,
   ],
   () => {
-    if (activeTab.value !== 'checksums' || checksumScope.value !== 'selection') return;
-    if (selectionDebounce) clearTimeout(selectionDebounce);
-    selectionDebounce = setTimeout(() => {
-      selectionDebounce = null;
-      void runChecksums();
-    }, 240);
+    if (activeTab.value === 'checksums' && checksumScope.value === 'selection') {
+      if (selectionDebounce) clearTimeout(selectionDebounce);
+      selectionDebounce = setTimeout(() => {
+        selectionDebounce = null;
+        void runChecksums();
+      }, 240);
+    } else if (activeTab.value === 'disasm') {
+      if (disasmDebounce) clearTimeout(disasmDebounce);
+      disasmDebounce = setTimeout(() => {
+        disasmDebounce = null;
+        void runDisassembly();
+      }, 220);
+    }
   },
 );
+
+watch(disasmArch, () => {
+  if (activeTab.value === 'disasm') {
+    void runDisassembly();
+  }
+});
 
 watch([stringsMinLen, stringsIncludeUtf16], () => {
   if (activeTab.value !== 'strings') return;
@@ -437,12 +664,15 @@ watch([stringsStatusFilter, stringsSearch], () => {
 function refreshActiveTab() {
   if (activeTab.value === 'checksums') void runChecksums();
   else if (activeTab.value === 'entropy') void runEntropy();
-  else void runStrings();
+  else if (activeTab.value === 'strings') void runStrings();
+  else if (activeTab.value === 'customTemplate') void runCustomTemplateParse();
+  else void runDisassembly();
 }
 
 onBeforeUnmount(() => {
   if (selectionDebounce) clearTimeout(selectionDebounce);
   if (stringsDebounce) clearTimeout(stringsDebounce);
+  if (disasmDebounce) clearTimeout(disasmDebounce);
 });
 </script>
 
@@ -502,6 +732,32 @@ onBeforeUnmount(() => {
         >
           {{ tr('可读字符串', 'Strings') }}
           <span v-if="stringsResult" class="had-tab-count">{{ stringsResult.items.length }}</span>
+        </button>
+        <button
+          :id="tabCustomTemplateId"
+          type="button"
+          role="tab"
+          class="had-tab"
+          data-testid="tab-hex-custom-template"
+          :aria-selected="activeTab === 'customTemplate'"
+          :tabindex="activeTab === 'customTemplate' ? 0 : -1"
+          @click="activeTab = 'customTemplate'"
+        >
+          {{ tr('自定义结构模板', 'Custom Template') }}
+          <span v-if="templateReport" class="had-tab-count">{{ templateReport.nodes.length }}</span>
+        </button>
+        <button
+          :id="tabDisasmId"
+          type="button"
+          role="tab"
+          class="had-tab"
+          data-testid="tab-hex-disasm"
+          :aria-selected="activeTab === 'disasm'"
+          :tabindex="activeTab === 'disasm' ? 0 : -1"
+          @click="activeTab = 'disasm'"
+        >
+          {{ tr('反汇编视图', 'Disassembly') }}
+          <span v-if="disasmInstructions.length" class="had-tab-count">{{ disasmInstructions.length }}</span>
         </button>
       </div>
 
@@ -976,6 +1232,231 @@ onBeforeUnmount(() => {
         </template>
       </div>
     </div>
+
+    <!-- Panel 4: Custom Struct Template -->
+    <div
+      v-show="activeTab === 'customTemplate'"
+      role="tabpanel"
+      class="had-panel"
+      :aria-labelledby="tabCustomTemplateId"
+      data-testid="had-panel-custom-template"
+    >
+      <div class="had-subbar">
+        <div class="had-seg" role="group" :aria-label="tr('解析目标侧', 'Template target side')">
+          <button
+            type="button"
+            class="had-seg-btn"
+            data-testid="had-tpl-side-left"
+            :class="{ active: templateSide === 'left' }"
+            @click="setTemplateSide('left')"
+          >
+            {{ tr('左侧文件', 'Left') }}
+          </button>
+          <button
+            type="button"
+            class="had-seg-btn"
+            data-testid="had-tpl-side-right"
+            :class="{ active: templateSide === 'right' }"
+            @click="setTemplateSide('right')"
+          >
+            {{ tr('右侧文件', 'Right') }}
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="btn xs primary"
+          data-testid="btn-hex-parse-template"
+          :disabled="templateLoading"
+          @click="runCustomTemplateParse"
+        >
+          <Icon name="play" :size="10" />
+          {{ templateLoading ? tr('解析中…', 'Parsing…') : tr('解析结构', 'Parse Struct') }}
+        </button>
+        <button
+          type="button"
+          class="btn xs"
+          :title="tr('恢复默认示例结构模板', 'Restore default sample header template')"
+          @click="resetSampleTemplate"
+        >
+          {{ tr('示例模板', 'Sample') }}
+        </button>
+
+        <span v-if="templateReport" class="stat-pill blue mono">
+          {{ templateReport.formatName }} · {{ templateReport.nodes.length }} {{ tr('字段', 'fields') }}
+        </span>
+        <span class="had-hint-inline">
+          {{ tr('支持 u8/u16/u32/u64/i8..i64/f32/f64/ascii/utf8/bytes，点击字段可跳转偏移', 'Types: u8..u64, i8..i64, f32/f64, ascii, utf8, bytes · Click field to jump') }}
+        </span>
+      </div>
+
+      <div class="had-tpl-split">
+        <div class="had-tpl-editor-pane">
+          <textarea
+            v-model="templateJsonInput"
+            class="had-tpl-textarea mono"
+            data-testid="hex-custom-template-editor"
+            spellcheck="false"
+            :aria-label="tr('自定义 JSON 结构模板编辑器', 'Custom JSON struct template editor')"
+            @keydown.ctrl.enter.prevent="runCustomTemplateParse"
+            @keydown.meta.enter.prevent="runCustomTemplateParse"
+          />
+        </div>
+        <div class="had-tpl-result-pane" data-testid="hex-custom-template-tree">
+          <div v-if="templateLoading" class="had-empty">
+            {{ tr('正在按模板解析二进制结构…', 'Parsing binary structure with custom template…') }}
+          </div>
+          <div v-else-if="templateError" class="had-empty had-error">
+            {{ templateError }}
+          </div>
+          <div v-else-if="flatTemplateRows.length === 0" class="had-empty">
+            {{ tr('点击「解析结构」运行自定义 JSON 模板并展示字段树', 'Click Parse Struct to decode fields from the JSON template') }}
+          </div>
+          <div v-else class="had-tpl-tree" role="tree">
+            <div
+              v-for="row in flatTemplateRows"
+              :key="row.key"
+              class="had-tpl-row"
+              role="treeitem"
+              tabindex="0"
+              :aria-expanded="row.hasChildren ? row.isExpanded : undefined"
+              :style="{ paddingInlineStart: `${8 + row.depth * 14}px` }"
+              :title="`${row.node.name} (${row.node.fieldType}) @ ${fmtHexOff(row.node.offset)} [${row.node.length} B]`"
+              @click="jumpToTemplateField(row.node)"
+              @keydown.enter.prevent="jumpToTemplateField(row.node)"
+            >
+              <button
+                v-if="row.hasChildren"
+                type="button"
+                class="had-tpl-toggle"
+                :aria-label="row.node.name"
+                @click.stop="toggleTemplateNode(row.key)"
+              >
+                {{ row.isExpanded ? '▾' : '▸' }}
+              </button>
+              <span v-else class="had-tpl-leaf" aria-hidden="true" />
+              <span class="had-tpl-name">{{ row.node.name }}</span>
+              <span class="had-enc-pill mono">{{ row.node.fieldType }}</span>
+              <span class="had-off-link mono">{{ fmtHexOff(row.node.offset) }}</span>
+              <span class="had-muted mono had-tpl-len">{{ row.node.length }}B</span>
+              <span class="had-tpl-val mono" :title="row.node.valueDisplay">{{ row.node.valueDisplay }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Panel 5: Disassembly View -->
+    <div
+      v-show="activeTab === 'disasm'"
+      role="tabpanel"
+      class="had-panel"
+      :aria-labelledby="tabDisasmId"
+      data-testid="had-panel-disasm"
+    >
+      <div class="had-subbar">
+        <label :for="disasmArchSelectId" class="had-ctrl-lbl">
+          {{ tr('指令集架构', 'Arch') }}
+        </label>
+        <select
+          :id="disasmArchSelectId"
+          v-model="disasmArch"
+          class="select had-arch-select mono"
+          data-testid="select-hex-disasm-arch"
+        >
+          <option value="x86_64">x86_64</option>
+          <option value="wasm">WASM</option>
+          <option value="arm64">ARM64</option>
+        </select>
+
+        <div class="had-seg" role="group" :aria-label="tr('反汇编目标侧', 'Disassembly target side')">
+          <button
+            type="button"
+            class="had-seg-btn"
+            data-testid="had-disasm-side-left"
+            :class="{ active: disasmSide === 'left' }"
+            @click="setDisasmSide('left')"
+          >
+            {{ tr('左侧', 'Left') }}
+          </button>
+          <button
+            type="button"
+            class="had-seg-btn"
+            data-testid="had-disasm-side-right"
+            :class="{ active: disasmSide === 'right' }"
+            @click="setDisasmSide('right')"
+          >
+            {{ tr('右侧', 'Right') }}
+          </button>
+        </div>
+
+        <span class="stat-pill mono">
+          {{ fmtHexOff(disasmWindowBase) }} · {{ disasmWindowByteLen }} B
+        </span>
+
+        <button
+          type="button"
+          class="btn xs primary"
+          data-testid="btn-hex-run-disasm"
+          :disabled="disasmLoading"
+          @click="runDisassembly"
+        >
+          <Icon name="play" :size="10" />
+          {{ disasmLoading ? tr('反汇编中…', 'Decoding…') : tr('反汇编窗口', 'Disassemble') }}
+        </button>
+
+        <button
+          type="button"
+          class="btn xs"
+          :disabled="disasmInstructions.length === 0"
+          :title="tr('复制反汇编指令清单', 'Copy disassembly listing')"
+          @click="copyDisasmListing"
+        >
+          <Icon name="copy" :size="11" />
+          {{ tr('复制', 'Copy') }}
+        </button>
+      </div>
+
+      <div class="had-scroll">
+        <div v-if="disasmLoading" class="had-empty">
+          {{ tr('正在反汇编当前字节窗口…', 'Disassembling active byte window…') }}
+        </div>
+        <div v-else-if="disasmError" class="had-empty had-error">
+          {{ disasmError }}
+        </div>
+        <div v-else-if="disasmInstructions.length === 0" class="had-empty">
+          {{ tr('当前偏移窗口无指令数据', 'No instructions decoded in the active byte window') }}
+        </div>
+        <table v-else class="had-table had-disasm-table mono" data-testid="hex-disasm-table">
+          <thead>
+            <tr>
+              <th scope="col" class="col-dis-off">{{ tr('偏移', 'Offset') }}</th>
+              <th scope="col" class="col-dis-bytes">{{ tr('机器码字节', 'Bytes') }}</th>
+              <th scope="col" class="col-dis-mnem">{{ tr('助记符', 'Mnemonic') }}</th>
+              <th scope="col">{{ tr('操作数', 'Operands') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="(insn, idx) in disasmInstructions"
+              :key="`${insn.offset}-${idx}`"
+              class="had-disasm-row"
+              tabindex="0"
+              :title="tr('点击跳转到该指令对应字节偏移', 'Click to jump to instruction byte offset')"
+              @click="jumpToDisasmInsn(insn)"
+              @keydown.enter.prevent="jumpToDisasmInsn(insn)"
+            >
+              <td class="col-dis-off">
+                <span class="had-off-link">{{ fmtHexOff(insn.offset) }}</span>
+              </td>
+              <td class="col-dis-bytes had-dis-bytes">{{ insn.bytesHex }}</td>
+              <td class="col-dis-mnem had-dis-mnem">{{ insn.mnemonic }}</td>
+              <td class="had-dis-ops">{{ insn.operands || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </section>
 </template>
 
@@ -1428,6 +1909,140 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: center;
   padding: 8px;
+}
+
+/* Custom Struct Template Split */
+.had-hint-inline {
+  margin-inline-start: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.had-tpl-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(240px, 44%) minmax(280px, 1fr);
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.had-tpl-editor-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-inline-end: 1px solid var(--border);
+  background: var(--bg-input);
+}
+.had-tpl-textarea {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  padding: 8px 10px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.had-tpl-result-pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.had-tpl-tree {
+  display: flex;
+  flex-direction: column;
+}
+.had-tpl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  padding-inline-end: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.6px;
+  cursor: pointer;
+}
+.had-tpl-row:hover {
+  background: var(--bg-hover);
+}
+.had-tpl-toggle {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.had-tpl-leaf {
+  width: 16px;
+  flex-shrink: 0;
+}
+.had-tpl-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.had-tpl-len {
+  font-size: 10.8px;
+  flex-shrink: 0;
+}
+.had-tpl-val {
+  margin-inline-start: auto;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 48%;
+}
+
+/* Disassembly Table */
+.had-arch-select {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+.had-disasm-table {
+  font-size: 11.6px;
+}
+.col-dis-off {
+  width: 104px;
+}
+.col-dis-bytes {
+  width: 196px;
+}
+.col-dis-mnem {
+  width: 120px;
+}
+.had-disasm-row {
+  cursor: pointer;
+}
+.had-disasm-row:hover {
+  background: var(--bg-hover);
+}
+.had-dis-bytes {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.had-dis-mnem {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.had-dis-ops {
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .mono {
   font-family: var(--font-mono);

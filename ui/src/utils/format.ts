@@ -32,6 +32,7 @@ const EXT_LANGUAGE_MAP: Record<string, string> = {
   cjs: 'javascript',
   jsx: 'jsx',
   vue: 'vue',
+  svelte: 'svelte',
   html: 'html',
   htm: 'html',
   xml: 'xml',
@@ -59,6 +60,23 @@ const EXT_LANGUAGE_MAP: Record<string, string> = {
   kt: 'kotlin',
   kts: 'kotlin',
   swift: 'swift',
+  dart: 'dart',
+  php: 'php',
+  phtml: 'php',
+  php5: 'php',
+  php8: 'php',
+  rb: 'ruby',
+  rake: 'ruby',
+  gemspec: 'ruby',
+  ru: 'ruby',
+  lua: 'lua',
+  tf: 'hcl',
+  tfvars: 'hcl',
+  hcl: 'hcl',
+  proto: 'protobuf',
+  dockerfile: 'dockerfile',
+  graphql: 'graphql',
+  gql: 'graphql',
   cs: 'csharp',
   go: 'go',
   c: 'cpp',
@@ -85,6 +103,23 @@ export function detectLanguage(path: string): string {
   if (!base) return 'plaintext';
   const lower = base.toLowerCase();
   if (lower === '.env' || lower.startsWith('.env.')) return 'ini';
+  if (
+    lower === 'dockerfile' ||
+    lower.startsWith('dockerfile.') ||
+    lower.endsWith('.dockerfile') ||
+    lower === 'containerfile' ||
+    lower.startsWith('containerfile.')
+  ) {
+    return 'dockerfile';
+  }
+  if (
+    lower === 'gemfile' ||
+    lower === 'rakefile' ||
+    lower === 'podfile' ||
+    lower === 'vagrantfile'
+  ) {
+    return 'ruby';
+  }
   const dot = lower.lastIndexOf('.');
   if (dot <= 0) return 'plaintext';
   const ext = lower.slice(dot + 1);
@@ -173,10 +208,69 @@ const KEYWORD_SETS: Record<string, Set<string>> = {
     'import', 'func', 'let', 'var', 'class', 'struct', 'enum', 'protocol', 'extension',
     'actor', 'typealias', 'associatedtype', 'init', 'deinit', 'subscript', 'static',
     'public', 'private', 'fileprivate', 'internal', 'open', 'final', 'override', 'mutating',
+    'nonmutating', 'convenience', 'required', 'weak', 'unowned', 'lazy', 'inout',
     'async', 'await', 'throws', 'rethrows', 'try', 'catch', 'throw', 'defer', 'guard',
     'if', 'else', 'switch', 'case', 'default', 'for', 'in', 'while', 'repeat', 'break',
-    'continue', 'return', 'where', 'self', 'Self', 'super', 'is', 'as', 'some', 'any',
-    'true', 'false', 'nil',
+    'continue', 'fallthrough', 'return', 'where', 'self', 'Self', 'super', 'is', 'as',
+    'some', 'any', 'true', 'false', 'nil',
+  ]),
+  dart: new Set([
+    'abstract', 'as', 'assert', 'async', 'await', 'base', 'break', 'case', 'catch',
+    'class', 'const', 'continue', 'covariant', 'default', 'deferred', 'do', 'dynamic',
+    'else', 'enum', 'export', 'extends', 'extension', 'external', 'factory', 'false',
+    'final', 'finally', 'for', 'Function', 'get', 'hide', 'if', 'implements', 'import',
+    'in', 'interface', 'is', 'late', 'library', 'mixin', 'new', 'null', 'on', 'operator',
+    'part', 'required', 'rethrow', 'return', 'sealed', 'set', 'show', 'static', 'super',
+    'switch', 'sync', 'this', 'throw', 'true', 'try', 'typedef', 'var', 'void', 'when',
+    'while', 'with', 'yield',
+  ]),
+  php: new Set([
+    'abstract', 'and', 'array', 'as', 'break', 'callable', 'case', 'catch', 'class',
+    'clone', 'const', 'continue', 'declare', 'default', 'do', 'echo', 'else', 'elseif',
+    'empty', 'enddeclare', 'endfor', 'endforeach', 'endif', 'endswitch', 'endwhile',
+    'enum', 'eval', 'exit', 'extends', 'final', 'finally', 'fn', 'for', 'foreach',
+    'function', 'global', 'goto', 'if', 'implements', 'include', 'include_once',
+    'instanceof', 'insteadof', 'interface', 'isset', 'list', 'match', 'namespace', 'new',
+    'or', 'print', 'private', 'protected', 'public', 'readonly', 'require', 'require_once',
+    'return', 'static', 'switch', 'throw', 'trait', 'try', 'unset', 'use', 'var',
+    'while', 'xor', 'yield', 'true', 'false', 'null', 'self', 'parent',
+  ]),
+  ruby: new Set([
+    'alias', 'and', 'begin', 'break', 'case', 'class', 'def', 'do', 'else', 'elsif',
+    'end', 'ensure', 'false', 'for', 'if', 'in', 'module', 'next', 'nil', 'not', 'or',
+    'redo', 'rescue', 'retry', 'return', 'self', 'super', 'then', 'true', 'undef',
+    'unless', 'until', 'when', 'while', 'yield', 'require', 'require_relative', 'include',
+    'extend', 'prepend', 'attr_reader', 'attr_writer', 'attr_accessor', 'private',
+    'protected', 'public', 'raise', 'lambda', 'proc',
+  ]),
+  lua: new Set([
+    'and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for', 'function', 'goto',
+    'if', 'in', 'local', 'nil', 'not', 'or', 'repeat', 'return', 'then', 'true', 'until',
+    'while',
+  ]),
+  hcl: new Set([
+    'resource', 'data', 'variable', 'output', 'locals', 'module', 'provider', 'terraform',
+    'required_providers', 'required_version', 'backend', 'lifecycle', 'dynamic', 'content',
+    'for_each', 'count', 'depends_on', 'provisioner', 'connection', 'moved', 'import',
+    'check', 'assert', 'for', 'in', 'if', 'true', 'false', 'null', 'string', 'number',
+    'bool', 'list', 'map', 'set', 'object', 'tuple', 'any',
+  ]),
+  protobuf: new Set([
+    'syntax', 'edition', 'package', 'import', 'public', 'weak', 'option', 'message',
+    'enum', 'service', 'rpc', 'returns', 'stream', 'oneof', 'map', 'repeated', 'optional',
+    'required', 'reserved', 'extensions', 'extend', 'to', 'max', 'group', 'true', 'false',
+    'double', 'float', 'int32', 'int64', 'uint32', 'uint64', 'sint32', 'sint64', 'fixed32',
+    'fixed64', 'sfixed32', 'sfixed64', 'bool', 'string', 'bytes',
+  ]),
+  dockerfile: new Set([
+    'FROM', 'AS', 'RUN', 'CMD', 'LABEL', 'MAINTAINER', 'EXPOSE', 'ENV', 'ADD', 'COPY',
+    'ENTRYPOINT', 'VOLUME', 'USER', 'WORKDIR', 'ARG', 'ONBUILD', 'STOPSIGNAL',
+    'HEALTHCHECK', 'SHELL', 'NONE',
+  ]),
+  graphql: new Set([
+    'query', 'mutation', 'subscription', 'fragment', 'on', 'type', 'interface', 'union',
+    'enum', 'input', 'scalar', 'extend', 'implements', 'directive', 'schema', 'repeatable',
+    'true', 'false', 'null', 'ID', 'String', 'Int', 'Float', 'Boolean',
   ]),
   go: new Set([
     'func', 'package', 'import', 'type', 'struct', 'interface', 'var', 'const', 'if', 'else',
@@ -545,6 +639,62 @@ const ESCAPED_SQL_TOKEN_RE =
 const ESCAPED_JSON_TOKEN_RE =
   /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;)(\s*:)?|(\/\/.*$)|(&#?\w+;)|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
 
+const ESCAPED_PHP_TOKEN_RE =
+  /(&lt;\?(?:php|=)?|\?&gt;)|(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&\\]|&(?!#39;))*?&#39;)|(\/\/.*$|\/\*[\s\S]*?(?:\*\/|$)|#.*$)|(&#?\w+;)|(\$[A-Za-z_][A-Za-z0-9_]*)|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+const ESCAPED_RUBY_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&\\]|&(?!#39;))*?&#39;)|(#.*$)|(&#?\w+;)|(@@?[A-Za-z_][A-Za-z0-9_]*|\$[A-Za-z_][A-Za-z0-9_]*|:[A-Za-z_][A-Za-z0-9_?!]*)|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+const ESCAPED_LUA_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&\\]|&(?!#39;))*?&#39;)|(--.*$)|(&#?\w+;)|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+const ESCAPED_HCL_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;)|(\/\/.*$|\/\*[\s\S]*?(?:\*\/|$)|#.*$)|(&#?\w+;)|(\$\{[^}]+\})|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_-]*)(?=\s*=)|\b([A-Za-z_][A-Za-z0-9_-]*)\b/g;
+
+const ESCAPED_GRAPHQL_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;)|(#.*$)|(&#?\w+;)|(@[A-Za-z_][A-Za-z0-9_]*|\$[A-Za-z_][A-Za-z0-9_]*)|\b(-?\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+const ESCAPED_DOCKERFILE_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|--[A-Za-z0-9_-]+=?)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+const ESCAPED_SVELTE_SCRIPT_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&\\]|&(?!#39;))*?&#39;|`[^`]*`)|(\/\/.*$|\/\*[\s\S]*?(?:\*\/|$))|(&#?\w+;)|(\{[#:/@][a-z]+\b|\$(?:state|derived|effect|props|bindable|inspect|host)\b|@[A-Za-z_][A-Za-z0-9_]*)|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+function highlightDockerfileLine(esc: string): string {
+  const trimmed = esc.trimStart();
+  if (trimmed.startsWith('#')) return `<span class="tok-comment">${esc}</span>`;
+  const [codePart, commentPart] = splitEscapedInlineComment(esc, ['#'], true);
+  const commentHtml = commentPart ? `<span class="tok-comment">${commentPart}</span>` : '';
+  const kwSet = KEYWORD_SETS.dockerfile;
+  let seenFirstWord = false;
+  const hiCode = codePart.replace(
+    ESCAPED_DOCKERFILE_TOKEN_RE,
+    (
+      m,
+      strTok: string | undefined,
+      entTok: string | undefined,
+      varOrFlagTok: string | undefined,
+      numTok: string | undefined,
+      identTok: string | undefined,
+    ) => {
+      if (strTok) return `<span class="tok-str">${strTok}</span>`;
+      if (entTok) return entTok;
+      if (varOrFlagTok) return `<span class="tok-key">${varOrFlagTok}</span>`;
+      if (numTok) return `<span class="tok-num">${numTok}</span>`;
+      if (identTok) {
+        const upper = identTok.toUpperCase();
+        const isLeading = !seenFirstWord;
+        seenFirstWord = true;
+        if ((isLeading || upper === 'AS' || upper === 'NONE') && kwSet.has(upper)) {
+          return `<span class="tok-kw">${identTok}</span>`;
+        }
+      }
+      return m;
+    },
+  );
+  return `${hiCode}${commentHtml}`;
+}
+
 /**
  * Lightweight, safe single-pass syntax highlighter for diff code lines (runs only on visible virtual rows).
  */
@@ -552,8 +702,51 @@ export function highlightCodeLine(text: string, lang: string): string {
   const esc = escapeHtml(text);
   if (!text || lang === 'plaintext' || text.length > MAX_HIGHLIGHT_LINE_CHARS) return esc;
 
-  if (lang === 'html' || lang === 'xml' || lang === 'svg' || lang === 'vue') {
-    return highlightMarkupLine(esc, lang === 'vue');
+  if (lang === 'html' || lang === 'xml' || lang === 'svg') {
+    return highlightMarkupLine(esc, false);
+  }
+  if (lang === 'vue' || lang === 'svelte') {
+    if (/&lt;\/?[A-Za-z_?!:]/.test(esc)) {
+      return highlightMarkupLine(esc, true);
+    }
+    const trimmedSfc = text.trimStart();
+    if (trimmedSfc.startsWith('//') || trimmedSfc.startsWith('/*') || trimmedSfc.startsWith('*/')) {
+      return `<span class="tok-comment">${esc}</span>`;
+    }
+    const tsKw = KEYWORD_SETS.typescript;
+    if (lang === 'svelte') {
+      return esc.replace(
+        ESCAPED_SVELTE_SCRIPT_TOKEN_RE,
+        (match, strTok, commentTok, entityTok, specialTok, numTok, identTok) => {
+          if (strTok) return `<span class="tok-str">${strTok}</span>`;
+          if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+          if (entityTok) return entityTok;
+          if (specialTok) {
+            return specialTok.startsWith('{')
+              ? `<span class="tok-kw">${specialTok}</span>`
+              : `<span class="tok-key">${specialTok}</span>`;
+          }
+          if (numTok) return `<span class="tok-num">${numTok}</span>`;
+          if (identTok && tsKw.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+          return match;
+        },
+      );
+    }
+    return esc.replace(
+      ESCAPED_CLIKE_TOKEN_RE,
+      (match, strTok, commentTok, entityTok, decoTok, numTok, identTok) => {
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (decoTok) return `<span class="tok-key">${decoTok}</span>`;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (identTok && tsKw.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+        return match;
+      },
+    );
+  }
+  if (lang === 'dockerfile') {
+    return highlightDockerfileLine(esc);
   }
   if (lang === 'css' || lang === 'scss' || lang === 'less') {
     return highlightCssLine(esc);
@@ -602,6 +795,94 @@ export function highlightCodeLine(text: string, lang: string): string {
   const resolvedLang = lang === 'tsx' || lang === 'jsx' ? 'typescript' : lang;
   const kwSet = KEYWORD_SETS[resolvedLang];
   if (!kwSet) return esc;
+
+  if (resolvedLang === 'php') {
+    return esc.replace(
+      ESCAPED_PHP_TOKEN_RE,
+      (match, tagTok, strTok, commentTok, entityTok, varTok, numTok, identTok) => {
+        if (tagTok) return `<span class="tok-kw">${tagTok}</span>`;
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (varTok) return `<span class="tok-key">${varTok}</span>`;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (identTok && kwSet.has(identTok.toLowerCase())) {
+          return `<span class="tok-kw">${identTok}</span>`;
+        }
+        return match;
+      },
+    );
+  }
+
+  if (resolvedLang === 'ruby') {
+    if (trimmed.startsWith('#')) return `<span class="tok-comment">${esc}</span>`;
+    return esc.replace(
+      ESCAPED_RUBY_TOKEN_RE,
+      (match, strTok, commentTok, entityTok, symOrVarTok, numTok, identTok) => {
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (symOrVarTok) return `<span class="tok-key">${symOrVarTok}</span>`;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (identTok && kwSet.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+        return match;
+      },
+    );
+  }
+
+  if (resolvedLang === 'lua') {
+    if (trimmed.startsWith('--')) return `<span class="tok-comment">${esc}</span>`;
+    return esc.replace(
+      ESCAPED_LUA_TOKEN_RE,
+      (match, strTok, commentTok, entityTok, numTok, identTok) => {
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (identTok && kwSet.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+        return match;
+      },
+    );
+  }
+
+  if (resolvedLang === 'hcl') {
+    if (trimmed.startsWith('#') || trimmed.startsWith('//') || trimmed.startsWith('/*')) {
+      return `<span class="tok-comment">${esc}</span>`;
+    }
+    return esc.replace(
+      ESCAPED_HCL_TOKEN_RE,
+      (match, strTok, commentTok, entityTok, interpTok, numTok, attrKeyTok, identTok) => {
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (interpTok) return `<span class="tok-key">${interpTok}</span>`;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (attrKeyTok) {
+          return kwSet.has(attrKeyTok)
+            ? `<span class="tok-kw">${attrKeyTok}</span>`
+            : `<span class="tok-key">${attrKeyTok}</span>`;
+        }
+        if (identTok && kwSet.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+        return match;
+      },
+    );
+  }
+
+  if (resolvedLang === 'graphql') {
+    if (trimmed.startsWith('#')) return `<span class="tok-comment">${esc}</span>`;
+    return esc.replace(
+      ESCAPED_GRAPHQL_TOKEN_RE,
+      (match, strTok, commentTok, entityTok, dirOrVarTok, numTok, identTok) => {
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (dirOrVarTok) return `<span class="tok-key">${dirOrVarTok}</span>`;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (identTok && kwSet.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+        return match;
+      },
+    );
+  }
 
   if (resolvedLang === 'python') {
     if (trimmed.startsWith('#')) return `<span class="tok-comment">${esc}</span>`;

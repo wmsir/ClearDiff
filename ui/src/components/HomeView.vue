@@ -94,19 +94,38 @@ interface SessionCardDef {
   titleKey?: string;
   descKey?: string;
   accent: string;
+  formatHints?: string[];
 }
 
 const SESSION_CARDS: SessionCardDef[] = [
   { kind: 'folderCompare', titleKey: 'folderCompare', descKey: 'folderCompareDesc', accent: '#3b82f6' },
   { kind: 'folderSync', titleKey: 'folderSync', descKey: 'folderSyncDesc', accent: '#10b981' },
   { kind: 'folderMerge', titleKey: 'folderMerge', descKey: 'folderMergeDesc', accent: '#0d9488' },
-  { kind: 'textCompare', titleKey: 'textCompare', descKey: 'textCompareDesc', accent: '#ef4444' },
+  {
+    kind: 'textCompare',
+    titleKey: 'textCompare',
+    descKey: 'textCompareDesc',
+    accent: '#ef4444',
+    formatHints: ['.docx', '.pdf', '.ofd', '.epub'],
+  },
   { kind: 'textEdit', accent: '#0ea5e9' },
   { kind: 'textMerge', titleKey: 'textMerge', descKey: 'textMergeDesc', accent: '#f59e0b' },
   { kind: 'patchApply', titleKey: 'patchApply', descKey: 'patchApplyDesc', accent: '#6366f1' },
-  { kind: 'tableCompare', titleKey: 'tableCompare', descKey: 'tableCompareDesc', accent: '#14b8a6' },
+  {
+    kind: 'tableCompare',
+    titleKey: 'tableCompare',
+    descKey: 'tableCompareDesc',
+    accent: '#14b8a6',
+    formatHints: ['.xlsx', '.csv', '.jsonl', '.db', '.sqlite', '.sql'],
+  },
   { kind: 'hexCompare', titleKey: 'hexCompare', descKey: 'hexCompareDesc', accent: '#8b5cf6' },
-  { kind: 'pictureCompare', titleKey: 'pictureCompare', descKey: 'pictureCompareDesc', accent: '#ec4899' },
+  {
+    kind: 'pictureCompare',
+    titleKey: 'pictureCompare',
+    descKey: 'pictureCompareDesc',
+    accent: '#ec4899',
+    formatHints: ['PNG / SVG', 'TIFF / GIF', '.wav'],
+  },
   { kind: 'registryCompare', accent: '#d97706' },
   { kind: 'gitCompare', titleKey: 'gitCompare', descKey: 'gitCompareDesc', accent: '#f97316' },
 ];
@@ -580,6 +599,15 @@ function formatRelativeTime(iso: string): string {
             </span>
           </div>
           <div class="sc-desc">{{ sessionCardDesc(card) }}</div>
+          <div
+            v-if="card.formatHints && card.formatHints.length > 0"
+            class="sc-format-hints"
+            :data-testid="`card-formats-${card.kind}`"
+          >
+            <span v-for="hint in card.formatHints" :key="hint" class="sc-format-chip mono">
+              {{ hint }}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -944,6 +972,23 @@ function formatRelativeTime(iso: string): string {
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.5;
+}
+.sc-format-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+.sc-format-chip {
+  font-size: 10.5px;
+  line-height: 1.35;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 .hs-title-right {
   display: inline-flex;

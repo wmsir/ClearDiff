@@ -5,9 +5,11 @@ import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMe
 import { t, tr } from '../i18n';
 import {
   exportThreeWayMergeHtml,
+  isTauriRuntime,
   mergeThreeWayEx,
   mergeThreeWayStructured,
   pickFile,
+  readLargeTextThreeWayWindow,
   readTextFile,
   saveExportReport,
   saveFileDialog,
@@ -100,6 +102,10 @@ function formatDisplay(id: string): string {
       return 'ODP';
     case 'rtf':
       return 'RTF';
+    case 'ofd':
+      return 'OFD';
+    case 'epub':
+      return 'EPUB';
     default:
       return id.toUpperCase();
   }
@@ -119,7 +125,301 @@ const extractionTitle = computed(() =>
 const localWordWrap = ref(Boolean(props.wordWrap));
 const mergeIgnoreCase = ref(false);
 const mergeIgnoreWhitespace = ref(false);
+const mergeAutoResolveWordLevel = ref(false);
 const showLineNums = computed(() => props.showLineNumbers !== false);
+
+// ---------- Large-File (>64 MB) 3-Way Window Streaming Mode ----------
+const largeThreeWayActive = ref(false);
+const largeThreeWayWindowIdx = ref(0);
+const largeThreeWayTotalWindows = ref(1);
+const largeThreeWayLinesPerWindow = ref(2000);
+const largeThreeWayBaseStart = ref(1);
+const largeThreeWayLeftStart = ref(1);
+const largeThreeWayRightStart = ref(1);
+
+async function loadLargeThreeWayWindow(targetIdx: number) {
+  const lPath = leftPathIn.value.trim();
+  const bPath = basePathIn.value.trim();
+  const rPath = rightPathIn.value.trim();
+  if (!lPath || !bPath || !rPath || !isTauriRuntime()) return;
+  try {
+    const win = await readLargeTextThreeWayWindow(
+      bPath,
+      lPath,
+      rPath,
+      Math.max(0, targetIdx),
+      largeThreeWayLinesPerWindow.value,
+    );
+    largeThreeWayActive.value = true;
+    largeThreeWayWindowIdx.value = win.windowIndex;
+    largeThreeWayTotalWindows.value = Math.max(1, win.totalWindows);
+    largeThreeWayLinesPerWindow.value = win.linesPerWindow;
+    largeThreeWayBaseStart.value = win.baseStartLine;
+    largeThreeWayLeftStart.value = win.leftStartLine;
+    largeThreeWayRightStart.value = win.rightStartLine;
+    leftText.value = win.leftLines.join('\n');
+    baseText.value = win.baseLines.join('\n');
+    rightText.value = win.rightLines.join('\n');
+    leftSourceFormat.value = '';
+    baseSourceFormat.value = '';
+    rightSourceFormat.value = '';
+    await recomputeMerge();
+    if (topScrollEl.value) topScrollEl.value.scrollTop = 0;
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+// ---------- O(visible) Sticky-Viewport 3-Way SVG Bezier Diff Bridge Ribbons ----------
+type MergeRibbonTone = 'conflict' | 'left' | 'right' | 'wordMerged' | 'resolved';
+
+interface MergeRibbonPath {
+  key: string;
+  hunkId: number;
+  tone: MergeRibbonTone;
+  fillPath: string;
+  topPath: string;
+  bottomPath: string;
+  active: boolean;
+  hovered: boolean;
+}
+
+const showMergeRibbons = ref(true);
+const hoveredMergeHunkId = ref<number | null>(null);
+const tmRibbonBox = ref({ width: 0, height: 0 });
+const tmRibbons = shallowRef<MergeRibbonPath[]>([]);
+let tmRibbonRafId: number | null = null;
+
+function resolveMergeRibbonTone(hunk: MergeHunk): MergeRibbonTone {
+  if (hunk.wordAutoMerged) return 'wordMerged';
+  if (hunk.kind === 'conflict') {
+    return hunk.resolution !== 'unresolved' ? 'resolved' : 'conflict';
+  }
+  if (hunk.kind === 'leftChanged') return 'left';
+  if (hunk.kind === 'rightChanged') return 'right';
+  return 'wordMerged';
+}
+
+function measurePaneBand(
+  paneEl: HTMLElement | null,
+  lineCount: number,
+  scTop: number,
+  fallbackTop: number,
+): [number, number] {
+  if (!paneEl) return [fallbackTop, fallbackTop + 2.5];
+  if (lineCount <= 0) {
+    const y = paneEl.getBoundingClientRect().top - scTop + 4;
+    return [y, y + 2.5];
+  }
+  const firstLine = paneEl.firstElementChild as HTMLElement | null;
+  const lastLine = paneEl.lastElementChild as HTMLElement | null;
+  if (firstLine && lastLine) {
+    const y1 = firstLine.getBoundingClientRect().top - scTop;
+    const y2 = lastLine.getBoundingClientRect().bottom - scTop;
+    if (y2 > y1) return [y1, y2];
+  }
+  const rect = paneEl.getBoundingClientRect();
+  const y1 = rect.top - scTop;
+  const y2 = Math.max(y1 + 4, rect.bottom - scTop);
+  return [y1, y2];
+}
+
+function buildBridgePath(
+  x1: number,
+  x2: number,
+  y1Top: number,
+  y1Bot: number,
+  y2Top: number,
+  y2Bot: number,
+): { fillPath: string; topPath: string; bottomPath: string } {
+  const span = Math.max(1, x2 - x1);
+  const cx1 = +(x1 + span * 0.44).toFixed(2);
+  const cx2 = +(x1 + span * 0.56).toFixed(2);
+  const sx1 = +x1.toFixed(2);
+  const sx2 = +x2.toFixed(2);
+  const t1 = +y1Top.toFixed(2);
+  const b1 = +y1Bot.toFixed(2);
+  const t2 = +y2Top.toFixed(2);
+  const b2 = +y2Bot.toFixed(2);
+  const topPath = `M ${sx1} ${t1} C ${cx1} ${t1}, ${cx2} ${t2}, ${sx2} ${t2}`;
+  const bottomPath = `M ${sx1} ${b1} C ${cx1} ${b1}, ${cx2} ${b2}, ${sx2} ${b2}`;
+  const fillPath = `${topPath} L ${sx2} ${b2} C ${cx2} ${b2}, ${cx1} ${b1}, ${sx1} ${b1} Z`;
+  return { fillPath, topPath, bottomPath };
+}
+
+function updateMergeRibbonsNow() {
+  tmRibbonRafId = null;
+  const sc = topScrollEl.value;
+  if (!sc || !showMergeRibbons.value || !result.value) {
+    if (tmRibbons.value.length > 0) tmRibbons.value = [];
+    return;
+  }
+
+  const vw = Math.max(1, sc.clientWidth);
+  const vh = Math.max(1, sc.clientHeight);
+  if (tmRibbonBox.value.width !== vw || tmRibbonBox.value.height !== vh) {
+    tmRibbonBox.value = { width: vw, height: vh };
+  }
+
+  const hunks = result.value.hunks;
+  if (hunks.length === 0) {
+    if (tmRibbons.value.length > 0) tmRibbons.value = [];
+    return;
+  }
+
+  const blocks = sc.querySelectorAll<HTMLElement>('.merge-hunk-block');
+  if (blocks.length === 0) {
+    if (tmRibbons.value.length > 0) tmRibbons.value = [];
+    return;
+  }
+
+  const scrollTop = sc.scrollTop;
+  const minOffset = scrollTop - 48;
+  const maxOffset = scrollTop + vh + 48;
+
+  // Binary search first visible hunk block in O(log N)
+  let lo = 0;
+  let hi = blocks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const el = blocks[mid];
+    if (el.offsetTop + el.offsetHeight < minOffset) lo = mid + 1;
+    else hi = mid;
+  }
+
+  const scRect = sc.getBoundingClientRect();
+  let lbX1 = 0;
+  let lbX2 = 0;
+  let brX1 = 0;
+  let brX2 = 0;
+  let bridgesMeasured = false;
+  const clampY = (y: number) => Math.max(-48, Math.min(vh + 48, y));
+  const out: MergeRibbonPath[] = [];
+
+  for (let i = lo; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.offsetTop > maxOffset) break;
+
+    const hunkIdxAttr = block.getAttribute('data-merge-hunk');
+    if (hunkIdxAttr == null) continue;
+    const hunkId = Number.parseInt(hunkIdxAttr, 10);
+    const hunk = hunks[hunkId] ?? hunks.find((item) => item.id === hunkId);
+    if (!hunk || hunk.kind === 'equal') continue;
+
+    const cols = block.querySelector<HTMLElement>('.mh-cols');
+    if (!cols) continue;
+
+    if (!bridgesMeasured) {
+      const lbBridge = cols.querySelector<HTMLElement>('.mh-bridge-lb');
+      const brBridge = cols.querySelector<HTMLElement>('.mh-bridge-br');
+      if (!lbBridge || !brBridge) {
+        if (tmRibbons.value.length > 0) tmRibbons.value = [];
+        return;
+      }
+      const lbRect = lbBridge.getBoundingClientRect();
+      const brRect = brBridge.getBoundingClientRect();
+      lbX1 = lbRect.left - scRect.left;
+      lbX2 = lbRect.right - scRect.left;
+      brX1 = brRect.left - scRect.left;
+      brX2 = brRect.right - scRect.left;
+      if (lbX2 <= lbX1 || brX2 <= brX1) {
+        if (tmRibbons.value.length > 0) tmRibbons.value = [];
+        return;
+      }
+      bridgesMeasured = true;
+    }
+
+    const colsTop = cols.getBoundingClientRect().top - scRect.top;
+    const leftPane = cols.querySelector<HTMLElement>('.mh-pane.left');
+    const basePane = cols.querySelector<HTMLElement>('.mh-pane.base');
+    const rightPane = cols.querySelector<HTMLElement>('.mh-pane.right');
+
+    const [lY1Raw, lY2Raw] = measurePaneBand(leftPane, hunk.leftLines.length, scRect.top, colsTop + 4);
+    const [bY1Raw, bY2Raw] = measurePaneBand(basePane, hunk.baseLines.length, scRect.top, colsTop + 4);
+    const [rY1Raw, rY2Raw] = measurePaneBand(rightPane, hunk.rightLines.length, scRect.top, colsTop + 4);
+
+    if (Math.max(lY2Raw, bY2Raw, rY2Raw) < -24 || Math.min(lY1Raw, bY1Raw, rY1Raw) > vh + 24) {
+      continue;
+    }
+
+    const lY1 = clampY(lY1Raw);
+    const lY2 = clampY(lY2Raw);
+    const bY1 = clampY(bY1Raw);
+    const bY2 = clampY(bY2Raw);
+    const rY1 = clampY(rY1Raw);
+    const rY2 = clampY(rY2Raw);
+
+    const tone = resolveMergeRibbonTone(hunk);
+    const isActive = activeConflictHunkId.value === hunk.id;
+    const isHovered = hoveredMergeHunkId.value === hunk.id;
+
+    const connectLeftBase =
+      hunk.kind === 'leftChanged' ||
+      hunk.kind === 'bothSame' ||
+      hunk.kind === 'conflict' ||
+      Boolean(hunk.wordAutoMerged);
+    const connectBaseRight =
+      hunk.kind === 'rightChanged' ||
+      hunk.kind === 'bothSame' ||
+      hunk.kind === 'conflict' ||
+      Boolean(hunk.wordAutoMerged);
+
+    if (connectLeftBase) {
+      const p = buildBridgePath(lbX1, lbX2, lY1, lY2, bY1, bY2);
+      out.push({
+        key: `lb-${hunk.id}`,
+        hunkId: hunk.id,
+        tone,
+        ...p,
+        active: isActive,
+        hovered: isHovered,
+      });
+    }
+    if (connectBaseRight) {
+      const p = buildBridgePath(brX1, brX2, bY1, bY2, rY1, rY2);
+      out.push({
+        key: `br-${hunk.id}`,
+        hunkId: hunk.id,
+        tone,
+        ...p,
+        active: isActive,
+        hovered: isHovered,
+      });
+    }
+  }
+
+  tmRibbons.value = out;
+}
+
+function scheduleMergeRibbonUpdate() {
+  if (!showMergeRibbons.value) {
+    if (tmRibbons.value.length > 0) tmRibbons.value = [];
+    return;
+  }
+  if (tmRibbonRafId != null) return;
+  tmRibbonRafId = window.requestAnimationFrame(updateMergeRibbonsNow);
+}
+
+function onMergeTopScroll() {
+  updateTopViewportThumb();
+  scheduleMergeRibbonUpdate();
+}
+
+function onMergeHunkHover(hunkId: number | null) {
+  if (hoveredMergeHunkId.value !== hunkId) {
+    hoveredMergeHunkId.value = hunkId;
+    scheduleMergeRibbonUpdate();
+  }
+}
+
+function toggleMergeRibbons() {
+  showMergeRibbons.value = !showMergeRibbons.value;
+  if (!showMergeRibbons.value) {
+    tmRibbons.value = [];
+  } else {
+    void nextTick(scheduleMergeRibbonUpdate);
+  }
+}
 
 // ---------- Tree-Aware Structured 3-Way Semantic Merge (v1.10) ----------
 const showStructuredPopover = ref(false);
@@ -342,14 +642,20 @@ const expandedEqualHunks = shallowRef<Set<number>>(new Set());
 function toggleFoldUnchangedHunks() {
   foldUnchangedHunks.value = !foldUnchangedHunks.value;
   expandedEqualHunks.value = new Set();
-  void nextTick(updateTopViewportThumb);
+  void nextTick(() => {
+    updateTopViewportThumb();
+    scheduleMergeRibbonUpdate();
+  });
 }
 
 function expandEqualHunk(hunkId: number) {
   const next = new Set(expandedEqualHunks.value);
   next.add(hunkId);
   expandedEqualHunks.value = next;
-  void nextTick(updateTopViewportThumb);
+  void nextTick(() => {
+    updateTopViewportThumb();
+    scheduleMergeRibbonUpdate();
+  });
 }
 
 function isEqualHunkFolded(hunk: MergeHunk): boolean {
@@ -457,8 +763,12 @@ watch(topScrollEl, (el) => {
   topScrollResizeObs = null;
   if (!el) return;
   updateTopViewportThumb();
+  scheduleMergeRibbonUpdate();
   if (typeof ResizeObserver !== 'undefined') {
-    topScrollResizeObs = new ResizeObserver(updateTopViewportThumb);
+    topScrollResizeObs = new ResizeObserver(() => {
+      updateTopViewportThumb();
+      scheduleMergeRibbonUpdate();
+    });
     topScrollResizeObs.observe(el);
   }
 });
@@ -544,6 +854,10 @@ const customOutputDirty = ref(false);
 const hasManualResolutions = ref(false);
 const activeConflictHunkId = ref<number | null>(null);
 
+watch([localWordWrap, showLineNums, activeConflictHunkId], () => {
+  void nextTick(scheduleMergeRibbonUpdate);
+});
+
 interface MergeUndoSnapshot {
   hunkStates: Array<{ id: number; resolution: MergeResolution }>;
   customOutputMode: boolean;
@@ -628,6 +942,7 @@ function restoreMergeSnapshot(snap: MergeUndoSnapshot) {
   hasManualResolutions.value = snap.hasManualResolutions;
   customUndoCaptured = false;
   updateStatus();
+  void nextTick(scheduleMergeRibbonUpdate);
 }
 
 function pushMergeUndo() {
@@ -828,11 +1143,12 @@ async function loadAllAndMerge(promptIfDirty = false) {
   }
 
   const seq = ++mergeSeq;
+  const lPath = leftPathIn.value.trim();
+  const bPath = basePathIn.value.trim();
+  const rPath = rightPathIn.value.trim();
   try {
-    const lPath = leftPathIn.value.trim();
-    const bPath = basePathIn.value.trim();
-    const rPath = rightPathIn.value.trim();
     const hasPaths = Boolean(lPath || bPath || rPath);
+    largeThreeWayActive.value = false;
 
     let detectedMeta: { encoding: string; eol: string; bom: boolean } | null = null;
 
@@ -897,7 +1213,18 @@ async function loadAllAndMerge(promptIfDirty = false) {
     }
     await recomputeMerge(seq);
   } catch (err) {
-    emit('notify', String(err), 'error');
+    const msg = String(err);
+    if (
+      isTauriRuntime() &&
+      lPath &&
+      bPath &&
+      rPath &&
+      (msg.includes('超过文本对比上限') || msg.includes('exceeds') || msg.includes('FileTooLarge'))
+    ) {
+      await loadLargeThreeWayWindow(0);
+      return;
+    }
+    emit('notify', msg, 'error');
   }
 }
 
@@ -907,6 +1234,7 @@ async function recomputeMerge(existingSeq?: number) {
     const mergeOpts: MergeOptions = {
       ignoreCase: mergeIgnoreCase.value,
       ignoreWhitespace: mergeIgnoreWhitespace.value,
+      autoResolveWordLevel: mergeAutoResolveWordLevel.value,
       ...(manualAnchors.value.length > 0
         ? { manualAnchors: manualAnchors.value.map((a) => ({ ...a })) }
         : {}),
@@ -925,7 +1253,10 @@ async function recomputeMerge(existingSeq?: number) {
     customUndoCaptured = false;
     updateStatus();
     checkRecoverableMergeDraft();
-    void nextTick(updateTopViewportThumb);
+    void nextTick(() => {
+      updateTopViewportThumb();
+      scheduleMergeRibbonUpdate();
+    });
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -1071,6 +1402,10 @@ const resolvedConflictsCount = computed(
   () => allConflictHunks.value.length - unresolvedConflicts.value.length,
 );
 
+const wordAutoMergedCount = computed<number>(
+  () => (result.value?.hunks ?? []).filter((h) => Boolean(h.wordAutoMerged)).length,
+);
+
 const mergedPreviewLines = computed<string[]>(() => {
   const txt = mergedPreviewText.value;
   return txt === '' ? [''] : txt.split('\n');
@@ -1138,6 +1473,10 @@ const customGutterWindow = computed(() => {
 });
 
 watch(previewScrollEl, (el) => {
+  if (tmRibbonRafId != null) {
+    window.cancelAnimationFrame(tmRibbonRafId);
+    tmRibbonRafId = null;
+  }
   previewResizeObserver?.disconnect();
   previewResizeObserver = null;
   if (!el) return;
@@ -1222,6 +1561,7 @@ async function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm
     customOutputText.value = result.value.mergedText;
     customOutputDirty.value = false;
     triggerRef(result);
+    void nextTick(scheduleMergeRibbonUpdate);
   }
   updateStatus();
 }
@@ -1240,6 +1580,7 @@ async function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase'
     customOutputText.value = result.value.mergedText;
     customOutputDirty.value = false;
     triggerRef(result);
+    void nextTick(scheduleMergeRibbonUpdate);
   }
   updateStatus();
   const choiceLabel =
@@ -1627,6 +1968,10 @@ onBeforeUnmount(() => {
     window.clearTimeout(mergeSearchDebounceTimer);
     mergeSearchDebounceTimer = null;
   }
+  if (tmRibbonRafId != null) {
+    window.cancelAnimationFrame(tmRibbonRafId);
+    tmRibbonRafId = null;
+  }
   previewResizeObserver?.disconnect();
   previewResizeObserver = null;
   customEditorResizeObserver?.disconnect();
@@ -1740,6 +2085,36 @@ onBeforeUnmount(() => {
       <label class="tm-rule-check">
         <input v-model="mergeIgnoreWhitespace" type="checkbox" @change="recomputeMerge()" /> {{ t('wsAll') }}
       </label>
+      <label
+        class="tm-rule-check tm-word-merge-check"
+        :title="tr('当左右两侧修改同一行内的不同词段时，自动执行行内词级三路合并以减少冲突', 'Auto-resolve non-overlapping intra-line word edits into clean merged lines')"
+      >
+        <input
+          v-model="mergeAutoResolveWordLevel"
+          type="checkbox"
+          data-testid="chk-tm-word-auto-merge"
+          @change="recomputeMerge()"
+        />
+        {{ tr('行内词级自动合并', 'Word-Level Auto-Merge') }}
+      </label>
+      <span
+        v-if="wordAutoMergedCount > 0"
+        class="tm-word-merged-pill"
+        data-testid="stat-tm-word-merged-count"
+      >
+        {{ wordAutoMergedCount }} {{ tr('词级合并', 'Word-Merged') }}
+      </span>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: showMergeRibbons }"
+        :aria-pressed="showMergeRibbons"
+        data-testid="btn-tm-toggle-ribbons"
+        :title="tr('显示/隐藏三栏间平滑贝塞尔差异桥接连线', 'Toggle smooth Bezier diff bridge ribbons between Left, Base & Right')"
+        @click="toggleMergeRibbons"
+      >
+        ∿ {{ tr('差异连线', 'Ribbons') }}
+      </button>
       <button
         type="button"
         class="btn sm"
@@ -1862,6 +2237,33 @@ onBeforeUnmount(() => {
       >
         {{ t('docOpenHex') }}
       </button>
+    </div>
+
+    <!-- Large-File (>64 MB) 3-Way Window Navigation Bar -->
+    <div v-if="largeThreeWayActive" class="tm-large-window-bar" data-testid="tm-large-window-bar">
+      <span class="mono">
+        {{ tr('大文件三路分窗模式', 'Large 3-Way Window') }}
+        #{{ largeThreeWayWindowIdx + 1 }}/{{ largeThreeWayTotalWindows }}
+        (L{{ largeThreeWayLeftStart }} · B{{ largeThreeWayBaseStart }} · R{{ largeThreeWayRightStart }})
+      </span>
+      <div class="tm-large-window-actions">
+        <button
+          type="button"
+          class="btn xs"
+          :disabled="largeThreeWayWindowIdx <= 0"
+          @click="loadLargeThreeWayWindow(largeThreeWayWindowIdx - 1)"
+        >
+          {{ tr('上一窗口', 'Prev Window') }}
+        </button>
+        <button
+          type="button"
+          class="btn xs"
+          :disabled="largeThreeWayWindowIdx + 1 >= largeThreeWayTotalWindows"
+          @click="loadLargeThreeWayWindow(largeThreeWayWindowIdx + 1)"
+        >
+          {{ tr('下一窗口', 'Next Window') }}
+        </button>
+      </div>
     </div>
 
     <!-- Inline Search Bar (Ctrl+F) -->
@@ -2151,7 +2553,32 @@ onBeforeUnmount(() => {
     <div v-if="result" class="merge-layout">
       <div class="merge-top-stage">
       <!-- Top 3 synchronized columns -->
-      <div ref="topScrollEl" class="merge-top-scroll" @scroll.passive="updateTopViewportThumb">
+      <div ref="topScrollEl" class="merge-top-scroll" @scroll.passive="onMergeTopScroll">
+        <!-- Sticky-Viewport O(visible) SVG Bezier Diff Bridge Ribbons -->
+        <div v-if="showMergeRibbons" class="tm-ribbon-sticky">
+          <svg
+            class="tm-ribbon-svg"
+            data-testid="tm-bezier-ribbons"
+            :style="{
+              width: `${tmRibbonBox.width}px`,
+              height: `${tmRibbonBox.height}px`,
+            }"
+            :viewBox="`0 0 ${Math.max(1, tmRibbonBox.width)} ${Math.max(1, tmRibbonBox.height)}`"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <g
+              v-for="rb in tmRibbons"
+              :key="rb.key"
+              :class="['tm-ribbon-group', `tmr-${rb.tone}`, { active: rb.active, hovered: rb.hovered }]"
+            >
+              <path :d="rb.fillPath" class="tm-ribbon-fill" />
+              <path :d="rb.topPath" class="tm-ribbon-edge" />
+              <path :d="rb.bottomPath" class="tm-ribbon-edge" />
+            </g>
+          </svg>
+        </div>
+
         <div
           v-for="hunk in result.hunks"
           :key="hunk.id"
@@ -2161,11 +2588,14 @@ onBeforeUnmount(() => {
             `mk-${hunk.kind}`,
             {
               resolved: hunk.kind === 'conflict' && hunk.resolution !== 'unresolved',
+              'is-word-merged': Boolean(hunk.wordAutoMerged),
               'merge-hunk-active': activeConflictHunkId === hunk.id,
               'merge-hunk-match': !customOutputMode && mergeSearchHunkSet.has(hunk.id),
               'merge-hunk-match-active': activeSearchHunkId === hunk.id,
             },
           ]"
+          @mouseenter="onMergeHunkHover(hunk.kind !== 'equal' ? hunk.id : null)"
+          @mouseleave="onMergeHunkHover(null)"
         >
           <!-- Conflict Action Bar -->
           <div v-if="hunk.kind !== 'equal'" class="mh-bar">
@@ -2180,6 +2610,13 @@ onBeforeUnmount(() => {
                 → {{ tr('右侧修改（已自动合并）', 'Right changed (auto-merged)') }}
               </template>
               <template v-else>{{ tr('双方一致修改', 'Both modified identically') }}</template>
+              <span
+                v-if="hunk.wordAutoMerged"
+                class="tm-word-merged-pill"
+                data-testid="badge-tm-word-merged"
+              >
+                {{ tr('词级合并', 'Word-Merged') }}
+              </span>
             </span>
             <div class="mh-actions">
               <button
@@ -2200,19 +2637,21 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-if="isEqualHunkFolded(hunk)">
-            <div class="mh-cols">
+            <div class="mh-cols" :class="{ 'with-ribbons': showMergeRibbons }">
               <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
                 <div v-for="(line, li) in hunk.leftLines.slice(0, getEqualFoldInfo(hunk).headCount)" :key="`h-${li}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + li }}</span>
                   <span class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </div>
+              <div v-if="showMergeRibbons" class="mh-bridge mh-bridge-lb" aria-hidden="true" />
               <div class="mh-pane base selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
                 <div v-for="(line, bi) in hunk.baseLines.slice(0, getEqualFoldInfo(hunk).headCount)" :key="`h-${bi}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.baseStart + bi }}</span>
                   <span class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </div>
+              <div v-if="showMergeRibbons" class="mh-bridge mh-bridge-br" aria-hidden="true" />
               <div class="mh-pane right selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
                 <div v-for="(line, ri) in hunk.rightLines.slice(0, getEqualFoldInfo(hunk).headCount)" :key="`h-${ri}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + ri }}</span>
@@ -2228,19 +2667,21 @@ onBeforeUnmount(() => {
             >
               ⋯ {{ getEqualFoldInfo(hunk).hiddenCount }} · {{ t('expandAll') }}
             </button>
-            <div class="mh-cols">
+            <div class="mh-cols" :class="{ 'with-ribbons': showMergeRibbons }">
               <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
                 <div v-for="(line, li) in hunk.leftLines.slice(getEqualFoldInfo(hunk).tailStart)" :key="`t-${li}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + getEqualFoldInfo(hunk).tailStart + li }}</span>
                   <span class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </div>
+              <div v-if="showMergeRibbons" class="mh-bridge mh-bridge-lb" aria-hidden="true" />
               <div class="mh-pane base selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
                 <div v-for="(line, bi) in hunk.baseLines.slice(getEqualFoldInfo(hunk).tailStart)" :key="`t-${bi}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.baseStart + getEqualFoldInfo(hunk).tailStart + bi }}</span>
                   <span class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </div>
+              <div v-if="showMergeRibbons" class="mh-bridge mh-bridge-br" aria-hidden="true" />
               <div class="mh-pane right selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
                 <div v-for="(line, ri) in hunk.rightLines.slice(getEqualFoldInfo(hunk).tailStart)" :key="`t-${ri}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + getEqualFoldInfo(hunk).tailStart + ri }}</span>
@@ -2250,7 +2691,7 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
-          <div v-else class="mh-cols">
+          <div v-else class="mh-cols" :class="{ 'with-ribbons': showMergeRibbons }">
             <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
               <template v-if="hunk.leftLines.length > 0">
                 <div v-for="(line, li) in hunk.leftLines" :key="li" class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -2277,6 +2718,7 @@ onBeforeUnmount(() => {
                 <span class="mh-code">&nbsp;</span>
               </div>
             </div>
+            <div v-if="showMergeRibbons" class="mh-bridge mh-bridge-lb" aria-hidden="true" />
             <div class="mh-pane base selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
               <template v-if="hunk.baseLines.length > 0">
                 <div v-for="(line, bi) in hunk.baseLines" :key="bi" class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -2295,6 +2737,7 @@ onBeforeUnmount(() => {
                 <span class="mh-code">&nbsp;</span>
               </div>
             </div>
+            <div v-if="showMergeRibbons" class="mh-bridge mh-bridge-br" aria-hidden="true" />
             <div class="mh-pane right selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
               <template v-if="hunk.rightLines.length > 0">
                 <div v-for="(line, ri) in hunk.rightLines" :key="ri" class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -2508,9 +2951,126 @@ onBeforeUnmount(() => {
   border-bottom: 2px solid var(--border);
 }
 .merge-top-scroll {
+  position: relative;
   flex: 1;
   min-width: 0;
   overflow: auto;
+}
+.tm-ribbon-sticky {
+  position: sticky;
+  top: 0;
+  left: 0;
+  height: 0;
+  width: 100%;
+  overflow: visible;
+  z-index: 3;
+  pointer-events: none;
+}
+.tm-ribbon-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  overflow: hidden;
+  pointer-events: none;
+}
+.tm-ribbon-fill {
+  stroke: none;
+  transition: fill-opacity 0.12s ease;
+}
+.tm-ribbon-edge {
+  fill: none;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.tm-ribbon-group.tmr-conflict .tm-ribbon-fill {
+  fill: var(--diff-red);
+  fill-opacity: 0.2;
+}
+.tm-ribbon-group.tmr-conflict .tm-ribbon-edge {
+  stroke: var(--diff-red);
+  stroke-opacity: 0.6;
+}
+.tm-ribbon-group.tmr-left .tm-ribbon-fill {
+  fill: var(--diff-blue);
+  fill-opacity: 0.18;
+}
+.tm-ribbon-group.tmr-left .tm-ribbon-edge {
+  stroke: var(--diff-blue);
+  stroke-opacity: 0.56;
+}
+.tm-ribbon-group.tmr-right .tm-ribbon-fill {
+  fill: var(--diff-green);
+  fill-opacity: 0.19;
+}
+.tm-ribbon-group.tmr-right .tm-ribbon-edge {
+  stroke: var(--diff-green);
+  stroke-opacity: 0.56;
+}
+.tm-ribbon-group.tmr-wordMerged .tm-ribbon-fill {
+  fill: var(--diff-teal, #0d9488);
+  fill-opacity: 0.2;
+}
+.tm-ribbon-group.tmr-wordMerged .tm-ribbon-edge {
+  stroke: var(--diff-teal, #0d9488);
+  stroke-opacity: 0.62;
+}
+.tm-ribbon-group.tmr-resolved .tm-ribbon-fill {
+  fill: var(--diff-green);
+  fill-opacity: 0.14;
+}
+.tm-ribbon-group.tmr-resolved .tm-ribbon-edge {
+  stroke: var(--diff-green);
+  stroke-opacity: 0.45;
+}
+.tm-ribbon-group.hovered .tm-ribbon-fill,
+.tm-ribbon-group.active .tm-ribbon-fill {
+  fill-opacity: 0.34;
+}
+.tm-ribbon-group.hovered .tm-ribbon-edge,
+.tm-ribbon-group.active .tm-ribbon-edge {
+  stroke-opacity: 0.9;
+  stroke-width: 1.35;
+}
+.tm-word-merged-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  margin-inline-start: 6px;
+  border-radius: 10px;
+  background: rgba(13, 148, 136, 0.14);
+  border: 1px solid rgba(13, 148, 136, 0.48);
+  color: #0f766e;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+:global(:root[data-theme='dark']) .tm-word-merged-pill {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(45, 212, 191, 0.5);
+  color: #5eead4;
+}
+.merge-hunk-block.is-word-merged .mh-bar {
+  background: rgba(13, 148, 136, 0.1);
+}
+.tm-large-window-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--diff-amber-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.8px;
+  color: var(--text-primary);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.tm-large-window-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .merge-minimap {
   position: relative;
@@ -2614,6 +3174,14 @@ onBeforeUnmount(() => {
   grid-template-columns: 1fr 1fr 1fr;
   gap: 1px;
   background: var(--border);
+}
+.mh-cols.with-ribbons {
+  grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr) 26px minmax(0, 1fr);
+}
+.mh-bridge {
+  background: var(--bg-surface);
+  pointer-events: none;
+  min-height: 100%;
 }
 .mh-pane {
   margin: 0;

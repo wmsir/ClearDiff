@@ -19,32 +19,34 @@ use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
 use cleardiff_core::{
     apply_document_extraction_with_options, atomic_write_bytes, clean_display_path,
     compare_registry_sources, decode_bytes_raw, detect_language_from_path, detect_session_kind,
-    document_format_of_path, install_license, is_live_registry_path, load_enterprise_policy,
-    load_license_status, read_text_file, read_text_file_with_options, resolve_user_path,
-    run_local_ocr_on_image, run_local_ocr_on_pdf, validate_path, DocumentExtractOptions,
-    EffectivePolicyDto, LineEnding, OcrOptions, RegDiffStatus, SessionKind, SessionStoreData,
-    TextFileDocument, TextReadOptions,
+    document_format_of_path, export_docx_redline_file, install_license, is_live_registry_path,
+    load_enterprise_policy, load_license_status, read_text_file, read_text_file_with_options,
+    resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf, validate_path,
+    DocumentExtractOptions, EffectivePolicyDto, LineEnding, OcrOptions, RegDiffStatus, SessionKind,
+    SessionStoreData, TextFileDocument, TextReadOptions,
 };
 use cleardiff_diff::{
     apply_patch_text, apply_patch_to_directory, compare_semantic, diff_texts,
     export_document_redline_html_localized, export_text_diff_html, export_unified_patch,
-    merge_three_way, merge_three_way_structured, DiffAlgorithmKind, DiffRowKind,
-    DirectoryPatchAction, MergeHunkKind, PatchApplyOptions, SemanticChangeKind, StructuredFormat,
-    TextDiffOptions, WhitespaceRule,
+    merge_three_way_structured, merge_three_way_with_options, DiffAlgorithmKind, DiffRowKind,
+    DirectoryPatchAction, MergeHunkKind, MergeOptions, PatchApplyOptions, SemanticChangeKind,
+    StructuredFormat, TextDiffOptions, WhitespaceRule,
 };
 use cleardiff_fs::{
-    compare_folders, compare_folders_three_way, execute_folder_merge_with_options,
+    build_sync_state_db_from_compare, compare_folders, compare_folders_three_way,
+    default_sync_state_db_path, execute_folder_merge_with_options,
     execute_folder_sync_with_config, export_folder_diff_csv, export_folder_diff_html,
-    export_linked_folder_html_report, export_sync_plan_html_localized, list_portable_devices,
-    plan_folder_sync, save_folder_snapshot, AlignmentOverrideRule, CompareCriteria,
-    FolderCompareOptions, FolderCompareResult, FolderDiffStatus, FolderMergeAction, SyncActionKind,
-    SyncExecutionReport, SyncOptions, SyncPlan, SyncPreset,
+    export_linked_folder_html_report, export_sync_plan_html_localized, generate_checksum_manifest,
+    list_portable_devices, load_sync_state_db, plan_folder_sync, plan_stateful_two_way_sync,
+    save_folder_snapshot, save_sync_state_db, verify_checksum_manifest, AlignmentOverrideRule,
+    CompareCriteria, FolderCompareOptions, FolderCompareResult, FolderDiffStatus,
+    FolderMergeAction, SyncActionKind, SyncExecutionReport, SyncOptions, SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
     REF_WORKING_TREE,
 };
-use cleardiff_hex::scan_hex_diff;
+use cleardiff_hex::{apply_binary_patch, export_binary_patch, scan_hex_diff};
 use cleardiff_media::{
     compare_file_info, compare_image_metadata, compare_images, export_image_diff_html_localized,
     is_version_or_audio_path,
@@ -55,7 +57,8 @@ use cleardiff_remote::{
     SideSource, MAX_REMOTE_FILE_BYTES,
 };
 use cleardiff_table::{
-    compare_table_files, export_table_diff_csv, export_table_diff_html, TableCompareOptions,
+    compare_sqlite_schemas, compare_table_files, export_table_diff_csv, export_table_diff_html,
+    SqliteSchemaDiffKind, TableCompareOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -447,6 +450,24 @@ pub struct CliOptions {
     pub merge: bool,
     /// Use tree-aware structured 3-way semantic merge (JSON/YAML/XML/TOML) with `--merge`.
     pub semantic_merge: bool,
+    /// Enable intra-line word-level auto-merge for non-overlapping 3-way line conflicts (`--word-merge`).
+    pub word_merge: bool,
+    /// Export native Word `.docx` tracked-changes redline report (`--docx-redline <out.docx>`).
+    pub docx_redline: Option<String>,
+    /// Use stateful `.cdsyncdb` deletion-tracking database during two-way sync (`--stateful-sync`).
+    pub stateful_sync: bool,
+    /// Compare and sync Windows RHSA file attributes (`--win-attrs`).
+    pub win_attrs: bool,
+    /// Cap folder sync copy throughput in bytes/second (`--max-bps <bytes_per_sec>`).
+    pub max_bps: Option<u64>,
+    /// Generate a folder checksum manifest (`--generate-manifest <sha256|md5|crc32>`).
+    pub generate_manifest: Option<String>,
+    /// Verify a folder against a checksum manifest file (`--verify-manifest <file>`).
+    pub verify_manifest: Option<String>,
+    /// Compare two SQLite database schemas and emit DDL diff / migration SQL (`--schema-diff`).
+    pub schema_diff: bool,
+    /// Generate or apply an IPS/BPS binary patch (`--binary-patch <ips|bps>`).
+    pub binary_patch: Option<String>,
     /// Conflict resolution strategy for headless `--merge` (`markers|ours|theirs|fail`).
     pub conflict_policy: Option<String>,
     /// 1-based inclusive text column ranges to ignore (`--ignore-columns 1-23,80-100`).
@@ -504,10 +525,16 @@ const HEADLESS_FLAGS: &[&str] = &[
     "-o",
     "--format",
     "--linked-html",
+    "--docx-redline",
     "--sync",
     "--merge",
     "--semantic-merge",
+    "--word-merge",
     "--apply-patch",
+    "--generate-manifest",
+    "--verify-manifest",
+    "--schema-diff",
+    "--binary-patch",
     "--script",
     "--session",
     "--snapshot",
@@ -683,6 +710,42 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--sync" => opts.sync_preset = Some(take_value("--sync")?),
             "--merge" => opts.merge = true,
             "--semantic-merge" => opts.semantic_merge = true,
+            "--word-merge" => opts.word_merge = true,
+            "--docx-redline" => opts.docx_redline = Some(take_value("--docx-redline")?),
+            "--stateful-sync" => opts.stateful_sync = true,
+            "--win-attrs" => opts.win_attrs = true,
+            "--max-bps" => {
+                let raw_bps = take_value("--max-bps")?;
+                let bps = raw_bps.trim().parse::<u64>().map_err(|_| {
+                    format!("invalid --max-bps '{raw_bps}' (expected positive integer bytes/sec)")
+                })?;
+                if bps == 0 {
+                    return Err("--max-bps must be greater than 0".into());
+                }
+                opts.max_bps = Some(bps);
+            }
+            "--generate-manifest" => {
+                let algo = take_value("--generate-manifest")?;
+                let norm = algo.trim().to_ascii_lowercase();
+                if !matches!(norm.as_str(), "sha256" | "sha-256" | "md5" | "crc32" | "crc-32") {
+                    return Err(format!(
+                        "unsupported --generate-manifest algorithm '{algo}' (expected sha256|md5|crc32)"
+                    ));
+                }
+                opts.generate_manifest = Some(norm);
+            }
+            "--verify-manifest" => opts.verify_manifest = Some(take_value("--verify-manifest")?),
+            "--schema-diff" => opts.schema_diff = true,
+            "--binary-patch" => {
+                let fmt = take_value("--binary-patch")?;
+                let norm = fmt.trim().to_ascii_lowercase();
+                if norm != "ips" && norm != "bps" {
+                    return Err(format!(
+                        "unsupported --binary-patch format '{fmt}' (expected ips|bps)"
+                    ));
+                }
+                opts.binary_patch = Some(norm);
+            }
             "--conflict-policy" => opts.conflict_policy = Some(take_value("--conflict-policy")?),
             "--ignore-columns" => {
                 let raw_cols = take_value("--ignore-columns")?;
@@ -1095,6 +1158,7 @@ fn run_text_or_document(
     is_document: bool,
     rich_doc: bool,
     enable_ocr: bool,
+    docx_redline_out: Option<&Path>,
 ) -> Result<CompareRunOutput, String> {
     if is_document
         && document_format_of_path(left).is_none()
@@ -1102,7 +1166,7 @@ fn run_text_or_document(
         && !(enable_ocr && (is_ocr_image_path(left) || is_ocr_image_path(right)))
     {
         return Err(
-            "--kind document requires at least one office/PDF document (.docx/.doc/.odt/.rtf/.pptx/.ppt/.odp/.pdf)"
+            "--kind document requires at least one office/PDF/OFD/EPUB document (.docx/.doc/.odt/.rtf/.pptx/.ppt/.odp/.pdf/.ofd/.epub)"
                 .into(),
         );
     }
@@ -1117,7 +1181,23 @@ fn run_text_or_document(
             read_text_strict_eol(right, pdf_password)?,
         )
     };
-    let diff = diff_texts(&l, &r, &rules.text);
+    let mut diff_opts = rules.text.clone();
+    if docx_redline_out.is_some() {
+        diff_opts.compute_inline = true;
+    }
+    let diff = diff_texts(&l, &r, &diff_opts);
+    if let Some(docx_path) = docx_redline_out {
+        let paragraphs = crate::commands::diff_result_to_docx_redline_paragraphs(&diff);
+        let title = format!("ClearDiff Redline: {left_label} -> {right_label}");
+        export_docx_redline_file(
+            &clean_display_path(docx_path),
+            &title,
+            "ClearDiff",
+            &paragraphs,
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let s = &diff.stats;
     let identical = s.changed_lines + s.left_only_lines + s.right_only_lines == 0;
     let title_kind = if is_document { "Document" } else { "Text" };
@@ -1356,6 +1436,7 @@ fn build_folder_compare_options(
         alignment_overrides: opts_cli.alignment_overrides.clone(),
         ignore_folder_structure: opts_cli.ignore_folder_structure,
         compare_extended_attrs: opts_cli.compare_xattr,
+        compare_win_attributes: opts_cli.win_attrs,
         ignore_dst_one_hour: opts_cli.ignore_dst_one_hour,
         timezone_offset_hours: opts_cli.timezone_offset_hours,
         ..Default::default()
@@ -2049,7 +2130,15 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         return Err("--sync requires two existing directory paths".into());
     }
     let cmp = compare_folders(&left, &right, &cmp_opts).map_err(|e| e.to_string())?;
-    let plan = plan_folder_sync(&cmp, preset);
+    let use_stateful = opts.stateful_sync && preset == SyncPreset::TwoWayUpdate;
+    let state_dir = default_cli_workspace_dir().join("sync-state");
+    let db_path = default_sync_state_db_path(&state_dir, &display(&left), &display(&right));
+    let plan = if use_stateful {
+        let prev_db = load_sync_state_db(&db_path).map_err(|e| e.to_string())?;
+        plan_stateful_two_way_sync(&cmp, prev_db.as_ref())
+    } else {
+        plan_folder_sync(&cmp, preset)
+    };
     let actionable = plan.items.iter().filter(|i| i.enabled).count();
     if opts.dry_run {
         let summary = format!(
@@ -2072,6 +2161,9 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         backup_dir: None,
         sync_permissions: false,
         verify_after_copy: opts.verify_after_copy,
+        max_bytes_per_sec: opts.max_bps,
+        max_parallel_jobs: None,
+        sync_win_attributes: opts.win_attrs,
     };
     let exec = execute_folder_sync_with_config(&left, &right, &plan.items, &sync_opts)
         .map_err(|e| e.to_string())?;
@@ -2088,13 +2180,20 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             reasons.join("; ")
         ));
     }
+    if use_stateful {
+        let post_cmp = compare_folders(&left, &right, &cmp_opts).map_err(|e| e.to_string())?;
+        let new_db = build_sync_state_db_from_compare(&post_cmp);
+        let _ = std::fs::create_dir_all(&state_dir);
+        save_sync_state_db(&db_path, &new_db).map_err(|e| e.to_string())?;
+    }
     let verify_suffix = if opts.verify_after_copy {
         format!(", verified {}", exec.verified_files)
     } else {
         String::new()
     };
+    let stateful_suffix = if use_stateful { ", stateful=true" } else { "" };
     let summary = format!(
-        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}{verify_suffix}",
+        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}{verify_suffix}{stateful_suffix}",
         exec.copied_files,
         exec.bytes_transferred,
         exec.deleted_items,
@@ -2285,7 +2384,12 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
             }),
         });
     }
-    let merged = merge_three_way(&l_txt, &b_txt, &r_txt);
+    let merge_opts = MergeOptions {
+        auto_resolve_word_level: opts.word_merge,
+        ..Default::default()
+    };
+    let merged = merge_three_way_with_options(&l_txt, &b_txt, &r_txt, &merge_opts);
+    let word_auto_merged = merged.hunks.iter().filter(|h| h.word_auto_merged).count();
     let mut conflicts = 0usize;
     let mut out_lines: Vec<String> = Vec::new();
     for h in &merged.hunks {
@@ -2325,10 +2429,15 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
         }
     }
     let clean = conflicts == 0 || matches!(policy_mode.as_str(), "ours" | "theirs");
+    let word_suffix = if opts.word_merge {
+        format!(", word-auto-merged={word_auto_merged}")
+    } else {
+        String::new()
+    };
     Ok(HeadlessOutcome {
         identical: clean,
         summary: format!(
-            "[merge-text] {} hunk(s), {} conflict(s) (policy={policy_mode})",
+            "[merge-text] {} hunk(s), {} conflict(s){word_suffix} (policy={policy_mode})",
             merged.hunks.len(),
             conflicts
         ),
@@ -3080,6 +3189,9 @@ fn execute_batch_script_text_inner(
                         backup_dir: None,
                         sync_permissions: false,
                         verify_after_copy,
+                        max_bytes_per_sec: None,
+                        max_parallel_jobs: None,
+                        sync_win_attributes: false,
                     };
                     let exec =
                         execute_folder_sync_with_config(&lp, &rp, &plan.items, &sync_opts)
@@ -3650,6 +3762,262 @@ fn run_single_file_ocr(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     })
 }
 
+fn run_headless_generate_manifest(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    let algo = opts
+        .generate_manifest
+        .as_deref()
+        .ok_or("missing --generate-manifest algorithm")?;
+    let root_raw = opts
+        .positional
+        .first()
+        .ok_or("--generate-manifest expects <folder>")?;
+    let root = resolve_cli_path(root_raw)?;
+    let res = generate_checksum_manifest(&display(&root), algo, 0).map_err(|e| e.to_string())?;
+    let out_target = opts.output.as_deref().or(opts.report.as_deref());
+    let format = resolve_report_format(opts)?;
+    let payload = if format == Some(ReportFormat::Json) {
+        let mut s = serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?;
+        s.push('\n');
+        s
+    } else {
+        res.manifest_text.clone()
+    };
+    let written = match out_target {
+        Some("-") | None => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(payload.as_bytes());
+            let _ = out.flush();
+            Some("-".to_string())
+        }
+        Some(p) => {
+            let dest = resolve_cli_path(p)?;
+            atomic_write_bytes(&dest, payload.as_bytes()).map_err(|e| format!("{p}: {e}"))?;
+            Some(display(&dest))
+        }
+    };
+    Ok(HeadlessOutcome {
+        identical: true,
+        summary: format!(
+            "[manifest-gen] algorithm={}, files={}, bytes={}",
+            res.algorithm, res.file_count, res.total_bytes
+        ),
+        report: written,
+    })
+}
+
+fn run_headless_verify_manifest(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    let manifest_raw = opts
+        .verify_manifest
+        .as_deref()
+        .ok_or("missing --verify-manifest <file>")?;
+    let root_raw = opts
+        .positional
+        .first()
+        .ok_or("--verify-manifest expects <folder>")?;
+    let root = resolve_cli_path(root_raw)?;
+    let manifest_path = resolve_cli_path(manifest_raw)?;
+    let manifest_meta =
+        std::fs::metadata(&manifest_path).map_err(|e| format!("{manifest_raw}: {e}"))?;
+    if manifest_meta.len() > 64 * 1024 * 1024 {
+        return Err("manifest file exceeds 64 MiB limit".into());
+    }
+    let manifest_text =
+        std::fs::read_to_string(&manifest_path).map_err(|e| format!("{manifest_raw}: {e}"))?;
+    let rep =
+        verify_checksum_manifest(&display(&root), &manifest_text).map_err(|e| e.to_string())?;
+    let identical = rep.mismatch_count == 0 && rep.missing_count == 0 && rep.error_count == 0;
+    let summary = format!(
+        "[manifest-verify] total={}, ok={}, mismatch={}, missing={}, error={}",
+        rep.total, rep.ok_count, rep.mismatch_count, rep.missing_count, rep.error_count
+    );
+    let format = resolve_report_format(opts)?;
+    let mut findings = Vec::new();
+    for item in rep.items.iter().take(MAX_STRUCTURED_FINDINGS) {
+        if item.status == "ok" {
+            continue;
+        }
+        findings.push(CliFinding {
+            rule_id: format!("cleardiff.manifest.{}", item.status),
+            level: "error".to_string(),
+            path: item.rel_path.clone(),
+            line: None,
+            message: format!(
+                "{}: expected {}, actual {}",
+                item.status,
+                item.expected,
+                item.actual.as_deref().unwrap_or("<none>")
+            ),
+        });
+    }
+    let written = match format {
+        Some(f) if f.is_structured() => {
+            let structured = CliStructuredSummary {
+                tool: "ClearDiff".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                kind: "manifest".into(),
+                left: display(&root),
+                right: display(&manifest_path),
+                identical,
+                summary: summary.clone(),
+                finding_count: findings.len(),
+                findings,
+            };
+            let content = render_structured_report(f, &structured)?;
+            write_cli_report_output(opts, &content)?
+        }
+        _ => None,
+    };
+    Ok(HeadlessOutcome {
+        identical,
+        summary,
+        report: written,
+    })
+}
+
+fn run_headless_schema_diff(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.positional.len() < 2 {
+        return Err("--schema-diff expects <left.sqlite> <right.sqlite>".into());
+    }
+    let left = resolve_cli_path(&opts.positional[0])?;
+    let right = resolve_cli_path(&opts.positional[1])?;
+    let l_disp = display(&left);
+    let r_disp = display(&right);
+    let res = compare_sqlite_schemas(&l_disp, &r_disp).map_err(|e| e.to_string())?;
+    let identical =
+        res.modified_count == 0 && res.left_only_count == 0 && res.right_only_count == 0;
+    let summary = format!(
+        "[schema-diff] equal={}, modified={}, left-only={}, right-only={}",
+        res.equal_count, res.modified_count, res.left_only_count, res.right_only_count
+    );
+    let format = resolve_report_format(opts)?;
+    let written = match format {
+        Some(f) if f.is_structured() => {
+            let mut findings = Vec::new();
+            for item in res.items.iter().take(MAX_STRUCTURED_FINDINGS) {
+                if item.status == SqliteSchemaDiffKind::Equal {
+                    continue;
+                }
+                let kind_str = match item.status {
+                    SqliteSchemaDiffKind::Modified => "modified",
+                    SqliteSchemaDiffKind::LeftOnly => "leftOnly",
+                    SqliteSchemaDiffKind::RightOnly => "rightOnly",
+                    SqliteSchemaDiffKind::Equal => "equal",
+                };
+                findings.push(CliFinding {
+                    rule_id: format!("cleardiff.schema.{kind_str}"),
+                    level: "warning".to_string(),
+                    path: format!("{}:{}", item.obj_type, item.name),
+                    line: None,
+                    message: format!(
+                        "{} '{}' ({kind_str}): +{} col(s), -{} col(s)",
+                        item.obj_type,
+                        item.name,
+                        item.added_columns.len(),
+                        item.removed_columns.len()
+                    ),
+                });
+            }
+            let structured = CliStructuredSummary {
+                tool: "ClearDiff".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                kind: "schema".into(),
+                left: l_disp,
+                right: r_disp,
+                identical,
+                summary: summary.clone(),
+                finding_count: findings.len(),
+                findings,
+            };
+            let content = render_structured_report(f, &structured)?;
+            write_cli_report_output(opts, &content)?
+        }
+        _ => {
+            if let Some(out_raw) = opts.output.as_deref().or(opts.report.as_deref()) {
+                if out_raw == "-" {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(res.migration_sql_lr.as_bytes());
+                    let _ = out.flush();
+                    Some("-".to_string())
+                } else {
+                    let dest = resolve_cli_path(out_raw)?;
+                    atomic_write_bytes(&dest, res.migration_sql_lr.as_bytes())
+                        .map_err(|e| format!("{out_raw}: {e}"))?;
+                    Some(display(&dest))
+                }
+            } else {
+                None
+            }
+        }
+    };
+    Ok(HeadlessOutcome {
+        identical,
+        summary,
+        report: written,
+    })
+}
+
+fn run_headless_binary_patch(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    let fmt = opts
+        .binary_patch
+        .as_deref()
+        .ok_or("missing --binary-patch <ips|bps>")?;
+    if opts.positional.len() < 2 {
+        return Err(if opts.apply_patch {
+            "--binary-patch --apply-patch expects <patchFile> <sourceFile> --output <outFile>"
+                .into()
+        } else {
+            "--binary-patch expects <sourceFile> <targetFile> --output <patchFile>".into()
+        });
+    }
+    let out_raw = opts
+        .output
+        .as_deref()
+        .or(opts.report.as_deref())
+        .or_else(|| opts.positional.get(2).map(String::as_str))
+        .ok_or("--binary-patch requires --output <path>")?;
+    let out_path = resolve_cli_path(out_raw)?;
+
+    if opts.apply_patch {
+        let patch_path = resolve_cli_path(&opts.positional[0])?;
+        let source_path = resolve_cli_path(&opts.positional[1])?;
+        let rep = apply_binary_patch(
+            &display(&source_path),
+            &display(&patch_path),
+            &display(&out_path),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(HeadlessOutcome {
+            identical: rep.crc_verified,
+            summary: format!(
+                "[binary-patch-apply] format={}, hunks={}, output_size={} bytes, crc_verified={}, sha256={}",
+                rep.format, rep.applied_hunks, rep.output_size, rep.crc_verified, rep.output_sha256
+            ),
+            report: Some(display(&out_path)),
+        });
+    }
+
+    let source_path = resolve_cli_path(&opts.positional[0])?;
+    let target_path = resolve_cli_path(&opts.positional[1])?;
+    let rep = export_binary_patch(
+        &display(&source_path),
+        &display(&target_path),
+        &display(&out_path),
+        fmt,
+    )
+    .map_err(|e| e.to_string())?;
+    let identical = rep.hunk_count == 0
+        && rep.source_size == rep.target_size
+        && rep.source_crc32 == rep.target_crc32;
+    Ok(HeadlessOutcome {
+        identical,
+        summary: format!(
+            "[binary-patch] format={}, hunks={}, patch_size={} bytes, sha256={}",
+            rep.format, rep.hunk_count, rep.patch_size, rep.patch_sha256
+        ),
+        report: Some(display(&out_path)),
+    })
+}
+
 /// Runs one headless comparison and writes the report (if requested).
 pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     if opts.list_mtp {
@@ -3670,6 +4038,18 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     }
     if opts.snapshot.is_some() {
         return run_headless_snapshot(opts);
+    }
+    if opts.generate_manifest.is_some() {
+        return run_headless_generate_manifest(opts);
+    }
+    if opts.verify_manifest.is_some() {
+        return run_headless_verify_manifest(opts);
+    }
+    if opts.schema_diff {
+        return run_headless_schema_diff(opts);
+    }
+    if opts.binary_patch.is_some() {
+        return run_headless_binary_patch(opts);
     }
     if opts.ocr && opts.positional.len() == 1 && opts.session.is_none() {
         return run_single_file_ocr(opts);
@@ -3705,7 +4085,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     if opts.sync_preset.is_some() {
         return run_headless_sync(opts);
     }
-    if opts.merge || opts.semantic_merge {
+    if opts.merge || opts.semantic_merge || opts.word_merge {
         return run_headless_merge(opts);
     }
     if opts.apply_patch {
@@ -3724,6 +4104,10 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             .extend(opts.ignore_columns.iter().copied());
     }
     let format = resolve_report_format(opts)?;
+    let docx_redline_path = match opts.docx_redline.as_deref() {
+        Some(raw) => Some(resolve_cli_path(raw)?),
+        None => None,
+    };
     let has_remote = is_remote_uri(left_raw) || is_remote_uri(right_raw);
     let mut linked_written: Option<String> = None;
 
@@ -3748,6 +4132,11 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         {
             return Err(
                 "--format redline is only supported for text and document comparisons".into(),
+            );
+        }
+        if docx_redline_path.is_some() && !matches!(kind, CliKind::Text | CliKind::Document) {
+            return Err(
+                "--docx-redline is only supported for text and document comparisons".into(),
             );
         }
         let out = if kind == CliKind::Folder {
@@ -3778,6 +4167,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                     false,
                     opts.rich_doc,
                     opts.ocr,
+                    docx_redline_path.as_deref(),
                 )?,
                 CliKind::Document => run_text_or_document(
                     l_mat.as_path(),
@@ -3790,6 +4180,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                     true,
                     opts.rich_doc,
                     opts.ocr,
+                    docx_redline_path.as_deref(),
                 )?,
                 CliKind::Semantic => {
                     run_semantic(l_mat.as_path(), r_mat.as_path(), left_raw, right_raw, format)?
@@ -3866,6 +4257,11 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                 "--format redline is only supported for text and document comparisons".into(),
             );
         }
+        if docx_redline_path.is_some() && !matches!(kind, CliKind::Text | CliKind::Document) {
+            return Err(
+                "--docx-redline is only supported for text and document comparisons".into(),
+            );
+        }
 
         if kind == CliKind::Registry {
             let resolve_reg_side = |raw: &str, side_name: &str| -> Result<String, String> {
@@ -3910,6 +4306,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                         false,
                         opts.rich_doc,
                         opts.ocr,
+                        docx_redline_path.as_deref(),
                     )?,
                     CliKind::Document => run_text_or_document(
                         &left,
@@ -3922,6 +4319,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                         true,
                         opts.rich_doc,
                         opts.ocr,
+                        docx_redline_path.as_deref(),
                     )?,
                     CliKind::Semantic => {
                         run_semantic(&left, &right, &left_disp, &right_disp, format)?
@@ -3981,6 +4379,8 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
 
     let written = if let Some(content) = final_report_content {
         write_cli_report_output(opts, &content)?
+    } else if let Some(ref docx_p) = docx_redline_path {
+        Some(display(docx_p))
     } else {
         linked_written
     };
@@ -4021,6 +4421,15 @@ Options:
   --kind <text|document|semantic|folder|table|hex|picture|git|registry|version|audio>   force compare type (default: auto-detect)
   --semantic              compare source files structurally by symbols (ignores cosmetic-only edits)
   --semantic-merge        use tree-aware structured 3-way merge (JSON/YAML/XML/TOML) with --merge
+  --word-merge            enable intra-line word-level auto-merge for non-overlapping 3-way line edits
+  --docx-redline <out.docx>    export native Word tracked-changes redline document
+  --stateful-sync         persist and consult two-way sync state database for deletion propagation
+  --win-attrs             compare and synchronize Windows RHSA file attributes
+  --max-bps <bytes/sec>   cap folder sync copy bandwidth in bytes per second
+  --generate-manifest <sha256|md5|crc32>  generate checksum manifest for <folder>
+  --verify-manifest <file>     verify <folder> against checksum manifest file
+  --schema-diff           compare two SQLite database schemas and emit migration SQL
+  --binary-patch <ips|bps>     create (or with --apply-patch, apply) IPS/BPS binary patch
   --ignore-columns <r>    ignore 1-based text column ranges (e.g. 1-23,80-100)
   --alignment-override <L=>R>  folder alignment rewrite pattern (repeatable, e.g. \"*.old=>*.new\")
   --ignore-folder-structure    flatten folder hierarchy and match files by basename
@@ -5205,6 +5614,192 @@ mod tests {
         assert!(!bad_res.ok);
         assert_eq!(bad_res.exit_code, EXIT_ERROR);
         assert_eq!(bad_res.errors.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_and_executes_v112_cli_flags_end_to_end() {
+        let s = |arr: &[&str]| arr.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // 1. Parse validation for all v1.12 flags
+        let parsed = parse_args(&s(&[
+            "--word-merge",
+            "--docx-redline",
+            "out.docx",
+            "--stateful-sync",
+            "--win-attrs",
+            "--max-bps",
+            "1048576",
+            "--generate-manifest",
+            "sha256",
+            "--verify-manifest",
+            "checksums.sha256",
+            "--schema-diff",
+            "--binary-patch",
+            "bps",
+            "a",
+            "b",
+        ]))
+        .unwrap();
+        assert!(parsed.word_merge);
+        assert_eq!(parsed.docx_redline.as_deref(), Some("out.docx"));
+        assert!(parsed.stateful_sync);
+        assert!(parsed.win_attrs);
+        assert_eq!(parsed.max_bps, Some(1_048_576));
+        assert_eq!(parsed.generate_manifest.as_deref(), Some("sha256"));
+        assert_eq!(parsed.verify_manifest.as_deref(), Some("checksums.sha256"));
+        assert!(parsed.schema_diff);
+        assert_eq!(parsed.binary_patch.as_deref(), Some("bps"));
+
+        assert!(wants_headless(&s(&["--word-merge", "l", "b", "r"])));
+        assert!(wants_headless(&s(&["--docx-redline", "out.docx", "l", "r"])));
+        assert!(wants_headless(&s(&["--generate-manifest", "md5", "dir"])));
+        assert!(wants_headless(&s(&["--verify-manifest", "m.txt", "dir"])));
+        assert!(wants_headless(&s(&["--schema-diff", "a.db", "b.db"])));
+        assert!(wants_headless(&s(&["--binary-patch", "ips", "a.bin", "b.bin"])));
+
+        assert!(parse_args(&s(&["--max-bps", "0"])).is_err());
+        assert!(parse_args(&s(&["--generate-manifest", "bogus"])).is_err());
+        assert!(parse_args(&s(&["--binary-patch", "xdelta"])).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_v112_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2. --word-merge resolves non-overlapping intra-line edits cleanly
+        let m_base = dir.join("base.txt");
+        let m_left = dir.join("left.txt");
+        let m_right = dir.join("right.txt");
+        let m_out = dir.join("merged.txt");
+        std::fs::write(&m_base, "alpha beta gamma\n").unwrap();
+        std::fs::write(&m_left, "ALPHA beta gamma\n").unwrap();
+        std::fs::write(&m_right, "alpha beta GAMMA\n").unwrap();
+        let merge_res = run_compare(&CliOptions {
+            merge: true,
+            word_merge: true,
+            output: Some(m_out.to_string_lossy().into_owned()),
+            positional: vec![
+                m_left.to_string_lossy().into_owned(),
+                m_base.to_string_lossy().into_owned(),
+                m_right.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(merge_res.identical, "{}", merge_res.summary);
+        assert!(merge_res.summary.contains("word-auto-merged=1"));
+        assert_eq!(
+            std::fs::read_to_string(&m_out).unwrap().trim(),
+            "ALPHA beta GAMMA"
+        );
+
+        // 3. --docx-redline exports a valid tracked-changes .docx ZIP package
+        let docx_out = dir.join("redline.docx");
+        let docx_res = run_compare(&CliOptions {
+            docx_redline: Some(docx_out.to_string_lossy().into_owned()),
+            positional: vec![
+                m_base.to_string_lossy().into_owned(),
+                m_left.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!docx_res.identical);
+        let docx_bytes = std::fs::read(&docx_out).unwrap();
+        assert!(docx_bytes.starts_with(b"PK\x03\x04"));
+        assert!(docx_bytes.len() > 200);
+
+        // 4. --generate-manifest & --verify-manifest end-to-end
+        let mf_dir = dir.join("manifest_root");
+        std::fs::create_dir_all(&mf_dir).unwrap();
+        std::fs::write(mf_dir.join("hello.txt"), b"checksum-payload").unwrap();
+        let mf_file = dir.join("hashes.sha256");
+        let gen_res = run_compare(&CliOptions {
+            generate_manifest: Some("sha256".into()),
+            output: Some(mf_file.to_string_lossy().into_owned()),
+            positional: vec![mf_dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(gen_res.identical);
+        assert!(mf_file.is_file());
+
+        let ver_ok = run_compare(&CliOptions {
+            verify_manifest: Some(mf_file.to_string_lossy().into_owned()),
+            positional: vec![mf_dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(ver_ok.identical, "{}", ver_ok.summary);
+
+        // Tamper file and ensure verify reports mismatch
+        std::fs::write(mf_dir.join("hello.txt"), b"tampered-payload").unwrap();
+        let ver_bad = run_compare(&CliOptions {
+            verify_manifest: Some(mf_file.to_string_lossy().into_owned()),
+            positional: vec![mf_dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!ver_bad.identical, "{}", ver_bad.summary);
+
+        // 5. --binary-patch bps export + apply round-trip
+        let bin_src = dir.join("src.bin");
+        let bin_dst = dir.join("dst.bin");
+        let bin_bps = dir.join("delta.bps");
+        let bin_out = dir.join("rebuilt.bin");
+        std::fs::write(&bin_src, b"HEADER-0001-PAYLOAD-AAAA").unwrap();
+        std::fs::write(&bin_dst, b"HEADER-0002-PAYLOAD-BBBB-EXTRA").unwrap();
+        let bp_exp = run_compare(&CliOptions {
+            binary_patch: Some("bps".into()),
+            output: Some(bin_bps.to_string_lossy().into_owned()),
+            positional: vec![
+                bin_src.to_string_lossy().into_owned(),
+                bin_dst.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!bp_exp.identical);
+        assert!(bin_bps.is_file());
+
+        let bp_app = run_compare(&CliOptions {
+            binary_patch: Some("bps".into()),
+            apply_patch: true,
+            output: Some(bin_out.to_string_lossy().into_owned()),
+            positional: vec![
+                bin_bps.to_string_lossy().into_owned(),
+                bin_src.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(bp_app.identical, "{}", bp_app.summary);
+        assert_eq!(
+            std::fs::read(&bin_out).unwrap(),
+            b"HEADER-0002-PAYLOAD-BBBB-EXTRA"
+        );
+
+        // 6. --sync two-way --stateful-sync --win-attrs --max-bps
+        let sync_l = dir.join("sync_l");
+        let sync_r = dir.join("sync_r");
+        std::fs::create_dir_all(&sync_l).unwrap();
+        std::fs::create_dir_all(&sync_r).unwrap();
+        std::fs::write(sync_l.join("item.txt"), b"initial").unwrap();
+        let sync_res = run_compare(&CliOptions {
+            sync_preset: Some("two-way".into()),
+            stateful_sync: true,
+            win_attrs: true,
+            max_bps: Some(10 * 1024 * 1024),
+            positional: vec![
+                sync_l.to_string_lossy().into_owned(),
+                sync_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(sync_res.identical, "{}", sync_res.summary);
+        assert!(sync_r.join("item.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

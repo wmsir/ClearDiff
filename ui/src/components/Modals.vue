@@ -16,6 +16,7 @@ import {
   configureIdeVcsTool,
   deletePath,
   detectIdeVcsIntegrations,
+  exportWin11ModernMenu,
   findDuplicateFiles,
   getIdeIntegrationSnippets,
   importExternalConfig,
@@ -139,7 +140,20 @@ const masVisibleProducts = computed<StoreKitProduct[]>(() =>
 const licenseBusy = ref(false);
 const importBusy = ref(false);
 const auditBusy = ref(false);
+const win11MenuBusy = ref(false);
 const webCertInputRef = ref<HTMLInputElement | null>(null);
+
+const showWin11ModernMenuExport = computed(
+  () =>
+    !isHarmony.value &&
+    !isMacAppStore.value &&
+    (!props.appInfo?.platform ||
+      props.appInfo.platform === 'windows' ||
+      props.appInfo.platform === 'web'),
+);
+const showShellIntegrationCard = computed(
+  () => Boolean(props.shellMenuStatus?.supported) || showWin11ModernMenuExport.value,
+);
 
 // B18: Custom Diff Highlight Color Palette
 type PaletteFieldKey = keyof DiffColorPalette;
@@ -383,6 +397,34 @@ async function handleImportExternalConfig() {
     emit('notify', formatUserError(err), 'error');
   } finally {
     importBusy.value = false;
+  }
+}
+
+async function handleExportWin11ModernMenu() {
+  if (win11MenuBusy.value || isHarmony.value || isMacAppStore.value) return;
+  const targetDir = await pickFolder(
+    tr(
+      '选择 Windows 11 现代右键菜单包导出目录',
+      'Select Target Folder for Windows 11 Modern Context Menu Package',
+    ),
+  );
+  if (!targetDir) return;
+  win11MenuBusy.value = true;
+  try {
+    const files = await exportWin11ModernMenu(targetDir);
+    const list = Array.isArray(files) ? files : [];
+    const names = list.map((p) => basename(p) || p).filter(Boolean).join(', ');
+    emit(
+      'notify',
+      names
+        ? `${tr('已导出 Windows 11 现代一级右键菜单包', 'Exported Windows 11 modern context menu package')} (${list.length}): ${names}`
+        : `${tr('已导出 Windows 11 现代一级右键菜单包', 'Exported Windows 11 modern context menu package')} (${targetDir})`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    win11MenuBusy.value = false;
   }
 }
 
@@ -1714,25 +1756,62 @@ function applyPreferences() {
             @notify="(msg, lvl) => emit('notify', msg, lvl)"
           />
 
-          <div v-if="shellMenuStatus?.supported" class="pref-shell-card">
-            <div class="pref-shell-info">
-              <div class="pref-shell-title">
-                <span>{{ t('osContextMenuTitle') }}</span>
-                <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : ''">
-                  {{ shellMenuStatus.registered ? t('osContextMenuEnabled') : t('osContextMenuDisabled') }}
-                </span>
+          <div v-if="showShellIntegrationCard" class="pref-shell-card pref-wizard-card">
+            <div v-if="shellMenuStatus?.supported" class="pref-wizard-head" style="align-items: center">
+              <div class="pref-shell-info">
+                <div class="pref-shell-title">
+                  <span>{{ t('osContextMenuTitle') }}</span>
+                  <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : ''">
+                    {{ shellMenuStatus.registered ? t('osContextMenuEnabled') : t('osContextMenuDisabled') }}
+                  </span>
+                </div>
+                <div class="pref-shell-desc">{{ t('osContextMenuDesc') }}</div>
               </div>
-              <div class="pref-shell-desc">{{ t('osContextMenuDesc') }}</div>
+              <button
+                type="button"
+                class="btn sm"
+                :class="shellMenuStatus.registered ? '' : 'primary'"
+                :disabled="shellMenuBusy"
+                @click="emit('toggle-shell-menu')"
+              >
+                {{ shellMenuBusy ? t('osContextMenuBusy') : shellMenuStatus.registered ? t('osContextMenuRemove') : t('osContextMenuEnable') }}
+              </button>
             </div>
-            <button
-              type="button"
-              class="btn sm"
-              :class="shellMenuStatus.registered ? '' : 'primary'"
-              :disabled="shellMenuBusy"
-              @click="emit('toggle-shell-menu')"
+
+            <div
+              v-if="showWin11ModernMenuExport"
+              class="pref-wizard-head"
+              :class="{ 'pref-shell-subrow': shellMenuStatus?.supported }"
+              style="align-items: center"
             >
-              {{ shellMenuBusy ? t('osContextMenuBusy') : shellMenuStatus.registered ? t('osContextMenuRemove') : t('osContextMenuEnable') }}
-            </button>
+              <div class="pref-shell-info">
+                <div class="pref-shell-title">
+                  <span>{{ tr('Windows 11 现代一级右键菜单包', 'Windows 11 Modern Context Menu Package') }}</span>
+                </div>
+                <div class="pref-shell-desc">
+                  {{
+                    tr(
+                      '导出菜单清单与注册/卸载辅助脚本，用于在 Windows 11 文件资源管理器一级右键菜单直接发起文件对比。',
+                      'Export the package manifest and registration helper scripts for top-level Windows 11 File Explorer context menus.',
+                    )
+                  }}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn sm"
+                data-testid="btn-export-win11-menu"
+                :disabled="win11MenuBusy"
+                @click="handleExportWin11ModernMenu"
+              >
+                <Icon name="download" :size="12" />
+                {{
+                  win11MenuBusy
+                    ? tr('导出中…', 'Exporting...')
+                    : tr('导出 Windows 11 现代一级右键菜单包', 'Export Windows 11 Modern Context Menu')
+                }}
+              </button>
+            </div>
           </div>
 
           <div v-if="!isHarmony && isTauriRuntime()" class="pref-shell-card">
@@ -2718,6 +2797,11 @@ kbd {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+.pref-shell-subrow {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
 }
 .pref-wizard-list {
   display: flex;

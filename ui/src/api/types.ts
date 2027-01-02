@@ -798,6 +798,7 @@ export interface MergeHunk {
   leftLines: string[];
   rightLines: string[];
   mergedLines: string[];
+  wordAutoMerged?: boolean;
 }
 
 export interface ThreeWayAlignmentAnchor {
@@ -810,6 +811,7 @@ export interface MergeOptions {
   ignoreCase: boolean;
   ignoreWhitespace: boolean;
   manualAnchors?: ThreeWayAlignmentAnchor[];
+  autoResolveWordLevel?: boolean;
 }
 
 export type ThreeWayMergeOptions = MergeOptions;
@@ -959,6 +961,7 @@ export interface FolderCompareOptions {
   ignoredRelPaths?: string[];
   ignoreDstOneHour?: boolean;
   timezoneOffsetHours?: number;
+  compareWinAttributes?: boolean;
 }
 
 export interface CopyToFolderReport {
@@ -1018,6 +1021,7 @@ export interface SideFileMeta {
   isExecutable?: boolean | null;
   posixMode?: number | null;
   symlinkTarget?: string | null;
+  winAttributes?: number | null;
 }
 
 export interface FolderEntryNode {
@@ -1042,6 +1046,7 @@ export interface FolderEntryNode {
   extendedAttrDiff?: boolean;
   leftExtendedAttrs?: string[];
   rightExtendedAttrs?: string[];
+  winAttrDiff?: boolean;
 }
 
 export interface LinkedHtmlReportResult {
@@ -1309,6 +1314,10 @@ export interface SyncOptions {
   backupDir?: string | null;
   syncPermissions?: boolean;
   verifyAfterCopy?: boolean;
+  maxBytesPerSec?: number | null;
+  maxParallelJobs?: number | null;
+  syncWinAttributes?: boolean;
+  useStatefulTwoWayDb?: boolean;
 }
 
 export interface SyncExecutionReport {
@@ -1350,6 +1359,9 @@ export interface TableCompareOptions {
   compareFormulas?: boolean;
   sortBeforeCompare?: boolean;
   fixedWidths?: number[];
+  normalizeDates?: boolean;
+  normalizeCurrency?: boolean;
+  sortSpecs?: TableSortSpec[];
 }
 
 export interface TableColumnInfo {
@@ -1715,6 +1727,8 @@ export interface ImageMetaDto {
   sha256: string;
   dataUrl: string;
   exifOrientation?: number | null;
+  iccProfile?: string | null;
+  bitDepth?: number | null;
 }
 
 export interface ImageDiffStats {
@@ -1749,6 +1763,8 @@ export interface ImageCompareOptions {
   includeSources?: boolean;
   frameIndex?: number | null;
   replacedColors?: ColorReplacementPair[];
+  roi?: ImageRoiRect | null;
+  rightRoi?: ImageRoiRect | null;
 }
 
 export interface ImageAlignResult {
@@ -2292,6 +2308,390 @@ export interface HuaweiIapRestoreResult {
   restoredProductIds: string[];
   jwsReceipts: string[];
   message: string;
+}
+
+// ============================================================================
+// ClearDiff v1.12.0 DTOs
+// ============================================================================
+
+export interface DiffReviewComment {
+  id: string;
+  side: string;
+  lineNo: number;
+  author: string;
+  body: string;
+  status: string;
+  createdAt: string;
+}
+
+export type ReportReviewComment = DiffReviewComment;
+
+export interface OfficeVisualPageResult {
+  pageIndex: number;
+  totalPages: number;
+  width: number;
+  height: number;
+  dataUrl: string;
+  renderer: string;
+}
+
+export interface OfficeVisualPageCompare {
+  pageIndex: number;
+  leftTotalPages: number;
+  rightTotalPages: number;
+  width: number;
+  height: number;
+  left: OfficeVisualPageResult | null;
+  right: OfficeVisualPageResult | null;
+  diffOverlayDataUrl: string;
+  mismatchPixels: number;
+  totalPixels: number;
+  mismatchPercent: number;
+  visualIdentical: boolean;
+  renderer: string;
+  summary: string;
+}
+
+export interface LargeTextReplaceReport {
+  path: string;
+  query: string;
+  replacement: string;
+  replacementsMade: number;
+  linesModified: number;
+  linesScanned: number;
+  truncated: boolean;
+  newByteSize: number;
+  backupPath: string | null;
+}
+
+export interface LargeInlineSpan {
+  kind: 'equal' | 'delete' | 'insert' | string;
+  text: string;
+  startChar: number;
+  endChar: number;
+}
+
+export type LargeThreeWayRowStatus =
+  | 'equal'
+  | 'leftChanged'
+  | 'rightChanged'
+  | 'bothSame'
+  | 'conflict';
+
+export interface LargeThreeWayRow {
+  rowIndex: number;
+  baseLineNo: number | null;
+  leftLineNo: number | null;
+  rightLineNo: number | null;
+  baseText: string;
+  leftText: string;
+  rightText: string;
+  status: LargeThreeWayRowStatus;
+  isConflict: boolean;
+  leftInlineSpans: LargeInlineSpan[];
+  rightInlineSpans: LargeInlineSpan[];
+}
+
+export interface LargeTextThreeWayWindow {
+  baseMeta: LargeTextFileMeta;
+  leftMeta: LargeTextFileMeta;
+  rightMeta: LargeTextFileMeta;
+  windowIndex: number;
+  totalWindows: number;
+  linesPerWindow: number;
+  baseStartLine: number;
+  leftStartLine: number;
+  rightStartLine: number;
+  leftResyncDelta: number;
+  rightResyncDelta: number;
+  baseLines: string[];
+  leftLines: string[];
+  rightLines: string[];
+  rows: LargeThreeWayRow[];
+  conflictCount: number;
+  leftChangeCount: number;
+  rightChangeCount: number;
+  bothSameCount: number;
+  hasMoreBase: boolean;
+  hasMoreLeft: boolean;
+  hasMoreRight: boolean;
+}
+
+export interface RealtimeSyncEventPayload {
+  watchId: string;
+  leftRoot: string;
+  rightRoot: string;
+  status: 'idle' | 'synced' | 'error' | string;
+  copiedFiles: number;
+  deletedItems: number;
+  skippedItems: number;
+  bytesTransferred: number;
+  conflictCount: number;
+  errors: string[];
+  timestampMs: number;
+}
+
+export type ChecksumManifestAlgorithm = 'sha256' | 'md5' | 'crc32';
+
+export interface ChecksumManifestEntry {
+  relPath: string;
+  hash: string;
+  size: number;
+}
+
+export interface ChecksumManifestResult {
+  root: string;
+  algorithm: ChecksumManifestAlgorithm | string;
+  fileCount: number;
+  totalBytes: number;
+  truncated: boolean;
+  manifestText: string;
+  entries: ChecksumManifestEntry[];
+}
+
+export interface ChecksumVerifyItem {
+  relPath: string;
+  expected: string;
+  actual?: string | null;
+  status: 'ok' | 'mismatch' | 'missing' | 'error' | string;
+  message?: string | null;
+}
+
+export interface ChecksumVerifyReport {
+  root: string;
+  total: number;
+  okCount: number;
+  mismatchCount: number;
+  missingCount: number;
+  errorCount: number;
+  items: ChecksumVerifyItem[];
+}
+
+export type SqliteSchemaDiffKind = 'equal' | 'modified' | 'leftOnly' | 'rightOnly';
+
+export interface SqliteSchemaDiffItem {
+  objType: string;
+  name: string;
+  tblName: string;
+  status: SqliteSchemaDiffKind;
+  leftSql: string | null;
+  rightSql: string | null;
+  addedColumns: string[];
+  removedColumns: string[];
+}
+
+export interface SqliteSchemaDiffResult {
+  leftPath: string;
+  rightPath: string;
+  equalCount: number;
+  modifiedCount: number;
+  leftOnlyCount: number;
+  rightOnlyCount: number;
+  items: SqliteSchemaDiffItem[];
+  migrationSqlLr: string;
+  migrationSqlRl: string;
+}
+
+export interface TableSortSpec {
+  colIndex: number;
+  descending?: boolean;
+}
+
+export interface TableGroupByEntry {
+  key: string;
+  leftCount: number;
+  rightCount: number;
+  countDelta: number;
+  leftSum: number | null;
+  rightSum: number | null;
+  sumDelta: number | null;
+  leftAvg: number | null;
+  rightAvg: number | null;
+}
+
+export interface TableGroupByResult {
+  groupCol: number;
+  groupColName: string;
+  valueCol: number | null;
+  valueColName: string | null;
+  totalGroups: number;
+  truncated: boolean;
+  groups: TableGroupByEntry[];
+}
+
+export interface ImageRoiRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ImageCompositeRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  source: 'base' | 'left' | 'right' | string;
+}
+
+export interface AudioWaveformMeta {
+  path: string;
+  format: string;
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  durationSecs: number;
+  peakDbfs: number;
+  rmsDbfs: number;
+  totalSamples: number;
+}
+
+export interface AudioWaveformBin {
+  index: number;
+  startSec: number;
+  endSec: number;
+  leftPeak: number;
+  rightPeak: number;
+  leftRms: number;
+  rightRms: number;
+  diffScore: number;
+}
+
+export interface AudioDiffRegion {
+  startSec: number;
+  endSec: number;
+  peakDelta: number;
+}
+
+export interface AudioWaveformCompareResult {
+  left: AudioWaveformMeta;
+  right: AudioWaveformMeta;
+  correlation: number;
+  rmsDeltaDb: number;
+  identical: boolean;
+  bins: AudioWaveformBin[];
+  diffRegions: AudioDiffRegion[];
+}
+
+export type HexThreeWayByteStatus =
+  | 'equal'
+  | 'autoLeft'
+  | 'autoRight'
+  | 'autoBothSame'
+  | 'conflict';
+
+export interface HexThreeWayPage {
+  offset: number;
+  pageSize: number;
+  baseSize: number;
+  leftSize: number;
+  rightSize: number;
+  baseBytes: number[];
+  leftBytes: number[];
+  rightBytes: number[];
+  mergedBytes: number[];
+  statuses: HexThreeWayByteStatus[];
+  conflictOffsets: number[];
+}
+
+export interface HexThreeWayMergeReport {
+  outputPath: string;
+  outputSize: number;
+  equalBytes: number;
+  autoLeftBytes: number;
+  autoRightBytes: number;
+  conflictBytes: number;
+  sha256: string;
+}
+
+export type BinaryPatchFormat = 'ips' | 'bps';
+
+export interface BinaryPatchReport {
+  format: BinaryPatchFormat | string;
+  patchPath: string;
+  sourceSize: number;
+  targetSize: number;
+  patchSize: number;
+  hunkCount: number;
+  sourceCrc32: string;
+  targetCrc32: string;
+  patchCrc32: string;
+  patchSha256: string;
+}
+
+export interface BinaryPatchApplyReport {
+  format: BinaryPatchFormat | string;
+  outputPath: string;
+  sourceSize: number;
+  outputSize: number;
+  appliedHunks: number;
+  crcVerified: boolean;
+  outputCrc32: string;
+  outputSha256: string;
+}
+
+export type DisasmArch = 'x86_64' | 'wasm' | 'arm64';
+
+export interface DisasmInstruction {
+  offset: number;
+  bytesHex: string;
+  mnemonic: string;
+  operands: string;
+}
+
+export interface GitReflogEntry {
+  hash: string;
+  shortHash: string;
+  selector: string;
+  action: string;
+  message: string;
+  date: string;
+}
+
+export interface GitWorktreeEntry {
+  path: string;
+  head: string;
+  branch?: string | null;
+  bare: boolean;
+  detached: boolean;
+  locked: boolean;
+}
+
+export interface GitRebaseStep {
+  action: 'pick' | 'reword' | 'squash' | 'fixup' | 'drop' | string;
+  hash: string;
+  subject: string;
+}
+
+export interface PrDiffUrlTarget {
+  provider: string;
+  host: string;
+  repository: string;
+  number: number;
+  canonicalUrl: string;
+  diffUrl: string;
+}
+
+export interface PrDiffPatchResult {
+  target: PrDiffUrlTarget;
+  diffText: string;
+  byteLen: number;
+  fileCount: number;
+}
+
+export interface SvnLogEntry {
+  revision: number;
+  author: string;
+  date: string;
+  message: string;
+  changedPaths: string[];
+}
+
+export interface SvnBlameLine {
+  lineNo: number;
+  revision: number;
+  author: string;
+  text: string;
 }
 
 export type {

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, useId, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
+import RealtimeSyncBar from './folder/RealtimeSyncBar.vue';
 import { localeTag, t, tr } from '../i18n';
 import {
   cancelScanJob,
@@ -18,6 +19,7 @@ import {
 import type {
   CompareCriteria,
   FolderCompareOptions,
+  RealtimeSyncEventPayload,
   SessionKind,
   SyncActionItem,
   SyncExecutionReport,
@@ -36,6 +38,7 @@ const PRESET_VALUES: readonly SyncPreset[] = [
   'mirrorRightToLeft',
   'twoWayUpdate',
 ];
+const PARALLEL_VALUES = [1, 2, 4, 8] as const;
 const ROW_HEIGHT = 31;
 const VIRTUAL_THRESHOLD = 250;
 const VIRTUAL_OVERSCAN = 14;
@@ -66,6 +69,9 @@ function readEnumOpt<T>(key: string, allowed: readonly T[], fallback: T): T {
   const v = props.defaultOptions?.[key];
   return allowed.includes(v as T) ? (v as T) : fallback;
 }
+
+const maxMbpsInputId = useId();
+const parallelSelectId = useId();
 
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
@@ -106,6 +112,30 @@ const verifyAfterCopy = ref(
   typeof props.defaultOptions?.['folderSync.verifyAfterCopy'] === 'boolean'
     ? (props.defaultOptions['folderSync.verifyAfterCopy'] as boolean)
     : false,
+);
+const useStatefulTwoWayDb = ref(
+  typeof props.defaultOptions?.['folderSync.useStatefulTwoWayDb'] === 'boolean'
+    ? (props.defaultOptions['folderSync.useStatefulTwoWayDb'] as boolean)
+    : false,
+);
+const syncWinAttributes = ref(
+  typeof props.defaultOptions?.['folderSync.syncWinAttributes'] === 'boolean'
+    ? (props.defaultOptions['folderSync.syncWinAttributes'] as boolean)
+    : false,
+);
+const maxMbps = ref<string>(
+  typeof props.defaultOptions?.['folderSync.maxMbps'] === 'string'
+    ? (props.defaultOptions['folderSync.maxMbps'] as string)
+    : typeof props.defaultOptions?.['folderSync.maxMbps'] === 'number' &&
+        (props.defaultOptions['folderSync.maxMbps'] as number) > 0
+      ? String(props.defaultOptions['folderSync.maxMbps'])
+      : '',
+);
+const maxParallelJobs = ref<number>(
+  readEnumOpt('folderSync.maxParallelJobs', PARALLEL_VALUES, 4),
+);
+const parallelUserConfigured = ref(
+  typeof props.defaultOptions?.['folderSync.maxParallelJobs'] === 'number',
 );
 const hasRemoteRoot = computed(
   () => leftInput.value.trim().startsWith('remote://') || rightInput.value.trim().startsWith('remote://'),
@@ -166,7 +196,61 @@ function persistOptions() {
     'folderSync.backupDir': backupDirInput.value.trim(),
     'folderSync.syncPermissions': syncPermissions.value,
     'folderSync.verifyAfterCopy': verifyAfterCopy.value,
+    'folderSync.useStatefulTwoWayDb': useStatefulTwoWayDb.value,
+    'folderSync.syncWinAttributes': syncWinAttributes.value,
+    'folderSync.maxMbps': String(maxMbps.value ?? '').trim(),
+    'folderSync.maxParallelJobs': maxParallelJobs.value,
   });
+}
+
+function computeMaxBytesPerSec(): number | null {
+  const trimmed = String(maxMbps.value ?? '').trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.max(1024, Math.round(parsed * 1024 * 1024));
+}
+
+const currentSyncOptions = computed<SyncOptions>(() => {
+  const opts: SyncOptions = {
+    permanentDelete: effectivePermanentDelete.value,
+    backupDir: backupDirInput.value.trim() || null,
+    syncPermissions: syncPermissions.value,
+    verifyAfterCopy: verifyAfterCopy.value,
+  };
+  const bps = computeMaxBytesPerSec();
+  if (bps !== null) {
+    opts.maxBytesPerSec = bps;
+  }
+  if (parallelUserConfigured.value) {
+    opts.maxParallelJobs = maxParallelJobs.value;
+  }
+  if (syncWinAttributes.value) {
+    opts.syncWinAttributes = true;
+  }
+  if (useStatefulTwoWayDb.value) {
+    opts.useStatefulTwoWayDb = true;
+  }
+  return opts;
+});
+
+function onParallelJobsChanged() {
+  parallelUserConfigured.value = true;
+  persistOptions();
+}
+
+function onStatefulTwoWayChanged() {
+  persistOptions();
+  if (leftInput.value.trim() && rightInput.value.trim()) {
+    void previewSync();
+  }
+}
+
+function onSyncWinAttrsChanged() {
+  persistOptions();
+  if (leftInput.value.trim() && rightInput.value.trim()) {
+    void previewSync();
+  }
 }
 
 async function exportSyncHtmlReport() {
@@ -284,6 +368,7 @@ function buildCompareOpts(): FolderCompareOptions {
     ignoreEmptyDirs: false,
     followSymlinks: false,
     maxDepth: null,
+    compareWinAttributes: syncWinAttributes.value,
     textRules: {
       ignoreCase: false,
       whitespace: 'exact',
@@ -331,7 +416,13 @@ async function previewSync(opts: { silent?: boolean; preserveReport?: boolean } 
   }
   const seq = ++previewSeq;
   try {
-    const nextPlan = await planFolderSync(l, r, preset.value, buildCompareOpts());
+    const nextPlan = await planFolderSync(
+      l,
+      r,
+      preset.value,
+      buildCompareOpts(),
+      useStatefulTwoWayDb.value,
+    );
     if (seq !== previewSeq) return false;
     plan.value = nextPlan;
     if (!opts.silent) {
@@ -390,9 +481,8 @@ async function runSyncNow() {
   const doVerify = verifyAfterCopy.value;
   try {
     const syncOpts: SyncOptions = {
+      ...currentSyncOptions.value,
       permanentDelete: permanent,
-      backupDir: backupDirInput.value.trim() || null,
-      syncPermissions: syncPermissions.value,
       verifyAfterCopy: doVerify,
     };
     const report = await executeFolderSync(
@@ -434,6 +524,72 @@ async function runSyncNow() {
     emit('notify', String(err), 'error');
   } finally {
     executing.value = false;
+  }
+}
+
+async function onScheduledTriggerSync() {
+  if (executing.value || loading.value) return;
+  const l = leftInput.value.trim();
+  const r = rightInput.value.trim();
+  if (!l || !r) return;
+  const refreshed = await previewSync({ silent: true, preserveReport: true });
+  if (!refreshed || !plan.value) return;
+  const enabledItems = plan.value.items.filter((i) => i.enabled && isActionSelectable(i.action));
+  if (enabledItems.length === 0) {
+    emit('status', tr('定时自动同步检查：两侧目录已一致，无需变更', 'Scheduled sync check: folders already in sync'));
+    return;
+  }
+  executing.value = true;
+  const doVerify = verifyAfterCopy.value;
+  try {
+    const syncOpts: SyncOptions = {
+      ...currentSyncOptions.value,
+      verifyAfterCopy: doVerify,
+    };
+    const report = await executeFolderSync(
+      plan.value.leftRoot,
+      plan.value.rightRoot,
+      plan.value.items,
+      syncOpts,
+    );
+    lastReport.value = report;
+    lastRunVerified.value = doVerify;
+    const totalErrCount = report.errors.length + (report.verificationFailures ?? 0);
+    emit(
+      'notify',
+      tr('定时自动同步完成：复制 ', 'Scheduled sync done: copied ')
+        + String(report.copiedFiles)
+        + tr(' / 删除 ', ' / deleted ')
+        + String(report.deletedItems)
+        + (totalErrCount > 0 ? tr(' / 错误 ', ' / errors ') + String(totalErrCount) : ''),
+      totalErrCount > 0 ? 'error' : 'success',
+    );
+    await previewSync({ silent: true, preserveReport: true });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    executing.value = false;
+  }
+}
+
+function onRealtimeSynced(payload: RealtimeSyncEventPayload) {
+  if (payload.errors.length > 0) {
+    emit(
+      'notify',
+      tr('实时自动同步出现异常：', 'Real-time auto-sync error: ') + payload.errors[0],
+      'error',
+    );
+  } else {
+    emit(
+      'status',
+      tr('实时自动同步已更新：复制 ', 'Real-time auto-sync updated: copied ')
+        + String(payload.copiedFiles)
+        + tr(' / 删除 ', ' / deleted ')
+        + String(payload.deletedItems),
+    );
+  }
+  if (!executing.value && !loading.value) {
+    void previewSync({ silent: true, preserveReport: true });
   }
 }
 
@@ -749,6 +905,68 @@ onMounted(() => {
           <Icon name="close" :size="11" />
         </button>
       </div>
+      <label
+        class="sync-del-mode sync-stateful-check"
+        :class="{ 'is-highlighted': preset === 'twoWayUpdate' }"
+        :title="
+          tr(
+            '记录上次同步基线状态，在双向同步模式下准确识别并传播单侧删除操作',
+            'Track the last synced baseline to accurately propagate deletions during two-way sync',
+          )
+        "
+      >
+        <input
+          v-model="useStatefulTwoWayDb"
+          type="checkbox"
+          data-testid="chk-sync-stateful-db"
+          @change="onStatefulTwoWayChanged"
+        />
+        {{ tr('有状态双向同步（准确传播删除）', 'Stateful Two-Way Sync (Track Deletions)') }}
+      </label>
+      <label
+        class="sync-del-mode"
+        :title="tr('同步复制文件时同步保留只读/隐藏/系统/归档等文件属性', 'Preserve Read-Only / Hidden / System / Archive file attributes when copying')"
+      >
+        <input
+          v-model="syncWinAttributes"
+          type="checkbox"
+          data-testid="chk-sync-win-attrs"
+          @change="onSyncWinAttrsChanged"
+        />
+        {{ tr('同步文件属性', 'Sync Attributes') }}
+      </label>
+      <div class="sync-compact-field">
+        <label :for="maxMbpsInputId" class="sync-adv-label">
+          {{ tr('限速 (MB/s)', 'Speed Limit') }}
+        </label>
+        <input
+          :id="maxMbpsInputId"
+          v-model="maxMbps"
+          type="number"
+          min="0"
+          step="0.5"
+          class="input mono sync-mbps-input"
+          data-testid="input-sync-max-mbps"
+          placeholder="0"
+          :title="tr('限制文件传输速率（单位 MB/s，0 或留空为不限速）', 'Limit copy throughput in MB/s (0 or blank for unlimited)')"
+          @change="persistOptions"
+        />
+      </div>
+      <div class="sync-compact-field">
+        <label :for="parallelSelectId" class="sync-adv-label">
+          {{ tr('并发数', 'Concurrency') }}
+        </label>
+        <select
+          :id="parallelSelectId"
+          v-model.number="maxParallelJobs"
+          class="select sync-parallel-select"
+          data-testid="select-sync-parallel"
+          :title="tr('同时执行文件复制的最大并发任务数', 'Maximum parallel file copy workers')"
+          @change="onParallelJobsChanged"
+        >
+          <option v-for="n in PARALLEL_VALUES" :key="n" :value="n">{{ n }}</option>
+        </select>
+      </div>
       <label class="sync-del-mode">
         <input
           v-model="syncPermissions"
@@ -775,6 +993,20 @@ onMounted(() => {
         {{ t('folder.adv.remoteSync') }}
       </span>
     </div>
+
+    <!-- Real-Time Auto-Sync Watch & Scheduled Sync Timer Bar -->
+    <RealtimeSyncBar
+      :left-root="leftInput.trim()"
+      :right-root="rightInput.trim()"
+      :preset="preset"
+      :sync-options="currentSyncOptions"
+      :use-stateful-two-way-db="useStatefulTwoWayDb"
+      :has-remote-root="hasRemoteRoot"
+      :busy="loading || executing"
+      @trigger-sync="onScheduledTriggerSync"
+      @realtime-synced="onRealtimeSynced"
+      @notify="(msg, lv) => emit('notify', msg, lv)"
+    />
 
     <!-- Scanning Progress Banner -->
     <div v-if="loading" class="sync-scan-banner" data-testid="sync-scan-banner" role="status">
@@ -979,6 +1211,34 @@ onMounted(() => {
   color: var(--text-secondary);
   cursor: pointer;
   white-space: nowrap;
+}
+.sync-stateful-check {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.sync-stateful-check.is-highlighted {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.sync-compact-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.sync-mbps-input {
+  width: 68px;
+  height: 24px;
+  text-align: right;
+}
+.sync-parallel-select {
+  height: 24px;
+  font-size: 11.5px;
+  padding: 0 6px;
 }
 .sync-summary {
   display: flex;

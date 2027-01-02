@@ -6,13 +6,20 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type {
   AppInfoDto,
   AppPreferences,
+  AudioWaveformCompareResult,
   AuditLogEntry,
   AwsProfileCredentials,
   BatchScriptRunResult,
+  BinaryPatchApplyReport,
+  BinaryPatchReport,
   BinaryStructureReport,
+  ChecksumManifestResult,
+  ChecksumVerifyReport,
   CloudOAuthTokenSet,
   ConvertedFileResult,
+  DiffReviewComment,
   DirectoryPatchResult,
+  DisasmInstruction,
   FolderCompareResult,
   FolderInsightsReport,
   FolderMergeExecutionResult,
@@ -21,8 +28,11 @@ import type {
   GitCommitInfo,
   GitCommitResult,
   GitCompareResult,
+  GitRebaseStep,
+  GitReflogEntry,
   GitRepoInfo,
   GitStatusEntry,
+  GitWorktreeEntry,
   HexAlignedScan,
   HexChecksumReport,
   HexDualSlice,
@@ -31,6 +41,8 @@ import type {
   HexPageResult,
   HexScanSummary,
   HexStringsCompareResult,
+  HexThreeWayMergeReport,
+  HexThreeWayPage,
   HuaweiIapQueryResult,
   HuaweiIapStatusDto,
   ImageCompareResult,
@@ -44,6 +56,8 @@ import type {
   PatchVisualPreview,
   PdfDocumentInfo,
   PdfPageVisualDiff,
+  PrDiffPatchResult,
+  RealtimeSyncEventPayload,
   RegCompareResult,
   RemoteEntry,
   RemoteProfile,
@@ -51,14 +65,18 @@ import type {
   SeatLeaseState,
   SessionStoreData,
   SheetDiffSummary,
+  SqliteSchemaDiffResult,
   SshConfigHint,
   StoreKitEntitlementStatus,
   StoreKitProduct,
   StructuredMergeResult,
+  SvnBlameLine,
+  SvnLogEntry,
   SyncExecutionReport,
   SyncPlan,
   TableCompareResult,
   TableEditResult,
+  TableGroupByResult,
   TableMergeResult,
   TextDiffResult,
   TextFileDocument,
@@ -193,6 +211,35 @@ const ipcMocks = vi.hoisted(() => ({
   computeHexChecksums: vi.fn(),
   computeHexEntropyProfile: vi.fn(),
   extractAndCompareHexStrings: vi.fn(),
+  // v1.12.0 IPC mocks
+  generateChecksumManifest: vi.fn(),
+  verifyChecksumManifest: vi.fn(),
+  startRealtimeSyncWatch: vi.fn(),
+  stopRealtimeSyncWatch: vi.fn(),
+  onRealtimeSyncEvent: vi.fn(),
+  compareSqliteSchemas: vi.fn(),
+  computeTableGroupBy: vi.fn(),
+  composeThreeWayImageMerge: vi.fn(),
+  compareAudioWaveforms: vi.fn(),
+  readHexThreeWayPage: vi.fn(),
+  mergeHexThreeWay: vi.fn(),
+  exportBinaryPatch: vi.fn(),
+  applyBinaryPatch: vi.fn(),
+  parseBinaryCustomTemplate: vi.fn(),
+  disassembleHexSlice: vi.fn(),
+  gitCommitAmend: vi.fn(),
+  gitRebaseTodoPreview: vi.fn(),
+  gitRunInteractiveRebase: vi.fn(),
+  gitContinueRebase: vi.fn(),
+  gitAbortRebase: vi.fn(),
+  gitListReflog: vi.fn(),
+  gitListWorktrees: vi.fn(),
+  fetchPrDiffPatch: vi.fn(),
+  svnLog: vi.fn(),
+  svnDiff: vi.fn(),
+  svnBlame: vi.fn(),
+  openDetachedSessionWindow: vi.fn(),
+  consumeDetachedSession: vi.fn(),
 }));
 
 vi.mock('/favicon.png', () => ({ default: '' }));
@@ -260,10 +307,17 @@ import LicenseCheckoutModal from '../src/components/LicenseCheckoutModal.vue';
 import Modals from '../src/components/Modals.vue';
 import TextRulesPopover from '../src/components/text/TextRulesPopover.vue';
 import MarkdownDiffPreview from '../src/components/text/MarkdownDiffPreview.vue';
+import ReviewCommentsDrawer from '../src/components/text/ReviewCommentsDrawer.vue';
+import TextFindReplaceBar from '../src/components/text/TextFindReplaceBar.vue';
 import FolderInsightsModal from '../src/components/folder/FolderInsightsModal.vue';
 import BatchScriptModal from '../src/components/folder/BatchScriptModal.vue';
+import ChecksumManifestModal from '../src/components/folder/ChecksumManifestModal.vue';
+import RealtimeSyncBar from '../src/components/folder/RealtimeSyncBar.vue';
+import SqliteSchemaModal from '../src/components/table/SqliteSchemaModal.vue';
+import AudioWaveformPane from '../src/components/media/AudioWaveformPane.vue';
 import HexAnalysisDrawer from '../src/components/hex/HexAnalysisDrawer.vue';
 import GitCommitGraph from '../src/components/git/GitCommitGraph.vue';
+import GitAdvancedModal from '../src/components/git/GitAdvancedModal.vue';
 import { activeAppDialog, resolveActiveAppDialog } from '../src/composables/useAppDialog';
 import { activeLocale, ensureLocaleLoaded } from '../src/i18n';
 
@@ -365,6 +419,12 @@ beforeEach(() => {
   ipcMocks.drainPendingLicenseImports.mockResolvedValue([]);
   ipcMocks.getSeatLeaseStatus.mockResolvedValue(null);
   ipcMocks.releaseFloatingSeat.mockResolvedValue(true);
+  ipcMocks.onRealtimeSyncEvent.mockResolvedValue(() => {});
+  ipcMocks.startRealtimeSyncWatch.mockResolvedValue(true);
+  ipcMocks.stopRealtimeSyncWatch.mockResolvedValue(true);
+  ipcMocks.consumeDetachedSession.mockResolvedValue(null);
+  ipcMocks.openDetachedSessionWindow.mockResolvedValue(true);
+  ipcMocks.writeClipboardText.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -4560,5 +4620,1522 @@ describe('GitCommitGraph.vue (v1.11.0)', () => {
     await wrapper.find('[data-testid="select-gcg-author"]').setValue('Bob');
     expect(wrapper.findAll('[data-testid="gcg-commit-row"]').length).toBe(1);
     expect(wrapper.find('[data-testid="gcg-commit-row"]').text()).toContain('cccc333');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 32. ReviewCommentsDrawer.vue & TextFindReplaceBar.vue (v1.12.0)
+// ---------------------------------------------------------------------------
+describe('ReviewCommentsDrawer.vue & TextFindReplaceBar.vue (v1.12.0)', () => {
+  it('ReviewCommentsDrawer supports adding, filtering open/resolved, toggling resolve, jumping, and deleting comments', async () => {
+    const comments: DiffReviewComment[] = [
+      {
+        id: 'c-open-1',
+        side: 'left',
+        lineNo: 12,
+        author: 'Alice',
+        body: 'Verify null guard before dereference',
+        status: 'open',
+        createdAt: '2027-01-02T09:15:00Z',
+      },
+      {
+        id: 'c-res-2',
+        side: 'right',
+        lineNo: 28,
+        author: 'Bob',
+        body: 'Updated retry backoff to 300ms',
+        status: 'resolved',
+        createdAt: '2027-01-02T09:30:00Z',
+      },
+    ];
+
+    const wrapper = trackMount(
+      mount(ReviewCommentsDrawer, {
+        props: {
+          comments,
+          activeLeftLine: 15,
+          activeRightLine: 22,
+        },
+      }),
+    );
+
+    expect(wrapper.find('[data-testid="rc-open-count"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="rc-resolved-count"]').text()).toContain('1');
+    expect(wrapper.findAll('.rc-card').length).toBe(2);
+
+    // Filter: Open only -> Resolved only -> All
+    await wrapper.find('[data-testid="btn-rc-filter-open"]').trigger('click');
+    expect(wrapper.findAll('.rc-card').length).toBe(1);
+    expect(wrapper.find('[data-testid="rc-item-c-open-1"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="rc-item-c-res-2"]').exists()).toBe(false);
+
+    await wrapper.find('[data-testid="btn-rc-filter-resolved"]').trigger('click');
+    expect(wrapper.findAll('.rc-card').length).toBe(1);
+    expect(wrapper.find('[data-testid="rc-item-c-res-2"]').exists()).toBe(true);
+
+    await wrapper.find('[data-testid="btn-rc-filter-all"]').trigger('click');
+    expect(wrapper.findAll('.rc-card').length).toBe(2);
+
+    // Add a new comment
+    await wrapper.find('[data-testid="select-rc-side"]').setValue('left');
+    await wrapper.find('[data-testid="input-rc-line"]').setValue('42');
+    await wrapper.find('[data-testid="input-rc-author"]').setValue('Carol');
+    await wrapper.find('[data-testid="input-rc-body"]').setValue('Please document timeout contract');
+    await wrapper.find('form.rc-composer').trigger('submit');
+
+    expect(wrapper.emitted('add')?.[0]).toEqual([
+      {
+        side: 'left',
+        lineNo: 42,
+        author: 'Carol',
+        body: 'Please document timeout contract',
+      },
+    ]);
+    expect((wrapper.find('[data-testid="input-rc-body"]').element as HTMLTextAreaElement).value).toBe('');
+
+    // Toggle resolve, jump, delete, close
+    await wrapper.find('[data-testid="btn-rc-toggle-c-open-1"]').trigger('click');
+    expect(wrapper.emitted('toggle-status')?.[0]).toEqual(['c-open-1']);
+
+    await wrapper.find('[data-testid="btn-rc-jump-c-res-2"]').trigger('click');
+    expect(wrapper.emitted('jump')?.[0]).toEqual(['right', 28]);
+
+    await wrapper.find('[data-testid="btn-rc-delete-c-open-1"]').trigger('click');
+    expect(wrapper.emitted('delete')?.[0]).toEqual(['c-open-1']);
+
+    await wrapper.find('[data-testid="btn-rc-close"]').trigger('click');
+    expect(wrapper.emitted('close')).toHaveLength(1);
+  });
+
+  it('TextFindReplaceBar emits find/step/flag/replace/replace-all events and disables replace on regex error', async () => {
+    const wrapper = trackMount(
+      mount(TextFindReplaceBar, {
+        props: {
+          findQuery: 'timeout',
+          replaceQuery: 'deadline',
+          replaceTargetSide: 'left',
+          findCaseSensitive: false,
+          findWholeWord: false,
+          findRegex: false,
+          debouncedFindQuery: 'timeout',
+          findRegexError: null,
+          totalMatchCount: 4,
+          matchedRowCount: 3,
+          findMatchCounterText: '1 / 4',
+          computing: false,
+          isSingleFileMode: false,
+        },
+      }),
+    );
+
+    expect(wrapper.find('[data-testid="find-match-counter"]').text()).toBe('1 / 4');
+
+    const findInput = wrapper.find('[data-testid="find-query-input"]');
+    await findInput.setValue('retry');
+    expect(wrapper.emitted('update:findQuery')?.[0]).toEqual(['retry']);
+
+    await findInput.trigger('keydown', { key: 'Enter' });
+    await findInput.trigger('keydown', { key: 'Enter', shiftKey: true });
+    await wrapper.find('[data-testid="btn-find-next"]').trigger('click');
+    await wrapper.find('[data-testid="btn-find-prev"]').trigger('click');
+    expect(wrapper.emitted('find-step')).toEqual([[1], [-1], [1], [-1]]);
+
+    await wrapper.find('[data-testid="btn-find-case"]').trigger('click');
+    await wrapper.find('[data-testid="btn-find-whole-word"]').trigger('click');
+    await wrapper.find('[data-testid="btn-find-regex"]').trigger('click');
+    expect(wrapper.emitted('update:findCaseSensitive')?.[0]).toEqual([true]);
+    expect(wrapper.emitted('update:findWholeWord')?.[0]).toEqual([true]);
+    expect(wrapper.emitted('update:findRegex')?.[0]).toEqual([true]);
+
+    await wrapper.find('[data-testid="replace-query-input"]').setValue('maxWait');
+    expect(wrapper.emitted('update:replaceQuery')?.[0]).toEqual(['maxWait']);
+
+    await wrapper.find('[data-testid="select-replace-side"]').setValue('right');
+    expect(wrapper.emitted('update:replaceTargetSide')?.[0]).toEqual(['right']);
+
+    await wrapper.find('[data-testid="btn-replace-one"]').trigger('click');
+    await wrapper.find('[data-testid="btn-replace-next"]').trigger('click');
+    expect(wrapper.emitted('replace-current')).toEqual([[false], [true]]);
+
+    await wrapper.find('[data-testid="btn-replace-all-left"]').trigger('click');
+    await wrapper.find('[data-testid="btn-replace-all-right"]').trigger('click');
+    expect(wrapper.emitted('replace-all')).toEqual([['left'], ['right']]);
+
+    await wrapper.setProps({ findRegexError: 'Invalid regex group' });
+    expect(wrapper.find('[data-testid="btn-replace-one"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.find('[data-testid="btn-replace-all-left"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.find('[data-testid="find-match-counter"]').classes()).toContain('red');
+
+    await wrapper.find('[data-testid="btn-find-close"]').trigger('click');
+    expect(wrapper.emitted('close')).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 33. TextMergeView.vue (v1.12.0 Word-Level Auto-Merge & SVG Bezier Ribbons)
+// ---------------------------------------------------------------------------
+describe('TextMergeView.vue (v1.12.0)', () => {
+  it('supports Word-Level Auto-Merge toggle, word-merged pill badges, and SVG Bezier ribbons toggle', async () => {
+    const wordMergedResult: ThreeWayMergeResult = {
+      hunks: [
+        {
+          id: 0,
+          kind: 'equal',
+          baseStart: 1,
+          leftStart: 1,
+          rightStart: 1,
+          baseLines: ['const cfg = {'],
+          leftLines: ['const cfg = {'],
+          rightLines: ['const cfg = {'],
+          mergedLines: ['const cfg = {'],
+          resolution: 'auto',
+          wordAutoMerged: false,
+        },
+        {
+          id: 1,
+          kind: 'bothSame',
+          baseStart: 2,
+          leftStart: 2,
+          rightStart: 2,
+          baseLines: ['  host: "old", port: 8080,'],
+          leftLines: ['  host: "prod", port: 8080,'],
+          rightLines: ['  host: "old", port: 9090,'],
+          mergedLines: ['  host: "prod", port: 9090,'],
+          resolution: 'auto',
+          wordAutoMerged: true,
+        },
+      ],
+      mergedText: 'const cfg = {\n  host: "prod", port: 9090,',
+      conflictCount: 0,
+      autoMergedCount: 1,
+    };
+
+    const conflictResult: ThreeWayMergeResult = {
+      hunks: [
+        wordMergedResult.hunks[0],
+        {
+          ...wordMergedResult.hunks[1],
+          kind: 'conflict',
+          resolution: 'unresolved',
+          wordAutoMerged: false,
+        },
+      ],
+      mergedText: 'const cfg = {\n<<<<<<< LEFT\n  host: "prod", port: 8080,\n=======\n  host: "old", port: 9090,\n>>>>>>> RIGHT',
+      conflictCount: 1,
+      autoMergedCount: 0,
+    };
+
+    ipcMocks.mergeThreeWayEx.mockImplementation(
+      async (_l: string, _b: string, _r: string, opts?: { autoResolveWordLevel?: boolean }) =>
+        opts?.autoResolveWordLevel ? wordMergedResult : conflictResult,
+    );
+
+    const wrapper = trackMount(
+      mount(TextMergeView, {
+        props: {
+          leftPath: '',
+          basePath: '',
+          rightPath: '',
+          initialBaseText: 'const cfg = {\n  host: "old", port: 8080,',
+          initialLeftText: 'const cfg = {\n  host: "prod", port: 8080,',
+          initialRightText: 'const cfg = {\n  host: "old", port: 9090,',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Word-level auto-merge checkbox toggles autoResolveWordLevel in mergeThreeWayEx
+    const wordChk = wrapper.find('[data-testid="chk-tm-word-auto-merge"]');
+    expect(wordChk.exists()).toBe(true);
+    if (!(wordChk.element as HTMLInputElement).checked) {
+      await wordChk.setValue(true);
+      await flushPromises();
+    }
+
+    expect(ipcMocks.mergeThreeWayEx).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.any(String),
+      expect.objectContaining({ autoResolveWordLevel: true }),
+    );
+    expect(wrapper.find('[data-testid="stat-tm-word-merged-count"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="stat-tm-word-merged-count"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="badge-tm-word-merged"]').exists()).toBe(true);
+
+    // Turning off word-level auto-merge drops word-merged badges & passes autoResolveWordLevel: false
+    await wordChk.setValue(false);
+    await flushPromises();
+    expect(ipcMocks.mergeThreeWayEx).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.any(String),
+      expect.objectContaining({ autoResolveWordLevel: false }),
+    );
+    expect(wrapper.find('[data-testid="stat-tm-word-merged-count"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="badge-tm-word-merged"]').exists()).toBe(false);
+
+    // SVG Bezier ribbons exist by default and toggle cleanly
+    const ribbonsBtn = wrapper.find('[data-testid="btn-tm-toggle-ribbons"]');
+    expect(wrapper.find('[data-testid="tm-bezier-ribbons"]').exists()).toBe(true);
+    expect(ribbonsBtn.attributes('aria-pressed')).toBe('true');
+
+    await ribbonsBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="tm-bezier-ribbons"]').exists()).toBe(false);
+    expect(ribbonsBtn.attributes('aria-pressed')).toBe('false');
+
+    await ribbonsBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="tm-bezier-ribbons"]').exists()).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 34. ChecksumManifestModal.vue (v1.12.0 Generate & Verify Tabs)
+// ---------------------------------------------------------------------------
+describe('ChecksumManifestModal.vue (v1.12.0)', () => {
+  it('generates SHA-256/MD5/CRC32 manifests and verifies OK/Mismatch/Missing entries in Verify tab', async () => {
+    const makeGen = (algo: 'sha256' | 'md5' | 'crc32'): ChecksumManifestResult => ({
+      root: '/ws/left',
+      algorithm: algo,
+      fileCount: 3,
+      totalBytes: 4096,
+      truncated: false,
+      manifestText:
+        algo === 'sha256'
+          ? 'aaaa1111aaaa1111  app.bin\nbbbb2222bbbb2222  config.json\ncccc3333cccc3333  readme.txt'
+          : algo === 'md5'
+            ? '0123456789abcdef0123456789abcdef  app.bin'
+            : 'DEADBEEF  app.bin',
+      entries: [
+        { relPath: 'app.bin', hash: 'aaaa1111aaaa1111', size: 2048 },
+        { relPath: 'config.json', hash: 'bbbb2222bbbb2222', size: 1024 },
+        { relPath: 'readme.txt', hash: 'cccc3333cccc3333', size: 1024 },
+      ],
+    });
+
+    const verifyReport: ChecksumVerifyReport = {
+      root: '/ws/right',
+      total: 3,
+      okCount: 1,
+      mismatchCount: 1,
+      missingCount: 1,
+      errorCount: 0,
+      items: [
+        {
+          relPath: 'app.bin',
+          expected: 'aaaa1111aaaa1111',
+          actual: 'aaaa1111aaaa1111',
+          status: 'ok',
+        },
+        {
+          relPath: 'config.json',
+          expected: 'bbbb2222bbbb2222',
+          actual: 'ffffffff99999999',
+          status: 'mismatch',
+        },
+        {
+          relPath: 'readme.txt',
+          expected: 'cccc3333cccc3333',
+          actual: null,
+          status: 'missing',
+          message: 'File not found',
+        },
+      ],
+    };
+
+    ipcMocks.generateChecksumManifest.mockImplementation(
+      async (_root: string, algo: 'sha256' | 'md5' | 'crc32') => makeGen(algo),
+    );
+    ipcMocks.verifyChecksumManifest.mockResolvedValue(verifyReport);
+    ipcMocks.saveExportReport.mockResolvedValue('/out/SHA256SUMS.txt');
+
+    const wrapper = trackMount(
+      mount(ChecksumManifestModal, {
+        props: {
+          open: true,
+          leftPath: '/ws/left',
+          rightPath: '/ws/right',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Generate for SHA-256, MD5, and CRC32
+    const algoSelect = wrapper.find('[data-testid="select-cm-algo"]');
+    await wrapper.find('[data-testid="btn-cm-generate"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.generateChecksumManifest).toHaveBeenCalledWith('/ws/left', 'sha256');
+    expect((wrapper.find('[data-testid="textarea-cm-generated"]').element as HTMLTextAreaElement).value).toContain('app.bin');
+
+    await algoSelect.setValue('md5');
+    await wrapper.find('[data-testid="btn-cm-generate"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.generateChecksumManifest).toHaveBeenCalledWith('/ws/left', 'md5');
+
+    await algoSelect.setValue('crc32');
+    await wrapper.find('[data-testid="btn-cm-generate"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.generateChecksumManifest).toHaveBeenCalledWith('/ws/left', 'crc32');
+
+    // Back to SHA-256, test Copy + Save + Send to Verify
+    await algoSelect.setValue('sha256');
+    await wrapper.find('[data-testid="btn-cm-generate"]').trigger('click');
+    await flushPromises();
+    await wrapper.find('[data-testid="btn-cm-copy"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith(expect.stringContaining('app.bin'));
+
+    await wrapper.find('[data-testid="btn-cm-save"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.saveExportReport).toHaveBeenCalledWith(
+      'SHA256SUMS.txt',
+      expect.stringContaining('app.bin'),
+      expect.any(String),
+      ['sha256', 'txt'],
+    );
+
+    // Send generated manifest directly to Verify tab (auto-targets opposite right folder)
+    await wrapper.find('[data-testid="btn-cm-send-to-verify"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="tab-cm-verify"]').attributes('aria-selected')).toBe('true');
+
+    await wrapper.find('[data-testid="btn-cm-verify"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.verifyChecksumManifest).toHaveBeenCalledWith('/ws/right', expect.stringContaining('config.json'));
+
+    const table = wrapper.find('[data-testid="cm-verify-table"]');
+    expect(table.findAll('tbody tr').length).toBe(3);
+    expect(wrapper.find('[data-testid="pill-cm-ok"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="pill-cm-mismatch"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="pill-cm-missing"]').text()).toContain('1');
+
+    // Filter to Mismatch only -> Missing only -> All
+    await wrapper.find('[data-testid="pill-cm-mismatch"]').trigger('click');
+    expect(table.findAll('tbody tr').length).toBe(1);
+    expect(table.text()).toContain('config.json');
+
+    await wrapper.find('[data-testid="pill-cm-missing"]').trigger('click');
+    expect(table.findAll('tbody tr').length).toBe(1);
+    expect(table.text()).toContain('readme.txt');
+
+    await wrapper.find('[data-testid="pill-cm-all"]').trigger('click');
+    expect(table.findAll('tbody tr').length).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 35. RealtimeSyncBar.vue & FolderSyncView.vue (v1.12.0)
+// ---------------------------------------------------------------------------
+describe('RealtimeSyncBar.vue & FolderSyncView.vue (v1.12.0)', () => {
+  it('RealtimeSyncBar toggles real-time watch, receives live events, and runs scheduled sync countdown', async () => {
+    vi.useFakeTimers();
+    let capturedListener: ((payload: RealtimeSyncEventPayload) => void) | null = null;
+    ipcMocks.onRealtimeSyncEvent.mockImplementation(
+      async (cb: (payload: RealtimeSyncEventPayload) => void) => {
+        capturedListener = cb;
+        return () => {
+          capturedListener = null;
+        };
+      },
+    );
+
+    const wrapper = trackMount(
+      mount(RealtimeSyncBar, {
+        props: {
+          leftRoot: '/sync/left',
+          rightRoot: '/sync/right',
+          preset: 'twoWayUpdate',
+          syncOptions: { permanentDelete: false, useStatefulTwoWayDb: true },
+          useStatefulTwoWayDb: true,
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Start Real-Time Auto-Sync watch
+    const rtBtn = wrapper.find('[data-testid="btn-sync-realtime-toggle"]');
+    await rtBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.startRealtimeSyncWatch).toHaveBeenCalledTimes(1);
+    const watchIdArg = ipcMocks.startRealtimeSyncWatch.mock.calls[0][0] as string;
+    expect(ipcMocks.startRealtimeSyncWatch).toHaveBeenCalledWith(
+      watchIdArg,
+      '/sync/left',
+      '/sync/right',
+      'twoWayUpdate',
+      2000,
+      expect.objectContaining({ useStatefulTwoWayDb: true }),
+      true,
+    );
+    expect(rtBtn.attributes('aria-pressed')).toBe('true');
+    expect(wrapper.find('[data-testid="rt-sync-pulse"]').classes()).toContain('is-watching');
+
+    // Emit a live sync event -> shows latest pill & log drawer
+    capturedListener?.({
+      watchId: watchIdArg,
+      leftRoot: '/sync/left',
+      rightRoot: '/sync/right',
+      status: 'synced',
+      copiedFiles: 2,
+      deletedItems: 1,
+      skippedItems: 0,
+      bytesTransferred: 2048,
+      conflictCount: 0,
+      errors: [],
+      timestampMs: Date.now(),
+    });
+    await flushPromises();
+    expect(wrapper.emitted('realtime-synced')).toHaveLength(1);
+    await wrapper.find('[data-testid="btn-sync-realtime-log"]').trigger('click');
+    expect(wrapper.find('[data-testid="rt-sync-event-log"]').text()).toContain('2');
+
+    // Stop Real-Time Auto-Sync watch
+    await rtBtn.trigger('click');
+    await flushPromises();
+    expect(ipcMocks.stopRealtimeSyncWatch).toHaveBeenCalledWith(watchIdArg);
+    expect(rtBtn.attributes('aria-pressed')).toBe('false');
+
+    // Scheduled Sync selector -> 60s countdown ticks down and triggers sync
+    const schedSel = wrapper.find('[data-testid="select-sync-schedule"]');
+    await schedSel.setValue('60');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="rt-sync-countdown"]').text()).toContain('01:00');
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(wrapper.find('[data-testid="rt-sync-countdown"]').text()).toContain('00:45');
+
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(wrapper.emitted('trigger-sync')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="rt-sync-countdown"]').text()).toContain('#1');
+  });
+
+  it('FolderSyncView forwards stateful 2-way DB, Windows attributes, speed limit, and concurrency to plan/execute IPC', async () => {
+    const syncPlan: SyncPlan = {
+      leftRoot: '/sync/left',
+      rightRoot: '/sync/right',
+      preset: 'twoWayUpdate',
+      items: [
+        {
+          relPath: 'report.txt',
+          isDir: false,
+          action: 'copyLeftToRight',
+          reason: 'Left newer',
+          leftSize: 1024,
+          rightSize: 512,
+          enabled: true,
+        },
+      ],
+      copyToRightCount: 1,
+      copyToLeftCount: 0,
+      deleteLeftCount: 0,
+      deleteRightCount: 0,
+      conflictCount: 0,
+      totalBytesToCopy: 1024,
+    };
+    const execReport: SyncExecutionReport = {
+      copiedFiles: 1,
+      createdDirs: 0,
+      deletedItems: 0,
+      skippedItems: 0,
+      bytesTransferred: 1024,
+      errors: [],
+    };
+    ipcMocks.loadSessionStore.mockResolvedValue({
+      sessions: [],
+      recents: [],
+      workspaces: [],
+      folderFilterPresets: [],
+      preferences: {
+        confirmBeforeDelete: false,
+        permanentDelete: false,
+        timestampToleranceSecs: 2,
+      },
+    });
+    ipcMocks.planFolderSync.mockResolvedValue(syncPlan);
+    ipcMocks.executeFolderSync.mockResolvedValue(execReport);
+
+    const wrapper = trackMount(
+      mount(FolderSyncView, {
+        props: {
+          leftPath: '/sync/left',
+          rightPath: '/sync/right',
+          confirmBeforeDelete: false,
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="realtime-sync-bar"]').exists()).toBe(true);
+
+    // Enable stateful 2-way DB tracking
+    await wrapper.find('[data-testid="chk-sync-stateful-db"]').setValue(true);
+    await flushPromises();
+    expect(ipcMocks.planFolderSync).toHaveBeenLastCalledWith(
+      '/sync/left',
+      '/sync/right',
+      expect.any(String),
+      expect.any(Object),
+      true,
+    );
+
+    // Enable Windows RHSA attributes sync
+    await wrapper.find('[data-testid="chk-sync-win-attrs"]').setValue(true);
+    await flushPromises();
+    expect(ipcMocks.planFolderSync).toHaveBeenLastCalledWith(
+      '/sync/left',
+      '/sync/right',
+      expect.any(String),
+      expect.objectContaining({ compareWinAttributes: true }),
+      true,
+    );
+
+    // Configure bandwidth throttling (10 MB/s) & parallel copy concurrency (4)
+    const mbpsIn = wrapper.find('[data-testid="input-sync-max-mbps"]');
+    await mbpsIn.setValue('10');
+    await mbpsIn.trigger('change');
+    const parallelSel = wrapper.find('[data-testid="select-sync-parallel"]');
+    await parallelSel.setValue('4');
+    await flushPromises();
+
+    // Execute Sync Now and assert all 4 new options pass cleanly to executeFolderSync
+    const runBtn = wrapper.find('.session-toolbar button.btn.primary');
+    await runBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.executeFolderSync).toHaveBeenCalledWith(
+      '/sync/left',
+      '/sync/right',
+      syncPlan.items,
+      expect.objectContaining({
+        useStatefulTwoWayDb: true,
+        syncWinAttributes: true,
+        maxBytesPerSec: 10 * 1024 * 1024,
+        maxParallelJobs: 4,
+      }),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 36. SqliteSchemaModal.vue (v1.12.0 DDL Diff & Migration SQL Switcher)
+// ---------------------------------------------------------------------------
+describe('SqliteSchemaModal.vue (v1.12.0)', () => {
+  it('lists DDL diff objects with column deltas and switches Left->Right / Right->Left migration SQL', async () => {
+    const schemaDiff: SqliteSchemaDiffResult = {
+      leftPath: '/db/v1.sqlite',
+      rightPath: '/db/v2.sqlite',
+      equalCount: 1,
+      modifiedCount: 1,
+      leftOnlyCount: 1,
+      rightOnlyCount: 1,
+      items: [
+        {
+          objType: 'table',
+          name: 'orders',
+          tblName: 'orders',
+          status: 'modified',
+          leftSql: 'CREATE TABLE orders (id INT PRIMARY KEY, total REAL);',
+          rightSql: 'CREATE TABLE orders (id INT PRIMARY KEY, total REAL, currency TEXT);',
+          addedColumns: ['currency'],
+          removedColumns: [],
+        },
+        {
+          objType: 'index',
+          name: 'idx_orders_currency',
+          tblName: 'orders',
+          status: 'rightOnly',
+          leftSql: null,
+          rightSql: 'CREATE INDEX idx_orders_currency ON orders(currency);',
+          addedColumns: [],
+          removedColumns: [],
+        },
+        {
+          objType: 'view',
+          name: 'v_legacy',
+          tblName: 'v_legacy',
+          status: 'leftOnly',
+          leftSql: 'CREATE VIEW v_legacy AS SELECT * FROM orders;',
+          rightSql: null,
+          addedColumns: [],
+          removedColumns: [],
+        },
+        {
+          objType: 'table',
+          name: 'users',
+          tblName: 'users',
+          status: 'equal',
+          leftSql: 'CREATE TABLE users (id INT PRIMARY KEY);',
+          rightSql: 'CREATE TABLE users (id INT PRIMARY KEY);',
+          addedColumns: [],
+          removedColumns: [],
+        },
+      ],
+      migrationSqlLr: 'ALTER TABLE orders ADD COLUMN currency TEXT;\nCREATE INDEX idx_orders_currency ON orders(currency);',
+      migrationSqlRl: 'DROP INDEX idx_orders_currency;\nCREATE VIEW v_legacy AS SELECT * FROM orders;',
+    };
+
+    ipcMocks.compareSqliteSchemas.mockResolvedValue(schemaDiff);
+    ipcMocks.saveExportReport.mockResolvedValue('/out/schema-migration.sql');
+
+    const wrapper = trackMount(
+      mount(SqliteSchemaModal, {
+        props: {
+          open: true,
+          leftPath: '/db/v1.sqlite',
+          rightPath: '/db/v2.sqlite',
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.compareSqliteSchemas).toHaveBeenCalledWith('/db/v1.sqlite', '/db/v2.sqlite');
+    expect(wrapper.find('[data-testid="sqlite-pill-modified"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="sqlite-obj-orders"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="sqlite-obj-idx_orders_currency"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="sqlite-ddl-preview"]').text()).toContain('currency TEXT');
+
+    // Filter by object type (index)
+    await wrapper.find('[data-testid="select-sqlite-obj-type"]').setValue('index');
+    expect(wrapper.findAll('.ssm-obj-item').length).toBe(1);
+    expect(wrapper.find('[data-testid="sqlite-obj-idx_orders_currency"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="select-sqlite-obj-type"]').setValue('all');
+
+    // Switch to Migration SQL tab & toggle Left->Right vs Right->Left
+    await wrapper.find('[data-testid="tab-sqlite-migration-sql"]').trigger('click');
+    const codePre = wrapper.find('[data-testid="sqlite-migration-sql-code"]');
+    expect(codePre.text()).toContain('ALTER TABLE orders ADD COLUMN currency TEXT;');
+
+    await wrapper.find('[data-testid="btn-sqlite-mig-rl"]').trigger('click');
+    expect(codePre.text()).toContain('DROP INDEX idx_orders_currency;');
+
+    await wrapper.find('[data-testid="btn-sqlite-mig-lr"]').trigger('click');
+    expect(codePre.text()).toContain('ALTER TABLE orders ADD COLUMN currency TEXT;');
+
+    // Copy & Save SQL
+    await wrapper.find('[data-testid="btn-sqlite-mig-copy"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith(schemaDiff.migrationSqlLr);
+
+    await wrapper.find('[data-testid="btn-sqlite-mig-save"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.saveExportReport).toHaveBeenCalledWith(
+      expect.stringMatching(/^schema-migration-left-to-right-\d+\.sql$/),
+      schemaDiff.migrationSqlLr,
+      'SQL Script',
+      ['sql'],
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 37. TableCompareView.vue (v1.12.0 Filter Expr, Group-By Pivot, Norm Dates/Currency)
+// ---------------------------------------------------------------------------
+describe('TableCompareView.vue (v1.12.0)', () => {
+  it('evaluates live filter expressions with error reporting, opens Group-By Pivot drawer, and forwards Normalize Dates/Currency', async () => {
+    const tableRes: TableCompareResult = {
+      headers: ['Region', 'Amount', 'Date'],
+      leftSheets: [],
+      rightSheets: [],
+      alignedByHeader: true,
+      rows: [
+        {
+          rowIndex: 0,
+          leftRowNo: 1,
+          rightRowNo: 1,
+          status: 'diff',
+          keyLabel: 'APAC',
+          cells: [
+            { left: 'APAC', right: 'APAC', equal: true },
+            { left: '150', right: '200', equal: false },
+            { left: '2027-01-01', right: '2027/1/1', equal: false },
+          ],
+        },
+        {
+          rowIndex: 1,
+          leftRowNo: 2,
+          rightRowNo: 2,
+          status: 'equal',
+          keyLabel: 'EMEA',
+          cells: [
+            { left: 'EMEA', right: 'EMEA', equal: true },
+            { left: '50', right: '50', equal: true },
+            { left: '2027-01-02', right: '2027-01-02', equal: true },
+          ],
+        },
+      ],
+      stats: {
+        totalRows: 2,
+        sameRows: 1,
+        diffRows: 1,
+        leftOnlyRows: 0,
+        rightOnlyRows: 0,
+        diffCells: 2,
+      },
+    };
+
+    const groupByRes: TableGroupByResult = {
+      groupCol: 0,
+      groupColName: 'Region',
+      valueCol: 1,
+      valueColName: 'Amount',
+      totalGroups: 2,
+      truncated: false,
+      groups: [
+        {
+          key: 'APAC',
+          leftCount: 1,
+          rightCount: 1,
+          countDelta: 0,
+          leftSum: 150,
+          rightSum: 200,
+          sumDelta: 50,
+          leftAvg: 150,
+          rightAvg: 200,
+        },
+        {
+          key: 'EMEA',
+          leftCount: 1,
+          rightCount: 1,
+          countDelta: 0,
+          leftSum: 50,
+          rightSum: 50,
+          sumDelta: 0,
+          leftAvg: 50,
+          rightAvg: 50,
+        },
+      ],
+    };
+
+    ipcMocks.compareTableFiles.mockResolvedValue(tableRes);
+    ipcMocks.computeTableGroupBy.mockResolvedValue(groupByRes);
+
+    const wrapper = trackMount(
+      mount(TableCompareView, {
+        props: {
+          leftPath: '/data/orders_left.csv',
+          rightPath: '/data/orders_right.csv',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Live filter expression: "$2 > 100" filters down to 1 / 2 rows
+    const exprIn = wrapper.find('[data-testid="input-table-filter-expr"]');
+    await exprIn.setValue('$2 > 100');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="table-filter-expr-error"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="table-filter-expr-count"]').text()).toContain('1 / 2');
+
+    // Invalid filter expression surfaces error indicator
+    await exprIn.setValue('$2 >>>');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="table-filter-expr-error"]').exists()).toBe(true);
+    expect(exprIn.classes()).toContain('is-invalid');
+
+    // Clear filter expression button
+    await wrapper.find('[data-testid="btn-table-filter-expr-clear"]').trigger('click');
+    await flushPromises();
+    expect((exprIn.element as HTMLInputElement).value).toBe('');
+    expect(wrapper.find('[data-testid="table-filter-expr-error"]').exists()).toBe(false);
+
+    // Group-By Pivot drawer opens & computes groups
+    await wrapper.find('[data-testid="btn-table-group-by"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.computeTableGroupBy).toHaveBeenCalledTimes(1);
+    const pivotPanel = wrapper.find('[data-testid="table-group-by-panel"]');
+    expect(pivotPanel.exists()).toBe(true);
+    expect(pivotPanel.text()).toContain('APAC');
+    expect(pivotPanel.text()).toContain('+50');
+
+    await wrapper.find('[data-testid="select-group-by-val-col"]').setValue('1');
+    await wrapper.find('[data-testid="btn-group-by-compute"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.computeTableGroupBy).toHaveBeenLastCalledWith(tableRes, 0, 1);
+
+    // Normalize Dates & Normalize Currency checkboxes forward options to compareTableFiles
+    await wrapper.find('[data-testid="chk-table-norm-dates"]').setValue(true);
+    await flushPromises();
+    expect(ipcMocks.compareTableFiles).toHaveBeenLastCalledWith(
+      '/data/orders_left.csv',
+      '/data/orders_right.csv',
+      expect.objectContaining({ normalizeDates: true }),
+    );
+
+    await wrapper.find('[data-testid="chk-table-norm-currency"]').setValue(true);
+    await flushPromises();
+    expect(ipcMocks.compareTableFiles).toHaveBeenLastCalledWith(
+      '/data/orders_left.csv',
+      '/data/orders_right.csv',
+      expect.objectContaining({ normalizeDates: true, normalizeCurrency: true }),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 38. AudioWaveformPane.vue & PictureCompareView.vue (v1.12.0)
+// ---------------------------------------------------------------------------
+describe('AudioWaveformPane.vue & PictureCompareView.vue (v1.12.0)', () => {
+  it('AudioWaveformPane renders dual SVG waveform envelopes, correlation/dBFS badges, and clickable diff regions', async () => {
+    const audioRes: AudioWaveformCompareResult = {
+      left: {
+        path: '/audio/mix_v1.wav',
+        format: 'WAV PCM',
+        sampleRate: 48000,
+        channels: 2,
+        bitsPerSample: 24,
+        durationSecs: 4.5,
+        peakDbfs: -1.25,
+        rmsDbfs: -14.2,
+        totalSamples: 216000,
+      },
+      right: {
+        path: '/audio/mix_v2.wav',
+        format: 'WAV PCM',
+        sampleRate: 48000,
+        channels: 2,
+        bitsPerSample: 24,
+        durationSecs: 4.5,
+        peakDbfs: -0.8,
+        rmsDbfs: -13.1,
+        totalSamples: 216000,
+      },
+      correlation: 0.9412,
+      rmsDeltaDb: 1.1,
+      identical: false,
+      bins: [
+        { index: 0, startSec: 0, endSec: 1.5, leftPeak: 0.6, rightPeak: 0.62, leftRms: 0.35, rightRms: 0.36, diffScore: 0.03 },
+        { index: 1, startSec: 1.5, endSec: 3.0, leftPeak: 0.4, rightPeak: 0.85, leftRms: 0.22, rightRms: 0.54, diffScore: 0.45 },
+        { index: 2, startSec: 3.0, endSec: 4.5, leftPeak: 0.5, rightPeak: 0.51, leftRms: 0.3, rightRms: 0.31, diffScore: 0.02 },
+      ],
+      diffRegions: [
+        { startSec: 1.5, endSec: 3.0, peakDelta: 0.45 },
+      ],
+    };
+
+    ipcMocks.compareAudioWaveforms.mockResolvedValue(audioRes);
+
+    const wrapper = trackMount(
+      mount(AudioWaveformPane, {
+        props: {
+          leftPath: '/audio/mix_v1.wav',
+          rightPath: '/audio/mix_v2.wav',
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.compareAudioWaveforms).toHaveBeenCalledWith('/audio/mix_v1.wav', '/audio/mix_v2.wav', 160);
+    const svg = wrapper.find('[data-testid="audio-waveform-svg"]');
+    expect(svg.exists()).toBe(true);
+    expect(svg.find('.awp-poly-left-peak').exists()).toBe(true);
+    expect(svg.find('.awp-poly-left-rms').exists()).toBe(true);
+    expect(svg.find('.awp-poly-right-peak').exists()).toBe(true);
+    expect(svg.find('.awp-poly-right-rms').exists()).toBe(true);
+
+    expect(wrapper.find('[data-testid="audio-correlation-badge"]').text()).toContain('94.12%');
+    expect(wrapper.find('[data-testid="audio-rms-delta-badge"]').text()).toContain('+1.10 dB');
+    expect(wrapper.text()).toContain('-14.20 dBFS');
+    expect(wrapper.text()).toContain('-13.10 dBFS');
+
+    const regBtn = wrapper.find('[data-testid="audio-diff-region-0"]');
+    expect(regBtn.exists()).toBe(true);
+    expect(regBtn.classes()).toContain('active');
+    await regBtn.trigger('click');
+    expect(regBtn.classes()).not.toContain('active');
+  });
+
+  it('PictureCompareView renders ICC/Bit-Depth badges, toggles ROI Crop & Pixel Ruler, and exports 3-Way Composite modal', async () => {
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const cmpRes: ImageCompareResult = {
+      left: {
+        path: '/img/a.png',
+        width: 400,
+        height: 300,
+        format: 'PNG',
+        colorType: 'Rgba16',
+        fileSize: 8192,
+        sha256: 'aaa',
+        dataUrl: tinyPng,
+        bitDepth: 16,
+        iccProfile: 'Display P3',
+      },
+      right: {
+        path: '/img/b.png',
+        width: 400,
+        height: 300,
+        format: 'PNG',
+        colorType: 'Rgba8',
+        fileSize: 4096,
+        sha256: 'bbb',
+        dataUrl: tinyPng,
+        bitDepth: 8,
+        iccProfile: 'sRGB',
+      },
+      diffDataUrl: tinyPng,
+      stats: {
+        totalPixels: 120000,
+        mismatchedPixels: 64,
+        mismatchPercent: 0.05,
+        maxChannelDelta: 14,
+        identical: false,
+        sameDimensions: true,
+        diffBbox: { x: 10, y: 20, width: 80, height: 60 },
+        ssim: 0.992,
+        psnrDb: 38.5,
+      },
+    };
+
+    ipcMocks.compareImagesEx.mockResolvedValue(cmpRes);
+    ipcMocks.compareImageMetadata.mockResolvedValue(null);
+    ipcMocks.saveFileDialog.mockResolvedValue('/out/composite.png');
+    ipcMocks.composeThreeWayImageMerge.mockResolvedValue({
+      path: '/out/composite.png',
+      width: 400,
+      height: 300,
+      format: 'PNG',
+      colorType: 'Rgba8',
+      fileSize: 5120,
+      sha256: 'ccc',
+      dataUrl: tinyPng,
+    });
+
+    const wrapper = trackMount(
+      mount(PictureCompareView, {
+        props: {
+          leftPath: '/img/a.png',
+          rightPath: '/img/b.png',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // ICC Profile & Bit-Depth badges
+    expect(wrapper.find('[data-testid="pic-bitdepth-badge"]').text()).toContain('L:16-bit / R:8-bit');
+    expect(wrapper.find('[data-testid="pic-icc-badge"]').text()).toContain('Display P3');
+    expect(wrapper.find('[data-testid="pic-icc-badge"]').text()).toContain('sRGB');
+
+    // ROI Crop toggle + Apply + Reset
+    await wrapper.find('[data-testid="btn-pic-roi-mode"]').trigger('click');
+    expect(wrapper.find('[data-testid="pic-roi-bar"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="input-pic-roi-x"]').setValue(10);
+    await wrapper.find('[data-testid="input-pic-roi-y"]').setValue(20);
+    await wrapper.find('[data-testid="input-pic-roi-w"]').setValue(120);
+    await wrapper.find('[data-testid="input-pic-roi-h"]').setValue(90);
+    await wrapper.find('[data-testid="btn-pic-roi-apply"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.compareImagesEx).toHaveBeenLastCalledWith(
+      '/img/a.png',
+      '/img/b.png',
+      expect.objectContaining({
+        roi: { x: 10, y: 20, width: 120, height: 90 },
+      }),
+    );
+    expect(wrapper.find('[data-testid="pic-roi-active-pill"]').text()).toContain('120×90');
+
+    // Pixel Ruler toggle
+    const rulerBtn = wrapper.find('[data-testid="btn-pic-ruler"]');
+    await rulerBtn.trigger('click');
+    expect(rulerBtn.attributes('aria-pressed')).toBe('true');
+    expect(wrapper.find('[data-testid="pic-ruler-readout"]').exists()).toBe(true);
+
+    // 3-Way Composite Export Modal
+    await wrapper.find('[data-testid="btn-pic-three-way"]').trigger('click');
+    await wrapper.find('[data-testid="input-pic-base-path"]').setValue('/img/base.png');
+    await wrapper.find('[data-testid="btn-pic-3way-compose"]').trigger('click');
+    await flushPromises();
+
+    const modal = wrapper.find('[data-testid="pic-3way-compose-modal"]');
+    expect(modal.exists()).toBe(true);
+    await modal.find('[data-testid="select-pic-compose-default"]').setValue('left');
+    await modal.find('[data-testid="btn-pic-compose-add-region"]').trigger('click');
+    await modal.find('[data-testid="btn-pic-compose-submit"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.composeThreeWayImageMerge).toHaveBeenCalledWith(
+      '/img/base.png',
+      '/img/a.png',
+      '/img/b.png',
+      'left',
+      expect.arrayContaining([expect.objectContaining({ width: 80, height: 60 })]),
+      '/out/composite.png',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 39. HexCompareView.vue & HexAnalysisDrawer.vue (v1.12.0)
+// ---------------------------------------------------------------------------
+describe('HexCompareView.vue & HexAnalysisDrawer.vue (v1.12.0)', () => {
+  it('HexCompareView supports 3-Way Hex Merge, IPS/BPS Binary Patch modal, and Offset Bookmarks', async () => {
+    const scanSummary: HexScanSummary = {
+      leftSize: 32,
+      rightSize: 32,
+      maxSize: 32,
+      diffBytes: 2,
+      diffRanges: [{ startOffset: 2, length: 2 }],
+      truncatedRanges: false,
+    };
+    const pageRes: HexPageResult = {
+      offset: 0,
+      pageSize: 32,
+      leftSize: 32,
+      rightSize: 32,
+      leftBytes: Array.from({ length: 32 }, (_, i) => i),
+      rightBytes: Array.from({ length: 32 }, (_, i) => (i === 2 ? 0xaa : i === 3 ? 0xbb : i)),
+    };
+    const threeWayPage: HexThreeWayPage = {
+      offset: 0,
+      pageSize: 16,
+      baseSize: 16,
+      leftSize: 16,
+      rightSize: 16,
+      baseBytes: Array.from({ length: 16 }, () => 0x00),
+      leftBytes: Array.from({ length: 16 }, (_, i) => (i === 0 ? 0x11 : i === 2 ? 0x22 : 0x00)),
+      rightBytes: Array.from({ length: 16 }, (_, i) => (i === 1 ? 0x33 : i === 2 ? 0x44 : 0x00)),
+      mergedBytes: Array.from({ length: 16 }, (_, i) => (i === 0 ? 0x11 : i === 1 ? 0x33 : i === 2 ? 0x22 : 0x00)),
+      statuses: Array.from({ length: 16 }, (_, i) =>
+        i === 0 ? 'autoLeft' : i === 1 ? 'autoRight' : i === 2 ? 'conflict' : 'equal',
+      ),
+      conflictOffsets: [2],
+    };
+    const mergeReport: HexThreeWayMergeReport = {
+      outputPath: '/out/merged.bin',
+      outputSize: 16,
+      equalBytes: 13,
+      autoLeftBytes: 1,
+      autoRightBytes: 1,
+      conflictBytes: 1,
+      sha256: '1234567890abcdef1234567890abcdef',
+    };
+    const patchExportRep: BinaryPatchReport = {
+      format: 'bps',
+      patchPath: '/out/diff.bps',
+      sourceSize: 32,
+      targetSize: 32,
+      patchSize: 24,
+      hunkCount: 1,
+      sourceCrc32: '11111111',
+      targetCrc32: '22222222',
+      patchCrc32: '33333333',
+      patchSha256: 'abcdef0123456789',
+    };
+    const patchApplyRep: BinaryPatchApplyReport = {
+      format: 'bps',
+      outputPath: '/out/patched.bin',
+      sourceSize: 32,
+      outputSize: 32,
+      appliedHunks: 1,
+      crcVerified: true,
+      outputCrc32: '22222222',
+      outputSha256: '9876543210fedcba',
+    };
+
+    ipcMocks.scanHexDiff.mockResolvedValue(scanSummary);
+    ipcMocks.readHexPage.mockResolvedValue(pageRes);
+    ipcMocks.readHexThreeWayPage.mockResolvedValue(threeWayPage);
+    ipcMocks.mergeHexThreeWay.mockResolvedValue(mergeReport);
+    ipcMocks.exportBinaryPatch.mockResolvedValue(patchExportRep);
+    ipcMocks.applyBinaryPatch.mockResolvedValue(patchApplyRep);
+    ipcMocks.saveFileDialog
+      .mockResolvedValueOnce('/out/merged.bin')
+      .mockResolvedValueOnce('/out/diff.bps')
+      .mockResolvedValueOnce('/out/patched.bin');
+
+    const wrapper = trackMount(
+      mount(HexCompareView, {
+        props: {
+          leftPath: '/hex/left.bin',
+          rightPath: '/hex/right.bin',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Offset Bookmarks popover -> add labeled bookmark
+    await wrapper.find('[data-testid="btn-hex-bookmark"]').trigger('click');
+    expect(wrapper.find('[data-testid="hex-bookmark-popover"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="input-hex-bookmark-label"]').setValue('HeaderMagic');
+    await wrapper.find('[data-testid="btn-hex-bookmark-add"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('HeaderMagic');
+
+    // 3-Way Hex Merge mode -> load 3-way page, resolve conflict cell override, export merged binary
+    await wrapper.find('[data-testid="btn-hex-three-way"]').trigger('click');
+    expect(wrapper.find('[data-testid="hex-three-way-bar"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="input-hex-base-path"]').setValue('/hex/base.bin');
+    await wrapper.find('[data-testid="btn-hex-load-three-way"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.readHexThreeWayPage).toHaveBeenCalledWith('/hex/base.bin', '/hex/left.bin', '/hex/right.bin', 0, expect.any(Number));
+    expect(wrapper.find('[data-testid="hex-three-way-grid"]').exists()).toBe(true);
+
+    const conflictCell = wrapper.find('[data-testid="hex-tw-conflict-cell"]');
+    expect(conflictCell.exists()).toBe(true);
+    await conflictCell.trigger('click');
+    expect(wrapper.find('[data-testid="hex-tw-override-popover"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="btn-hex-tw-pick-right"]').trigger('click');
+    await flushPromises();
+
+    await wrapper.find('[data-testid="select-hex-three-way-policy"]').setValue('right');
+    await wrapper.find('[data-testid="btn-hex-export-three-way"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.mergeHexThreeWay).toHaveBeenCalledWith(
+      '/hex/base.bin',
+      '/hex/left.bin',
+      '/hex/right.bin',
+      '/out/merged.bin',
+      'right',
+      [{ offset: 2, value: 0x44 }],
+    );
+
+    // IPS/BPS Binary Patch Modal -> export & apply
+    await wrapper.find('[data-testid="btn-hex-binary-patch"]').trigger('click');
+    const patchModal = wrapper.find('[data-testid="hex-binary-patch-modal"]');
+    expect(patchModal.exists()).toBe(true);
+
+    await patchModal.find('[data-testid="select-hex-patch-format"]').setValue('bps');
+    await patchModal.find('[data-testid="btn-hex-export-patch"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.exportBinaryPatch).toHaveBeenCalledWith('/hex/left.bin', '/hex/right.bin', '/out/diff.bps', 'bps');
+    expect(patchModal.text()).toContain('33333333');
+
+    await patchModal.find('[data-testid="input-hex-apply-patch-path"]').setValue('/out/diff.bps');
+    await patchModal.find('[data-testid="btn-hex-apply-patch"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.applyBinaryPatch).toHaveBeenCalledWith('/hex/left.bin', '/out/diff.bps', '/out/patched.bin');
+    expect(patchModal.text()).toContain('22222222');
+  });
+
+  it('HexAnalysisDrawer supports Custom Template JSON parsing and multi-arch Disassembly (x86_64/wasm/arm64)', async () => {
+    const templateReport: BinaryStructureReport = {
+      formatName: 'Sample Header Spec',
+      fileSize: 64,
+      nodes: [
+        {
+          name: 'magic',
+          offset: 0,
+          length: 4,
+          valueDisplay: 'CDIF',
+          fieldType: 'ascii',
+          children: [],
+        },
+        {
+          name: 'version',
+          offset: 4,
+          length: 2,
+          valueDisplay: '12',
+          fieldType: 'u16',
+          children: [],
+        },
+      ],
+    };
+
+    const disasmMap: Record<string, DisasmInstruction[]> = {
+      x86_64: [{ offset: 0, bytesHex: '90', mnemonic: 'nop', operands: '' }],
+      wasm: [{ offset: 0, bytesHex: '20 00', mnemonic: 'local.get', operands: '0' }],
+      arm64: [{ offset: 0, bytesHex: 'C0 03 5F D6', mnemonic: 'ret', operands: '' }],
+    };
+
+    ipcMocks.computeHexChecksums.mockResolvedValue({
+      path: '/bin/a.bin',
+      startOffset: 0,
+      byteLen: 64,
+      crc32: '11111111',
+      md5: 'a'.repeat(32),
+      sha1: 'b'.repeat(40),
+      sha256: 'c'.repeat(64),
+    });
+    ipcMocks.parseBinaryCustomTemplate.mockResolvedValue(templateReport);
+    ipcMocks.readHexPage.mockResolvedValue({
+      offset: 0,
+      pageSize: 64,
+      leftSize: 64,
+      rightSize: 64,
+      leftBytes: [0x90, 0xc3, 0x20, 0x00, 0xc0, 0x03, 0x5f, 0xd6],
+      rightBytes: [0x90, 0xc3, 0x20, 0x00, 0xc0, 0x03, 0x5f, 0xd6],
+    });
+    ipcMocks.disassembleHexSlice.mockImplementation(
+      async (_bytes: number[], arch: string) => disasmMap[arch] ?? [],
+    );
+
+    const wrapper = trackMount(
+      mount(HexAnalysisDrawer, {
+        props: {
+          leftPath: '/bin/a.bin',
+          rightPath: '/bin/b.bin',
+          selectionOffset: 0,
+          selectionLength: 8,
+          selectionSide: 'left',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Custom Template tab
+    await wrapper.find('[data-testid="tab-hex-custom-template"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.parseBinaryCustomTemplate).toHaveBeenCalledWith('/bin/a.bin', expect.stringContaining('Sample Header Spec'));
+    const tree = wrapper.find('[data-testid="hex-custom-template-tree"]');
+    expect(tree.text()).toContain('magic');
+    expect(tree.text()).toContain('CDIF');
+
+    await tree.find('.had-tpl-row').trigger('click');
+    expect(wrapper.emitted('jump-offset')?.[0]).toEqual([0, 'left', 4]);
+
+    // Disassembly tab across x86_64, wasm, and arm64
+    await wrapper.find('[data-testid="tab-hex-disasm"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.disassembleHexSlice).toHaveBeenCalledWith(expect.any(Array), 'x86_64', 0, 256);
+    expect(wrapper.find('[data-testid="hex-disasm-table"]').text()).toContain('nop');
+
+    const archSel = wrapper.find('[data-testid="select-hex-disasm-arch"]');
+    await archSel.setValue('wasm');
+    await flushPromises();
+    expect(ipcMocks.disassembleHexSlice).toHaveBeenCalledWith(expect.any(Array), 'wasm', 0, 256);
+    expect(wrapper.find('[data-testid="hex-disasm-table"]').text()).toContain('local.get');
+
+    await archSel.setValue('arm64');
+    await flushPromises();
+    expect(ipcMocks.disassembleHexSlice).toHaveBeenCalledWith(expect.any(Array), 'arm64', 0, 256);
+    expect(wrapper.find('[data-testid="hex-disasm-table"]').text()).toContain('ret');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 40. GitAdvancedModal.vue (v1.12.0 — 5 Tabs: Amend, Rebase, Reflog, Worktrees, PR & SVN)
+// ---------------------------------------------------------------------------
+describe('GitAdvancedModal.vue (v1.12.0)', () => {
+  it('exercises all 5 tabs: Amend, Interactive Rebase, Reflog, Worktrees, and PR & SVN', async () => {
+    const okAction: GitActionResult = { ok: true, summary: 'Done', stdout: 'ok', stderr: '', hasConflicts: false };
+    const rebaseSteps: GitRebaseStep[] = [
+      { action: 'pick', hash: 'aaaa1111aaaa1111', subject: 'feat: step 1' },
+      { action: 'pick', hash: 'bbbb2222bbbb2222', subject: 'fix: step 2' },
+    ];
+    const reflogEntries: GitReflogEntry[] = [
+      { hash: 'cccc3333cccc3333', shortHash: 'cccc333', selector: 'HEAD@{0}', action: 'commit', message: 'feat: latest', date: '2027-01-02' },
+    ];
+    const worktrees: GitWorktreeEntry[] = [
+      { path: '/repos/demo', head: 'cccc3333cccc3333', branch: 'main', bare: false, detached: false, locked: false },
+      { path: '/repos/demo-hotfix', head: 'dddd4444dddd4444', branch: 'hotfix', bare: false, detached: false, locked: false },
+    ];
+    const prPatch: PrDiffPatchResult = {
+      target: {
+        provider: 'git',
+        host: 'code.example.com',
+        repository: 'team/app',
+        number: 88,
+        canonicalUrl: 'https://code.example.com/team/app/pull/88',
+        diffUrl: 'https://code.example.com/team/app/pull/88.diff',
+      },
+      diffText: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n',
+      byteLen: 84,
+      fileCount: 1,
+    };
+    const svnLogs: SvnLogEntry[] = [
+      { revision: 42, author: 'alice', date: '2027-01-02T10:00:00Z', message: 'Update config', changedPaths: ['/trunk/app.ini'] },
+    ];
+    const svnBlameLines: SvnBlameLine[] = [
+      { lineNo: 1, revision: 42, author: 'alice', text: 'mode=prod' },
+    ];
+
+    ipcMocks.gitCommitAmend.mockResolvedValue(okAction);
+    ipcMocks.gitRebaseTodoPreview.mockResolvedValue(rebaseSteps);
+    ipcMocks.gitRunInteractiveRebase.mockResolvedValue(okAction);
+    ipcMocks.gitListReflog.mockResolvedValue(reflogEntries);
+    ipcMocks.gitListWorktrees.mockResolvedValue(worktrees);
+    ipcMocks.fetchPrDiffPatch.mockResolvedValue(prPatch);
+    ipcMocks.svnLog.mockResolvedValue(svnLogs);
+    ipcMocks.svnDiff.mockResolvedValue('--- a/app.ini\n+++ b/app.ini\n@@ -1 +1 @@\n-dev\n+prod\n');
+    ipcMocks.svnBlame.mockResolvedValue(svnBlameLines);
+
+    const wrapper = trackMount(
+      mount(GitAdvancedModal, {
+        props: {
+          repoPath: '/repos/demo',
+          currentBranch: 'main',
+          latestCommitSubject: 'chore: initial',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Tab 1: Amend
+    await wrapper.find('[data-testid="input-git-amend-message"]').setValue('feat: amended subject');
+    await wrapper.find('[data-testid="btn-git-run-amend"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitCommitAmend).toHaveBeenCalledWith('/repos/demo', 'feat: amended subject', false);
+    expect(wrapper.emitted('repo-mutated')).toHaveLength(1);
+
+    // Tab 2: Interactive Rebase
+    await wrapper.find('[data-testid="tab-git-adv-rebase"]').trigger('click');
+    await wrapper.find('[data-testid="btn-git-rebase-load"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitRebaseTodoPreview).toHaveBeenCalledWith('/repos/demo', 'HEAD~5');
+    expect(wrapper.find('[data-testid="git-rebase-steps-list"]').exists()).toBe(true);
+    await wrapper.findAll('[data-testid="select-git-rebase-action"]')[1].setValue('squash');
+    await wrapper.find('[data-testid="btn-git-rebase-run"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitRunInteractiveRebase).toHaveBeenCalledWith(
+      '/repos/demo',
+      'HEAD~5',
+      expect.arrayContaining([expect.objectContaining({ action: 'squash', hash: 'bbbb2222bbbb2222' })]),
+    );
+
+    // Tab 3: Reflog
+    await wrapper.find('[data-testid="tab-git-adv-reflog"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitListReflog).toHaveBeenCalledWith('/repos/demo', 60);
+    await wrapper.find('[data-testid="btn-git-reflog-diff"]').trigger('click');
+    expect(wrapper.emitted('diff-refs')?.[0]).toEqual(['cccc333', 'HEAD']);
+
+    // Tab 4: Worktrees
+    await wrapper.find('[data-testid="tab-git-adv-worktrees"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitListWorktrees).toHaveBeenCalledWith('/repos/demo');
+    const switchBtns = wrapper.findAll('[data-testid="btn-git-switch-worktree"]');
+    expect(switchBtns[0].attributes('disabled')).toBeDefined();
+    expect(switchBtns[1].attributes('disabled')).toBeUndefined();
+    await switchBtns[1].trigger('click');
+    expect(wrapper.emitted('switch-worktree')?.[0]).toEqual(['/repos/demo-hotfix']);
+
+    // Tab 5: PR & SVN
+    await wrapper.find('[data-testid="tab-git-adv-pr-svn"]').trigger('click');
+    await wrapper.find('[data-testid="input-git-pr-url"]').setValue('https://code.example.com/team/app/pull/88');
+    await wrapper.find('[data-testid="btn-git-fetch-pr"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.fetchPrDiffPatch).toHaveBeenCalledWith('https://code.example.com/team/app/pull/88', null);
+    expect(wrapper.find('[data-testid="git-pr-summary"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="btn-git-open-pr-patch"]').trigger('click');
+    expect(wrapper.emitted('open-patch')?.[0]?.[0]).toBe(prPatch.diffText);
+
+    await wrapper.find('[data-testid="input-svn-target"]').setValue('/svn/working-copy');
+    await wrapper.find('[data-testid="btn-svn-log"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="svn-log-table"]').text()).toContain('r42');
+
+    await wrapper.find('[data-testid="btn-svn-diff"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="svn-diff-preview"]').text()).toContain('+prod');
+
+    await wrapper.find('[data-testid="btn-svn-blame"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="svn-blame-table"]').text()).toContain('mode=prod');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 41. App.vue (v1.12.0 Dual-Session Split Workbench & Tear-Off Detach Tab)
+// ---------------------------------------------------------------------------
+describe('App.vue (v1.12.0 Split Workbench & Tear-Off Detach)', () => {
+  it('toggles Dual-Session Split Workbench with pane swap/close and detaches active tab via openDetachedSessionWindow', async () => {
+    ipcMocks.loadSessionStore.mockResolvedValue({
+      sessions: [],
+      recents: [],
+      workspaces: [],
+      folderFilterPresets: [],
+      preferences: {
+        locale: 'en',
+        theme: 'light',
+        fontSize: 13,
+        tabSize: 4,
+        showLineNumbers: true,
+        showWhitespace: false,
+        wordWrap: false,
+        confirmBeforeDelete: true,
+        timestampToleranceSecs: 2,
+        editorFontFamily: '',
+        checkUpdates: false,
+        updateChannel: 'stable',
+        desktopPrivacyAck: true,
+        autoRefresh: false,
+        viewDefaults: {},
+        skippedUpdateVersion: '',
+        permanentDelete: false,
+        enableAuditLog: false,
+        maxTextFileMb: 64,
+        allowAnonymousTelemetry: false,
+        onlineLicenseRevocationCheck: false,
+        restoreLastTabs: false,
+        reduceMotion: false,
+        createBakOnSave: false,
+        customKeybindings: {},
+        diffPalette: {},
+        fileFormatConverters: [],
+        alignmentOverrides: [],
+        pdfRendererPath: '',
+      },
+    } as unknown as SessionStoreData);
+    ipcMocks.getLicenseStatus.mockResolvedValue({
+      state: 'noncommercial',
+      edition: 'noncommercial',
+      commercial: false,
+      verifiedBySignature: false,
+      licenseId: null,
+      licensee: null,
+      email: null,
+      seats: 0,
+      issuedAt: 0,
+      expiresAt: 0,
+      maintenanceUntil: 0,
+      features: [],
+      orderId: null,
+      notes: null,
+      source: 'none',
+      sourcePath: null,
+      error: null,
+    } as LicenseStatusDto);
+
+    const wrapper = trackMount(mount(App));
+    await flushPromises();
+
+    // Open two non-home session tabs from HomeView cards (Folder Compare & Text Compare)
+    const homeCards = wrapper.findAll('.session-grid .session-card');
+    expect(homeCards.length).toBeGreaterThanOrEqual(4);
+    await homeCards[0].trigger('click');
+    await flushPromises();
+    await wrapper.find('.wb-brand').trigger('click');
+    await flushPromises();
+    await wrapper.findAll('.session-grid .session-card')[3].trigger('click');
+    await flushPromises();
+
+    // Split Workbench button appears once >= 2 non-home tabs are open
+    const splitToggleBtn = wrapper.find('[data-testid="btn-toggle-split-workbench"]');
+    expect(splitToggleBtn.exists()).toBe(true);
+    await splitToggleBtn.trigger('click');
+    await flushPromises();
+
+    expect(splitToggleBtn.attributes('aria-pressed')).toBe('true');
+    expect(wrapper.find('[data-testid="split-workbench-bar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="split-pane-primary"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="split-pane-secondary"]').exists()).toBe(true);
+
+    // Swap split panes & close split view
+    const selectSecondary = wrapper.find('[data-testid="select-split-secondary-tab"]');
+    const beforeSecondary = (selectSecondary.element as HTMLSelectElement).value;
+    await wrapper.find('[data-testid="btn-split-swap"]').trigger('click');
+    await flushPromises();
+    const afterSecondary = (wrapper.find('[data-testid="select-split-secondary-tab"]').element as HTMLSelectElement).value;
+    expect(afterSecondary).not.toBe(beforeSecondary);
+
+    await wrapper.find('[data-testid="btn-split-close"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="split-workbench-bar"]').exists()).toBe(false);
+
+    // Tear-Off Detach Tab button calls openDetachedSessionWindow and removes tab from main window
+    const tabsBefore = wrapper.findAll('.wb-tab').length;
+    const detachBtn = wrapper.find('[data-testid="btn-detach-tab"]');
+    expect(detachBtn.exists()).toBe(true);
+    await detachBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.openDetachedSessionWindow).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.openDetachedSessionWindow).toHaveBeenCalledWith(
+      expect.stringContaining('"kind"'),
+      expect.any(String),
+    );
+    expect(wrapper.findAll('.wb-tab').length).toBe(tabsBefore - 1);
   });
 });

@@ -150,6 +150,9 @@ pub struct FolderCompareOptions {
     /// (useful for cross-timezone NAS/FTP or Windows/Linux mounts).
     #[serde(default)]
     pub timezone_offset_hours: i32,
+    /// Compare Windows RHSA (`ReadOnly | Hidden | System | Archive`, mask `0x27`) file attributes.
+    #[serde(default)]
+    pub compare_win_attributes: bool,
 }
 
 fn default_ts_tol() -> i64 {
@@ -191,8 +194,40 @@ impl Default for FolderCompareOptions {
             ignored_rel_paths: Vec::new(),
             ignore_dst_one_hour: false,
             timezone_offset_hours: 0,
+            compare_win_attributes: false,
         }
     }
+}
+
+/// Windows file attribute bit for Read-Only (`FILE_ATTRIBUTE_READONLY`).
+pub const WIN_ATTR_READONLY: u32 = 0x01;
+/// Windows file attribute bit for Hidden (`FILE_ATTRIBUTE_HIDDEN`).
+pub const WIN_ATTR_HIDDEN: u32 = 0x02;
+/// Windows file attribute bit for System (`FILE_ATTRIBUTE_SYSTEM`).
+pub const WIN_ATTR_SYSTEM: u32 = 0x04;
+/// Windows file attribute bit for Archive (`FILE_ATTRIBUTE_ARCHIVE`).
+pub const WIN_ATTR_ARCHIVE: u32 = 0x20;
+/// Bitmask covering Windows RHSA (`ReadOnly | Hidden | System | Archive = 0x27`) attributes.
+pub const WIN_ATTR_RHSA_MASK: u32 =
+    WIN_ATTR_READONLY | WIN_ATTR_HIDDEN | WIN_ATTR_SYSTEM | WIN_ATTR_ARCHIVE;
+
+/// Formats a Windows RHSA attribute bitmask (`0x01`=R, `0x02`=H, `0x04`=S, `0x20`=A) into a
+/// compact display string such as `"RHSA"`, `"RA"`, or `""` when none of the four bits are set.
+pub fn format_win_attributes(mask: u32) -> String {
+    let mut out = String::with_capacity(4);
+    if (mask & WIN_ATTR_READONLY) != 0 {
+        out.push('R');
+    }
+    if (mask & WIN_ATTR_HIDDEN) != 0 {
+        out.push('H');
+    }
+    if (mask & WIN_ATTR_SYSTEM) != 0 {
+        out.push('S');
+    }
+    if (mask & WIN_ATTR_ARCHIVE) != 0 {
+        out.push('A');
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -224,6 +259,9 @@ pub struct SideFileMeta {
     pub posix_mode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symlink_target: Option<String>,
+    /// Masked Windows RHSA (`0x27`) file attributes on Windows; `None` on non-Windows or archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_attributes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -276,6 +314,9 @@ pub struct FolderEntryNode {
     /// Sorted list of extended attribute / NTFS ADS names detected on the right local file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub right_extended_attrs: Vec<String>,
+    /// True when `compare_win_attributes` is enabled and both sides have differing Windows RHSA bits.
+    #[serde(default)]
+    pub win_attr_diff: bool,
 }
 
 /// Convenient alias for callers referencing `FolderEntry`.
@@ -414,6 +455,32 @@ fn extract_posix_mode_and_exec(
     (None, None)
 }
 
+#[cfg(windows)]
+fn extract_win_attributes(meta: Option<&std::fs::Metadata>) -> Option<u32> {
+    use std::os::windows::fs::MetadataExt;
+    meta.map(|m| m.file_attributes() & WIN_ATTR_RHSA_MASK)
+}
+
+#[cfg(not(windows))]
+fn extract_win_attributes(_meta: Option<&std::fs::Metadata>) -> Option<u32> {
+    None
+}
+
+fn compare_win_attributes_meta(l: &SideFileMeta, r: &SideFileMeta) -> Option<String> {
+    match (l.win_attributes, r.win_attributes) {
+        (Some(la), Some(ra)) if (la & WIN_ATTR_RHSA_MASK) != (ra & WIN_ATTR_RHSA_MASK) => {
+            let ls = format_win_attributes(la);
+            let rs = format_win_attributes(ra);
+            let l_disp = if ls.is_empty() { "-" } else { ls.as_str() };
+            let r_disp = if rs.is_empty() { "-" } else { rs.as_str() };
+            Some(format!(
+                "文件属性不同 ({l_disp} ≠ {r_disp}) / File attributes differ ({l_disp} vs {r_disp})"
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn compare_posix_permissions(l: &SideFileMeta, r: &SideFileMeta) -> Option<String> {
     match (l.posix_mode, r.posix_mode) {
         (Some(lm), Some(rm)) if (lm & 0o7777) != (rm & 0o7777) => {
@@ -534,6 +601,7 @@ pub(crate) fn scan_directory_cancellable(
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
             let target_len = target.as_ref().map_or(0, |s| s.len() as u64);
+            let win_attributes = extract_win_attributes(sym_meta.as_ref());
             map.insert(
                 rel_str.clone(),
                 ScannedItem {
@@ -548,6 +616,7 @@ pub(crate) fn scan_directory_cancellable(
                         is_executable: None,
                         posix_mode: None,
                         symlink_target: target,
+                        win_attributes,
                     },
                     source_root: root.to_path_buf(),
                     sha256: None,
@@ -587,6 +656,7 @@ pub(crate) fn scan_directory_cancellable(
                             .map(|d| d.as_millis() as i64)
                             .unwrap_or(0);
                         let target_len = target.as_ref().map_or(0, |s| s.len() as u64);
+                        let win_attributes = extract_win_attributes(Some(m));
                         map.insert(
                             rel_str.clone(),
                             ScannedItem {
@@ -601,6 +671,7 @@ pub(crate) fn scan_directory_cancellable(
                                     is_executable: None,
                                     posix_mode: None,
                                     symlink_target: target,
+                                    win_attributes,
                                 },
                                 source_root: root.to_path_buf(),
                                 sha256: None,
@@ -626,6 +697,7 @@ pub(crate) fn scan_directory_cancellable(
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let (posix_mode, is_executable) = extract_posix_mode_and_exec(meta.as_ref(), is_dir);
+        let win_attributes = extract_win_attributes(meta.as_ref());
 
         map.insert(
             rel_str.clone(),
@@ -641,6 +713,7 @@ pub(crate) fn scan_directory_cancellable(
                     is_executable,
                     posix_mode,
                     symlink_target: None,
+                    win_attributes,
                 },
                 source_root: root.to_path_buf(),
                 sha256: None,
@@ -2163,6 +2236,7 @@ where
             let mut extended_attr_diff = false;
             let mut left_extended_attrs: Vec<String> = Vec::new();
             let mut right_extended_attrs: Vec<String> = Vec::new();
+            let mut win_attr_diff = false;
 
             let (mut status, mut detail, mut content_diff, metadata_diff_note) = match (l_opt, r_opt)
             {
@@ -2198,20 +2272,25 @@ where
                             (None, None) => unreachable!(),
                         }
                     } else if l.meta.is_dir && r.meta.is_dir {
+                        let mut st = FolderDiffStatus::Same;
+                        let mut meta_note: Option<String> = None;
                         if opts.compare_permissions {
                             if let Some(note) = compare_posix_permissions(&l.meta, &r.meta) {
-                                (
-                                    FolderDiffStatus::Diff,
-                                    Some(note.clone()),
-                                    false,
-                                    Some(note),
-                                )
-                            } else {
-                                (FolderDiffStatus::Same, None, false, None)
+                                st = FolderDiffStatus::Diff;
+                                meta_note = Some(note);
                             }
-                        } else {
-                            (FolderDiffStatus::Same, None, false, None)
                         }
+                        if opts.compare_win_attributes {
+                            if let Some(attr_note) = compare_win_attributes_meta(&l.meta, &r.meta) {
+                                win_attr_diff = true;
+                                st = FolderDiffStatus::Diff;
+                                meta_note = match meta_note {
+                                    Some(existing) => Some(format!("{existing} · {attr_note}")),
+                                    None => Some(attr_note),
+                                };
+                            }
+                        }
+                        (st, meta_note.clone(), false, meta_note)
                     } else if l.meta.is_dir != r.meta.is_dir {
                         (
                             FolderDiffStatus::Diff,
@@ -2242,6 +2321,22 @@ where
                                 Some(existing) => Some(format!("{existing} · {note}")),
                                 None => Some(note.clone()),
                             };
+                        }
+                        if opts.compare_win_attributes {
+                            if let Some(attr_note) = compare_win_attributes_meta(&l.meta, &r.meta) {
+                                win_attr_diff = true;
+                                if st == FolderDiffStatus::Same {
+                                    st = FolderDiffStatus::Diff;
+                                }
+                                meta_note = match meta_note {
+                                    Some(existing) => Some(format!("{existing} · {attr_note}")),
+                                    None => Some(attr_note.clone()),
+                                };
+                                det = match det {
+                                    Some(existing) => Some(format!("{existing} · {attr_note}")),
+                                    None => Some(attr_note),
+                                };
+                            }
                         }
                         if opts.compare_extended_attrs
                             && !l.meta.is_archive_entry
@@ -2305,6 +2400,7 @@ where
                 status = FolderDiffStatus::Same;
                 content_diff = false;
                 extended_attr_diff = false;
+                win_attr_diff = false;
                 detail = Some("已手动忽略 / Manually ignored".into());
             }
 
@@ -2355,6 +2451,7 @@ where
                 extended_attr_diff,
                 left_extended_attrs,
                 right_extended_attrs,
+                win_attr_diff,
             })
         })
         .collect::<CoreResult<Vec<FolderEntryNode>>>()?;
@@ -3758,6 +3855,7 @@ mod tests {
             is_executable: Some(true),
             posix_mode: Some(0o755),
             symlink_target: None,
+            win_attributes: None,
         };
         let m_plain = SideFileMeta {
             full_path: "/r/run.sh".into(),
@@ -3769,6 +3867,7 @@ mod tests {
             is_executable: Some(false),
             posix_mode: Some(0o644),
             symlink_target: None,
+            win_attributes: None,
         };
         let note = compare_posix_permissions(&m_exec, &m_plain).unwrap();
         assert!(note.contains("0755") && note.contains("0644"), "{note}");
@@ -4514,6 +4613,124 @@ mod tests {
             FolderDiffStatus::Diff
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_win_attributes_formats_all_rhsa_combinations_and_masks_other_bits() {
+        assert_eq!(format_win_attributes(0), "");
+        assert_eq!(format_win_attributes(WIN_ATTR_READONLY), "R");
+        assert_eq!(format_win_attributes(WIN_ATTR_HIDDEN), "H");
+        assert_eq!(format_win_attributes(WIN_ATTR_SYSTEM), "S");
+        assert_eq!(format_win_attributes(WIN_ATTR_ARCHIVE), "A");
+        assert_eq!(format_win_attributes(WIN_ATTR_READONLY | WIN_ATTR_ARCHIVE), "RA");
+        assert_eq!(format_win_attributes(WIN_ATTR_RHSA_MASK), "RHSA");
+        // Ignores non-RHSA bits such as DIRECTORY (0x10) or NORMAL (0x80)
+        assert_eq!(format_win_attributes(0x0080 | 0x0010 | 0x0023), "RHA");
+
+        // Pure metadata comparison helper works cross-platform
+        let l = SideFileMeta {
+            win_attributes: Some(WIN_ATTR_READONLY | WIN_ATTR_ARCHIVE),
+            ..Default::default()
+        };
+        let r_same = SideFileMeta {
+            win_attributes: Some(WIN_ATTR_READONLY | WIN_ATTR_ARCHIVE),
+            ..Default::default()
+        };
+        let r_diff = SideFileMeta {
+            win_attributes: Some(WIN_ATTR_HIDDEN),
+            ..Default::default()
+        };
+        assert!(compare_win_attributes_meta(&l, &r_same).is_none());
+        let note = compare_win_attributes_meta(&l, &r_diff).unwrap();
+        assert!(note.contains("RA") && note.contains("H"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compare_win_attributes_detects_rhsa_differences_on_windows() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_win_attr_cmp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = crate::ops::delete_path_with_mode(&tmp, true);
+        let l = tmp.join("left");
+        let r = tmp.join("right");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+
+        let lf = l.join("doc.txt");
+        let rf = r.join("doc.txt");
+        std::fs::write(&lf, b"same body").unwrap();
+        std::fs::write(&rf, b"same body").unwrap();
+
+        crate::ops::set_win_attributes(&lf, WIN_ATTR_READONLY | WIN_ATTR_HIDDEN | WIN_ATTR_ARCHIVE)
+            .unwrap();
+        crate::ops::set_win_attributes(&rf, WIN_ATTR_ARCHIVE).unwrap();
+
+        // With compare_win_attributes = false, identical body compares as Same
+        let res_off = compare_folders(&l, &r, &FolderCompareOptions::default()).unwrap();
+        let node_off = res_off
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "doc.txt")
+            .unwrap();
+        assert_eq!(node_off.status, FolderDiffStatus::Same);
+        assert!(!node_off.win_attr_diff);
+        assert_eq!(
+            node_off.left.as_ref().unwrap().win_attributes,
+            Some(WIN_ATTR_READONLY | WIN_ATTR_HIDDEN | WIN_ATTR_ARCHIVE)
+        );
+        assert_eq!(
+            node_off.right.as_ref().unwrap().win_attributes,
+            Some(WIN_ATTR_ARCHIVE)
+        );
+
+        // With compare_win_attributes = true, RHSA mismatch flags Diff and sets win_attr_diff
+        let res_on = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                compare_win_attributes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let node_on = res_on
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "doc.txt")
+            .unwrap();
+        assert_eq!(node_on.status, FolderDiffStatus::Diff);
+        assert!(node_on.win_attr_diff);
+        assert!(!node_on.content_diff);
+
+        // Once attributes match, status returns to Same
+        crate::ops::sync_win_attributes(&lf, &rf).unwrap();
+        let res_synced = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                compare_win_attributes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let node_synced = res_synced
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "doc.txt")
+            .unwrap();
+        assert_eq!(node_synced.status, FolderDiffStatus::Same);
+        assert!(!node_synced.win_attr_diff);
+
+        // Clean up readonly/hidden files safely
+        let _ = crate::ops::set_win_attributes(&lf, 0);
+        let _ = crate::ops::set_win_attributes(&rf, 0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

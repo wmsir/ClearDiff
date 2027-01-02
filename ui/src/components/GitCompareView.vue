@@ -4,6 +4,7 @@ import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import GitBranchSyncBar from './git/GitBranchSyncBar.vue';
 import GitCommitGraph from './git/GitCommitGraph.vue';
+import GitAdvancedModal from './git/GitAdvancedModal.vue';
 import { t, tr } from '../i18n';
 import {
   checkoutGitFile,
@@ -70,6 +71,7 @@ import {
   type GitFlatTreeRow,
   type GitStatusFilter,
   type GitTreeNode,
+  type ParsedGitFileDiff,
   type ParsedGitHunk,
 } from '../composables/useGitDiffHelpers';
 import type {
@@ -346,6 +348,75 @@ const showDifftoolModal = ref(false);
 const difftoolExeInput = ref('');
 const difftoolBusy = ref(false);
 const difftoolOutput = ref('');
+
+// v1.12.0 Git Advanced Modal (Amend / Interactive Rebase / Reflog / Worktrees / PR & SVN)
+const showAdvancedModal = ref(false);
+const externalPatchViewer = shallowRef<{
+  title: string;
+  patchText: string;
+  files: ParsedGitFileDiff[];
+  selectedIdx: number;
+} | null>(null);
+
+const selectedExternalPatchFile = computed<ParsedGitFileDiff | null>(() => {
+  const pv = externalPatchViewer.value;
+  if (!pv || pv.files.length === 0) return null;
+  return pv.files[Math.min(pv.selectedIdx, pv.files.length - 1)] ?? null;
+});
+
+function selectExternalPatchFile(idx: number) {
+  const pv = externalPatchViewer.value;
+  if (!pv) return;
+  externalPatchViewer.value = { ...pv, selectedIdx: idx };
+}
+
+function openExternalPatchViewer(patchText: string, title: string) {
+  showAdvancedModal.value = false;
+  const files = parseGitUnifiedDiff(patchText);
+  externalPatchViewer.value = {
+    title,
+    patchText,
+    files,
+    selectedIdx: 0,
+  };
+}
+
+async function copyExternalPatch() {
+  const pv = externalPatchViewer.value;
+  if (!pv) return;
+  try {
+    await writeClipboardText(pv.patchText);
+    emit('notify', tr('已复制完整补丁文本到剪贴板', 'Copied unified patch to clipboard'), 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function exportExternalPatch() {
+  const pv = externalPatchViewer.value;
+  if (!pv) return;
+  try {
+    const saved = await saveExportReport('review-diff.patch', pv.patchText, 'Unified Patch', ['patch', 'diff']);
+    if (saved) emit('notify', tr('已导出补丁文件', 'Exported patch file') + `: ${saved}`, 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function handleAdvancedDiffRefs(lRef: string, rRef: string) {
+  showAdvancedModal.value = false;
+  sidebarTab.value = 'files';
+  await runCompare({ left: lRef, right: rRef, threeDot: false });
+}
+
+async function handleSwitchWorktree(worktreePath: string) {
+  const clean = worktreePath.trim();
+  if (!clean) return;
+  if (!(await confirmDiscardUnsaved())) return;
+  showAdvancedModal.value = false;
+  repoInput.value = clean;
+  await loadRepo(true);
+}
 
 // Derived Repo Collections (defensive defaults for backwards compatibility)
 const repoStashes = computed<GitStashInfo[]>(() => repoInfo.value?.stashes ?? []);
@@ -2540,6 +2611,14 @@ function handleKeydown(ev: KeyboardEvent) {
       showDifftoolModal.value = false;
       return;
     }
+    if (externalPatchViewer.value) {
+      externalPatchViewer.value = null;
+      return;
+    }
+    if (showAdvancedModal.value) {
+      showAdvancedModal.value = false;
+      return;
+    }
   }
 
   // When IdeaDiffPane is mounted, it owns Alt+Left / Alt+Right and emits prev-file / next-file.
@@ -2676,6 +2755,17 @@ onBeforeUnmount(() => {
         <button class="btn sm" :disabled="!result" @click="handleExportHtml" :title="t('exportHtml')">
           <Icon name="download" :size="13" />
           HTML
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showAdvancedModal }"
+          data-testid="btn-git-advanced-modal"
+          :title="tr('打开 Git 进阶工具（Amend、交互式变基、Reflog、工作树、在线评审与 SVN）', 'Open Git Advanced Workbench (Amend, Interactive Rebase, Reflog, Worktrees, PR & SVN)')"
+          @click="showAdvancedModal = true"
+        >
+          <Icon name="sliders" :size="13" />
+          {{ tr('进阶工具 (Rebase/Reflog/PR/SVN)', 'Advanced') }}
         </button>
         <button v-if="isTauriRuntime()" class="btn sm" @click="showDifftoolModal = true" :title="gt('gitDifftoolTitle')">
           <Icon name="settings" :size="13" />
@@ -4519,6 +4609,105 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <!-- v1.12.0 Git Advanced Workbench Modal (statically imported) -->
+    <GitAdvancedModal
+      v-if="showAdvancedModal"
+      :repo-path="repoInfo?.repoRoot || repoInput"
+      :current-branch="repoInfo?.currentBranch"
+      :latest-commit-subject="repoInfo?.commits?.[0]?.subject"
+      @close="showAdvancedModal = false"
+      @repo-mutated="handleBranchBarRepoMutated({ clearDirty: true })"
+      @diff-refs="handleAdvancedDiffRefs"
+      @switch-worktree="handleSwitchWorktree"
+      @open-patch="openExternalPatchViewer"
+      @notify="(msg, lv) => emit('notify', msg, lv)"
+    />
+
+    <!-- Unified Patch Viewer Modal (for fetched Online PR / SVN Diff patches) -->
+    <div
+      v-if="externalPatchViewer"
+      class="modal-backdrop"
+      data-testid="git-external-patch-modal"
+      @mousedown.self="externalPatchViewer = null"
+    >
+      <div class="modal-card git-patch-modal" role="dialog" aria-modal="true" :aria-label="externalPatchViewer.title">
+        <div class="modal-header">
+          <div class="git-rev-head-left">
+            <Icon name="patchApply" :size="15" />
+            <strong>{{ externalPatchViewer.title }}</strong>
+            <span class="stat-pill blue">{{ externalPatchViewer.files.length }} {{ tr('文件', 'files') }}</span>
+          </div>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :aria-label="t('close')"
+            @click="externalPatchViewer = null"
+          >
+            <Icon name="close" :size="13" />
+          </button>
+        </div>
+        <div class="git-patch-body">
+          <aside v-if="externalPatchViewer.files.length > 0" class="git-patch-sidebar">
+            <button
+              v-for="(f, idx) in externalPatchViewer.files"
+              :key="`${f.newPath}-${idx}`"
+              type="button"
+              class="git-patch-file-btn"
+              :class="{ active: externalPatchViewer.selectedIdx === idx }"
+              @click="selectExternalPatchFile(idx)"
+            >
+              <span class="mono git-patch-fname" :title="f.newPath">{{ f.newPath }}</span>
+              <span class="git-patch-fstats mono">
+                <span v-if="f.additions" class="git-s-add">+{{ f.additions }}</span>
+                <span v-if="f.deletions" class="git-s-del">-{{ f.deletions }}</span>
+              </span>
+            </button>
+          </aside>
+          <div class="git-patch-content mono">
+            <template v-if="selectedExternalPatchFile">
+              <div class="git-patch-file-hdr">
+                <strong>{{ selectedExternalPatchFile.oldPath }} → {{ selectedExternalPatchFile.newPath }}</strong>
+                <span class="stat-pill green">+{{ selectedExternalPatchFile.additions }}</span>
+                <span class="stat-pill red">-{{ selectedExternalPatchFile.deletions }}</span>
+              </div>
+              <div v-if="selectedExternalPatchFile.isBinary" class="git-history-empty">
+                {{ tr('该条目为二进制文件差异', 'Binary file diff') }}
+              </div>
+              <div
+                v-for="(hunk, hIdx) in selectedExternalPatchFile.hunks"
+                :key="`${hIdx}-${hunk.header}`"
+                class="git-patch-hunk"
+              >
+                <div class="git-patch-hunk-hdr">{{ hunk.header }}</div>
+                <div
+                  v-for="(ln, lIdx) in hunk.lines"
+                  :key="lIdx"
+                  class="git-patch-line"
+                  :class="`pl-${ln.kind}`"
+                >
+                  <span class="git-pl-ln">{{ ln.oldLineNo ?? '' }}</span>
+                  <span class="git-pl-ln">{{ ln.newLineNo ?? '' }}</span>
+                  <span class="git-pl-sig">{{ ln.kind === 'add' ? '+' : ln.kind === 'remove' ? '-' : ' ' }}</span>
+                  <span class="git-pl-txt">{{ ln.text }}</span>
+                </div>
+              </div>
+            </template>
+            <pre v-else class="git-patch-raw">{{ externalPatchViewer.patchText }}</pre>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" @click="copyExternalPatch">
+            <Icon name="copy" :size="13" /> {{ tr('复制补丁', 'Copy Patch') }}
+          </button>
+          <button type="button" class="btn" @click="exportExternalPatch">
+            <Icon name="export" :size="13" /> {{ tr('导出 .patch', 'Export .patch') }}
+          </button>
+          <div style="flex: 1" />
+          <button type="button" class="btn primary" @click="externalPatchViewer = null">{{ t('close') }}</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -6199,6 +6388,134 @@ onBeforeUnmount(() => {
 .git-hunk-range {
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+/* External Unified Patch Viewer Modal */
+.git-patch-modal {
+  width: min(980px, 94vw);
+  height: min(82vh, 720px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.git-patch-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.git-patch-sidebar {
+  width: 260px;
+  min-width: 200px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+.git-patch-file-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.4px;
+  cursor: pointer;
+  text-align: left;
+}
+.git-patch-file-btn:hover {
+  background: var(--bg-hover);
+}
+.git-patch-file-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.git-patch-fname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.git-patch-fstats {
+  display: inline-flex;
+  gap: 4px;
+  font-size: 10.8px;
+  flex-shrink: 0;
+}
+.git-patch-content {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  font-size: 11.6px;
+  line-height: 1.48;
+}
+.git-patch-file-hdr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.git-patch-hunk {
+  margin-bottom: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.git-patch-hunk-hdr {
+  padding: 3px 8px;
+  background: var(--bg-toolbar);
+  color: var(--accent-text);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.2px;
+}
+.git-patch-line {
+  display: flex;
+  align-items: baseline;
+  white-space: pre;
+  padding: 0 6px;
+}
+.git-patch-line.pl-add {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.git-patch-line.pl-remove {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+.git-pl-ln {
+  width: 38px;
+  text-align: right;
+  padding-right: 6px;
+  color: var(--text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+.git-pl-sig {
+  width: 14px;
+  flex-shrink: 0;
+  font-weight: 700;
+}
+.git-pl-txt {
+  flex: 1;
+  min-width: 0;
+}
+.git-patch-raw {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .mono {

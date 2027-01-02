@@ -11,19 +11,21 @@ pub use diff::{
     get_git_file_history, parse_git_lfs_pointer, read_git_conflict_stages, read_git_file_content,
 };
 pub use ops::{
-    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries, git_abort_merge,
-    git_cherry_pick, git_commit_staged, git_create_branch, git_delete_branch, git_fetch_remote,
+    compare_git_refs_merge_base, fetch_pr_diff_patch, find_git_merge_base, get_git_status_entries,
+    git_abort_merge, git_abort_rebase, git_cherry_pick, git_commit_amend, git_commit_staged,
+    git_continue_rebase, git_create_branch, git_delete_branch, git_fetch_remote,
     git_mark_conflict_resolved, git_merge_branch, git_pull_remote, git_push_remote,
-    git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_pop, git_stash_push,
-    git_switch_branch, search_git_commits, stage_git_file, unstage_git_file,
+    git_rebase_todo_preview, git_run_interactive_rebase, git_stage_hunk, git_stash_apply,
+    git_stash_drop, git_stash_pop, git_stash_push, git_switch_branch, parse_pr_diff_url,
+    search_git_commits, stage_git_file, unstage_git_file,
 };
 pub use pure_git_fallback::{
     apply_git_delta, inspect_repo_fallback, parse_git_index, read_blob_fallback, read_git_object,
     read_loose_object, resolve_git_dir, GitIndexEntry,
 };
 pub use repo::{
-    build_git_external_tool_entries, configure_git_external_tool, git_list_submodules,
-    inspect_git_repo,
+    build_git_external_tool_entries, configure_git_external_tool, git_list_reflog,
+    git_list_submodules, git_list_worktrees, inspect_git_repo,
 };
 
 /// Special virtual Git ref representing the current working directory on disk.
@@ -144,6 +146,59 @@ pub struct GitSubmoduleStatus {
     pub describe: Option<String>,
     /// `"clean" | "uninitialized" | "modified" | "conflict"`
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitReflogEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub selector: String,
+    pub action: String,
+    pub message: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeEntry {
+    pub path: String,
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub bare: bool,
+    pub detached: bool,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRebaseStep {
+    /// One of `"pick" | "reword" | "squash" | "fixup" | "drop"`.
+    pub action: String,
+    pub hash: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrDiffUrlTarget {
+    /// `"github" | "gitlab" | "gitee"`
+    pub provider: String,
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub canonical_url: String,
+    pub diff_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrDiffPatchResult {
+    pub target: PrDiffUrlTarget,
+    pub diff_text: String,
+    pub byte_len: usize,
+    pub file_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1651,5 +1706,338 @@ size 123456
         .expect("deserialize legacy GitCommitInfo");
         assert!(legacy.parents.is_empty());
         assert!(legacy.refs.is_empty());
+    }
+
+    #[test]
+    fn amends_head_commit_lists_reflog_and_lists_worktrees() {
+        let repo = TempGitRepo::new();
+        let repo_str = repo.path().to_string_lossy().to_string();
+
+        // Empty repo: amend fails cleanly, reflog returns empty Vec
+        assert!(git_commit_amend(&repo_str, Some("nope"), false).is_err());
+        assert!(git_list_reflog(&repo_str, 10).unwrap().is_empty());
+
+        repo.write("a.txt", "v1\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Initial v1"]);
+        let sha1 = repo.git(&["rev-parse", "HEAD"]);
+
+        // 1. Amend with no_edit = true keeps message while folding staged change
+        repo.write("a.txt", "v1 plus extra\n");
+        repo.git(&["add", "a.txt"]);
+        let amended_no_edit = git_commit_amend(&repo_str, None, true).expect("amend --no-edit");
+        assert!(amended_no_edit.ok);
+        assert!(!amended_no_edit.has_conflicts);
+        let sha2 = repo.git(&["rev-parse", "HEAD"]);
+        assert_ne!(sha1, sha2);
+        assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "Initial v1");
+
+        // 2. Amend with explicit message (no_edit = false) replaces commit subject
+        assert!(git_commit_amend(&repo_str, Some("   "), false).is_err());
+        assert!(git_commit_amend(&repo_str, None, false).is_err());
+        let amended_msg = git_commit_amend(&repo_str, Some("feat: amended title v1.12"), false)
+            .expect("amend with message");
+        assert!(amended_msg.ok);
+        assert_eq!(
+            repo.git(&["log", "-1", "--format=%s"]),
+            "feat: amended title v1.12"
+        );
+
+        // 3. Reflog captures initial commit + both amends
+        let reflog = git_list_reflog(&repo_str, 20).expect("list reflog");
+        assert!(reflog.len() >= 3);
+        assert_eq!(reflog[0].selector, "HEAD@{0}");
+        assert!(reflog[0].action.contains("amend"));
+        assert!(reflog[0].message.contains("feat: amended title v1.12"));
+        assert!(!reflog[0].date.is_empty());
+        assert!(git_list_reflog(&repo_str, 0).unwrap().is_empty());
+        assert_eq!(git_list_reflog(&repo_str, 2).unwrap().len(), 2);
+
+        let reflog_json = serde_json::to_string(&reflog[0]).expect("serialize GitReflogEntry");
+        assert!(reflog_json.contains("\"shortHash\""));
+        assert!(reflog_json.contains("\"selector\":\"HEAD@{0}\""));
+
+        // 4. Worktrees: main + linked branch worktree + detached locked worktree
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let wt_branch_dir = std::env::temp_dir().join(format!(
+            "cleardiff_wt_branch_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let wt_det_dir = std::env::temp_dir().join(format!(
+            "cleardiff_wt_det_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&wt_branch_dir);
+        let _ = std::fs::remove_dir_all(&wt_det_dir);
+
+        repo.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "wt/linked",
+            &wt_branch_dir.to_string_lossy(),
+        ]);
+        repo.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            "--lock",
+            &wt_det_dir.to_string_lossy(),
+            "HEAD",
+        ]);
+
+        let worktrees = git_list_worktrees(&repo_str).expect("list worktrees");
+        assert_eq!(worktrees.len(), 3);
+        assert!(worktrees
+            .iter()
+            .any(|w| w.branch.as_deref() == Some("main") && !w.detached && !w.locked && !w.bare));
+        assert!(worktrees
+            .iter()
+            .any(|w| w.branch.as_deref() == Some("wt/linked") && !w.detached));
+        assert!(worktrees
+            .iter()
+            .any(|w| w.detached && w.locked && w.branch.is_none()));
+
+        let wt_json = serde_json::to_string(&worktrees[0]).expect("serialize GitWorktreeEntry");
+        assert!(wt_json.contains("\"detached\""));
+        assert!(wt_json.contains("\"locked\""));
+
+        // Cleanup worktrees cleanly
+        let _ = Command::new("git")
+            .current_dir(repo.path())
+            .args(["worktree", "unlock", &wt_det_dir.to_string_lossy()])
+            .output();
+        let _ = Command::new("git")
+            .current_dir(repo.path())
+            .args(["worktree", "remove", "--force", &wt_det_dir.to_string_lossy()])
+            .output();
+        let _ = Command::new("git")
+            .current_dir(repo.path())
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                &wt_branch_dir.to_string_lossy(),
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(&wt_branch_dir);
+        let _ = std::fs::remove_dir_all(&wt_det_dir);
+    }
+
+    #[test]
+    fn previews_and_runs_interactive_rebase_with_reword_squash_fixup_drop_abort_and_continue() {
+        let repo = TempGitRepo::new();
+        let repo_str = repo.path().to_string_lossy().to_string();
+
+        repo.write("base.txt", "base\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Base commit"]);
+        let base_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        repo.write("c1.txt", "commit 1\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Commit 1"]);
+
+        repo.write("c2.txt", "commit 2\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Commit 2 fixup"]);
+
+        repo.write("c3.txt", "commit 3 drop me\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Commit 3 drop"]);
+
+        repo.write("c4.txt", "commit 4\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Commit 4 original"]);
+
+        repo.write("c5.txt", "commit 5\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Commit 5 squash"]);
+
+        // 1. Preview returns 5 commits in chronological order (oldest first)
+        let preview = git_rebase_todo_preview(&repo_str, &base_sha).expect("preview rebase");
+        assert_eq!(preview.len(), 5);
+        assert_eq!(preview[0].subject, "Commit 1");
+        assert_eq!(preview[0].action, "pick");
+        assert_eq!(preview[4].subject, "Commit 5 squash");
+
+        // 2. Reject dangerous/invalid rebase actions & invalid refs
+        assert!(git_run_interactive_rebase(
+            &repo_str,
+            &base_sha,
+            &[GitRebaseStep {
+                action: "exec".into(),
+                hash: preview[0].hash.clone(),
+                subject: "id".into(),
+            }]
+        )
+        .is_err());
+        assert!(git_run_interactive_rebase(
+            &repo_str,
+            &base_sha,
+            &[GitRebaseStep {
+                action: "squash".into(),
+                hash: preview[0].hash.clone(),
+                subject: "bad first squash".into(),
+            }]
+        )
+        .is_err());
+        assert!(git_run_interactive_rebase(&repo_str, "--exec=evil", &preview).is_err());
+
+        // 3. Run real interactive rebase combining pick + fixup + drop + reword + squash
+        let plan = vec![
+            GitRebaseStep {
+                action: "pick".into(),
+                hash: preview[0].hash.clone(),
+                subject: preview[0].subject.clone(),
+            },
+            GitRebaseStep {
+                action: "fixup".into(),
+                hash: preview[1].hash.clone(),
+                subject: preview[1].subject.clone(),
+            },
+            GitRebaseStep {
+                action: "drop".into(),
+                hash: preview[2].hash.clone(),
+                subject: preview[2].subject.clone(),
+            },
+            GitRebaseStep {
+                action: "reword".into(),
+                hash: preview[3].hash.clone(),
+                subject: "feat: reworded commit 4".into(),
+            },
+            GitRebaseStep {
+                action: "squash".into(),
+                hash: preview[4].hash.clone(),
+                subject: preview[4].subject.clone(),
+            },
+        ];
+
+        let res = git_run_interactive_rebase(&repo_str, &base_sha, &plan)
+            .expect("run interactive rebase");
+        assert!(res.ok, "interactive rebase failed: {}", res.stderr);
+        assert!(!res.has_conflicts);
+
+        // Verify resulting history: Base -> Commit 1 (with c1+c2) -> Reworded+Squashed (with c4+c5); c3 dropped!
+        let remaining = git_rebase_todo_preview(&repo_str, &base_sha).expect("preview after");
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].subject, "Commit 1");
+        assert_eq!(remaining[1].subject, "feat: reworded commit 4");
+        assert!(repo.path().join("c1.txt").is_file());
+        assert!(repo.path().join("c2.txt").is_file());
+        assert!(!repo.path().join("c3.txt").exists());
+        assert!(repo.path().join("c4.txt").is_file());
+        assert!(repo.path().join("c5.txt").is_file());
+
+        // 4. Conflict scenario -> abort, then conflict -> resolve -> continue
+        repo.git(&["checkout", "-b", "rebase-conflict-branch"]);
+        repo.write("shared_rb.txt", "branch change\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Branch edit on shared_rb"]);
+        let branch_steps = git_rebase_todo_preview(&repo_str, "main").expect("branch preview");
+        assert_eq!(branch_steps.len(), 1);
+
+        repo.git(&["checkout", "main"]);
+        repo.write("shared_rb.txt", "main change\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Main edit on shared_rb"]);
+
+        repo.git(&["checkout", "rebase-conflict-branch"]);
+        let conflict_res =
+            git_run_interactive_rebase(&repo_str, "main", &branch_steps).expect("conflict rebase");
+        assert!(!conflict_res.ok);
+        assert!(conflict_res.has_conflicts);
+
+        // Abort restores pre-rebase state
+        let aborted = git_abort_rebase(&repo_str).expect("abort rebase");
+        assert!(aborted.ok);
+        assert!(!aborted.has_conflicts);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("shared_rb.txt")).unwrap(),
+            "branch change\n"
+        );
+
+        // Re-run, resolve conflict, and continue non-interactively
+        let conflict_res2 =
+            git_run_interactive_rebase(&repo_str, "main", &branch_steps).expect("conflict rebase 2");
+        assert!(conflict_res2.has_conflicts);
+        repo.write("shared_rb.txt", "resolved rebase line\n");
+        git_mark_conflict_resolved(repo.path(), "shared_rb.txt").expect("stage resolved");
+        let cont = git_continue_rebase(&repo_str).expect("continue rebase");
+        assert!(cont.ok, "continue rebase failed: {}", cont.stderr);
+        assert!(!cont.has_conflicts);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("shared_rb.txt")).unwrap(),
+            "resolved rebase line\n"
+        );
+    }
+
+    #[test]
+    fn parses_pr_diff_urls_for_github_gitlab_gitee_and_blocks_ssrf() {
+        let gh = parse_pr_diff_url("https://github.com/example-org/example-repo/pull/42/files?w=1")
+            .expect("parse GitHub PR URL");
+        assert_eq!(gh.provider, "github");
+        assert_eq!(gh.host, "github.com");
+        assert_eq!(gh.repository, "example-org/example-repo");
+        assert_eq!(gh.number, 42);
+        assert_eq!(
+            gh.diff_url,
+            "https://github.com/example-org/example-repo/pull/42.diff"
+        );
+
+        let gl = parse_pr_diff_url(
+            "https://gitlab.com/acme/platform/core/-/merge_requests/108/diffs#top",
+        )
+        .expect("parse GitLab MR URL");
+        assert_eq!(gl.provider, "gitlab");
+        assert_eq!(gl.repository, "acme/platform/core");
+        assert_eq!(gl.number, 108);
+        assert_eq!(
+            gl.diff_url,
+            "https://gitlab.com/acme/platform/core/-/merge_requests/108.diff"
+        );
+
+        let gitee = parse_pr_diff_url("https://gitee.com/open-team/tool/pulls/9.diff")
+            .expect("parse Gitee PR URL");
+        assert_eq!(gitee.provider, "gitee");
+        assert_eq!(gitee.repository, "open-team/tool");
+        assert_eq!(gitee.number, 9);
+        assert_eq!(
+            gitee.diff_url,
+            "https://gitee.com/open-team/tool/pulls/9.diff"
+        );
+
+        // Strict HTTPS-only + SSRF rejection (private, loopback, metadata, IPv6-mapped, userinfo)
+        for blocked in [
+            "http://github.com/example-org/example-repo/pull/1",
+            "file:///etc/passwd",
+            "https://localhost/org/repo/pull/1",
+            "https://127.0.0.1/org/repo/pull/1",
+            "https://[::1]/org/repo/pull/1",
+            "https://[::ffff:127.0.0.1]/org/repo/pull/1",
+            "https://169.254.169.254/latest/meta-data/pull/1",
+            "https://10.0.0.1/org/repo/pull/1",
+            "https://172.16.5.4/org/repo/pull/1",
+            "https://192.168.1.10/org/repo/pull/1",
+            "https://100.100.100.200/org/repo/pull/1",
+            "https://[fd00:ec2::254]/org/repo/pull/1",
+            "https://metadata.google.internal/org/repo/pull/1",
+            "https://user:pass@github.com/example-org/example-repo/pull/1",
+            "https://2130706433/org/repo/pull/1",
+            "https://github.com/example-org/example-repo/pull/0",
+            "https://github.com/example-org/../evil/pull/1",
+            "https://github.com/example-org/example-repo/issues/5",
+        ] {
+            assert!(
+                parse_pr_diff_url(blocked).is_err(),
+                "expected SSRF/format rejection for {blocked:?}"
+            );
+            assert!(
+                fetch_pr_diff_patch(blocked, None).is_err(),
+                "expected fetch_pr_diff_patch rejection for {blocked:?}"
+            );
+        }
     }
 }

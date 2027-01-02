@@ -274,7 +274,7 @@ function installDesktopTauriShimScript() {
       switch (cmd) {
         case 'get_app_info_cmd':
           return {
-            version: '1.10.0',
+            version: '1.12.0',
             platform: 'windows',
             arch: 'x86_64',
             workspaceDir: 'C:\\cleardiff-e2e',
@@ -563,6 +563,41 @@ function installDesktopTauriShimScript() {
             stderr: '',
             hasConflicts: false,
           };
+        case 'git_commit_amend_cmd':
+          return {
+            ok: true,
+            summary: 'Amended latest commit',
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_rebase_todo_preview_cmd':
+          return [
+            { action: 'pick', hash: 'aaaa1111', subject: 'feat: initial' },
+            { action: 'pick', hash: 'bbbb2222', subject: 'fix: polish' },
+          ];
+        case 'git_list_reflog_cmd':
+          return [
+            {
+              hash: 'aaaa1111aaaa1111',
+              shortHash: 'aaaa111',
+              selector: 'HEAD@{0}',
+              action: 'commit',
+              message: 'feat: e2e baseline',
+              date: '2027-01-02',
+            },
+          ];
+        case 'git_list_worktrees_cmd':
+          return [
+            {
+              path: args?.repoPath || 'C:\\repo',
+              head: 'aaaa1111aaaa1111',
+              branch: 'main',
+              bare: false,
+              detached: false,
+              locked: false,
+            },
+          ];
         case 'set_enterprise_offline_policy_cmd':
           return {
             ok: true,
@@ -683,15 +718,19 @@ export async function assertNoPrimaryButtonOrModalClipping(page, label) {
       return r.width > 0 && r.height > 0;
     };
 
-    // 1. Check all visible modal dialog cards fit within viewport without horizontal clipping
+    // 1. Check all visible modal dialog cards fit within viewport without horizontal/vertical clipping
+    const modalCardSelector =
+      '.modal-card, .fi-card, .bs-card, .cd-rem-card, .modal-prefs, .fc-modal-card, .cm-card, .ssm-card, .gam-card, .pic-compose-card, .hx-info-card, .hx-patch-card';
     const dialogs = document.querySelectorAll(
-      '[role="dialog"], .modal-card, .fi-card, .bs-card, .cd-rem-card, .modal-prefs',
+      `[role="dialog"], ${modalCardSelector}`,
     );
+    const checkedEls = new Set();
     for (const dlg of dialogs) {
-      const card =
-        dlg.matches('.modal-card, .fi-card, .bs-card, .cd-rem-card, .modal-prefs')
-          ? dlg
-          : dlg.querySelector('.modal-card, .fi-card, .bs-card, .cd-rem-card, .fc-modal-card') || dlg;
+      const card = dlg.matches(modalCardSelector)
+        ? dlg
+        : dlg.querySelector(modalCardSelector) || dlg;
+      if (checkedEls.has(card)) continue;
+      checkedEls.add(card);
       if (!isActuallyVisible(card)) continue;
       const r = card.getBoundingClientRect();
       if (r.left < -2 || r.right > vw + 2 || r.top < -2 || r.bottom > vh + 2) {
@@ -716,9 +755,41 @@ export async function assertNoPrimaryButtonOrModalClipping(page, label) {
       }
     }
 
-    // 2. Check visible primary buttons inside active session toolbar & open modals are not clipped by viewport
+    // 1b. Check all visible floating popovers fit inside viewport without clipping or horizontal overflow
+    const popovers = document.querySelectorAll(
+      '.pro-popover, .tm-struct-popover, .hx-popover, .hx-tw-popover, .fc-presets-popover, .fc-rules-popover, .git-bs-popover, .format-popover',
+    );
+    for (const pop of popovers) {
+      if (checkedEls.has(pop) || !isActuallyVisible(pop)) continue;
+      checkedEls.add(pop);
+      const r = pop.getBoundingClientRect();
+      if (r.left < -2 || r.right > vw + 2 || r.top < -2 || r.bottom > vh + 2) {
+        found.push({
+          kind: 'popover',
+          cls: pop.className,
+          testid: pop.getAttribute('data-testid') || '',
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          top: Math.round(r.top),
+          bottom: Math.round(r.bottom),
+          vw,
+          vh,
+        });
+      }
+      if (pop.scrollWidth > pop.clientWidth + 2) {
+        found.push({
+          kind: 'popover-overflow-x',
+          cls: pop.className,
+          testid: pop.getAttribute('data-testid') || '',
+          scrollWidth: pop.scrollWidth,
+          clientWidth: pop.clientWidth,
+        });
+      }
+    }
+
+    // 2. Check visible primary buttons inside active session toolbar, open modals & popovers are not clipped by viewport
     const primaryBtns = document.querySelectorAll(
-      '.session-view .session-toolbar button.btn.primary, [role="dialog"] button.btn.primary, .fi-card button.btn.primary, .bs-card button.btn.primary',
+      '.session-view .session-toolbar button.btn.primary, [role="dialog"] button.btn.primary, .fi-card button.btn.primary, .bs-card button.btn.primary, .cm-card button.btn.primary, .ssm-card button.btn.primary, .gam-card button.btn.primary, .pic-compose-card button.btn.primary, .hx-patch-card button.btn.primary, .pro-popover button.btn.primary, .tm-struct-popover button.btn.primary, .hx-popover button.btn.primary',
     );
     for (const btn of primaryBtns) {
       if (!isActuallyVisible(btn)) continue;
@@ -771,9 +842,9 @@ export async function createCleanPage(browser, baseUrl, viewport, options = {}) 
         contentType: 'application/json',
         headers: { 'access-control-allow-origin': '*' },
         body: JSON.stringify({
-          version: '1.10.0',
+          version: '1.12.0',
           notes: '',
-          pub_date: '2026-12-29T00:00:00Z',
+          pub_date: '2027-01-02T00:00:00Z',
           platforms: {},
         }),
       });

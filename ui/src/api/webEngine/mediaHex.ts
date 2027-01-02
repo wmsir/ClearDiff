@@ -4288,4 +4288,33 @@ tr.meta-diff td{background:var(--meta-diff);font-weight:600}
 </html>`;
 }
 
+export {
+  applyBinaryPatchWeb,
+  compareAudioWaveformsWeb,
+  compareDecodedAudioWeb,
+  compareHexThreeWayWeb,
+  decodeAiffBytesWeb,
+  decodeIeeeExtended80Web,
+  decodeWavBytesWeb,
+  disassembleHexSliceWeb,
+  exportBinaryPatchWeb,
+  mergeHexThreeWayBytesWeb,
+  parseBinaryCustomTemplateWeb,
+  type AudioDiffRegionWeb,
+  type AudioWaveformBinWeb,
+  type AudioWaveformCompareResultWeb,
+  type AudioWaveformMetaWeb,
+  type BinaryPatchApplyResultWeb,
+  type BinaryPatchExportResultWeb,
+  type BinaryPatchFormatWeb,
+  type DecodedAudioWeb,
+  type DisasmArchWeb,
+  type DisasmInstructionWeb,
+  type HexThreeWayByteStatusWeb,
+  type HexThreeWayConflictPolicyWeb,
+  type HexThreeWayMergeBytesResultWeb,
+  type HexThreeWayPageWeb,
+} from './hexProWeb';
+
+
 

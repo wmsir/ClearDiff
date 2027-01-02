@@ -896,3 +896,98 @@ export async function hashFileStreamingWeb(
   return hasher.digestHex();
 }
 
+// --- Pure-TS Synchronous RFC 1321 MD5 ---
+
+const MD5_SHIFTS_ENC = new Uint8Array([
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]);
+
+const MD5_K_ENC = (() => {
+  const k = new Uint32Array(64);
+  for (let i = 0; i < 64; i++) {
+    k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+  }
+  return k;
+})();
+
+function md5WordToLeHex(w: number): string {
+  return (
+    (w & 0xff).toString(16).padStart(2, '0') +
+    ((w >>> 8) & 0xff).toString(16).padStart(2, '0') +
+    ((w >>> 16) & 0xff).toString(16).padStart(2, '0') +
+    ((w >>> 24) & 0xff).toString(16).padStart(2, '0')
+  );
+}
+
+/** Synchronous pure-TypeScript RFC 1321 MD5 returning 32-char lowercase hex. */
+export function computeMd5HexWeb(bytes: Uint8Array): string {
+  const len = bytes.length;
+  const paddedLen = ((len + 8) >>> 6) * 64 + 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes, 0);
+  buf[len] = 0x80;
+
+  const bitLenLo = ((len & 0x1fffffff) * 8) >>> 0;
+  const bitLenHi = Math.floor(len / 0x20000000) >>> 0;
+  const tail = paddedLen - 8;
+  buf[tail] = bitLenLo & 0xff;
+  buf[tail + 1] = (bitLenLo >>> 8) & 0xff;
+  buf[tail + 2] = (bitLenLo >>> 16) & 0xff;
+  buf[tail + 3] = (bitLenLo >>> 24) & 0xff;
+  buf[tail + 4] = bitLenHi & 0xff;
+  buf[tail + 5] = (bitLenHi >>> 8) & 0xff;
+  buf[tail + 6] = (bitLenHi >>> 16) & 0xff;
+  buf[tail + 7] = (bitLenHi >>> 24) & 0xff;
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const m = new Uint32Array(16);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let j = 0; j < 16; j++) {
+      const p = off + j * 4;
+      m[j] = (buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24)) >>> 0;
+    }
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let i = 0; i < 64; i++) {
+      let f: number;
+      let g: number;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) & 15;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) & 15;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) & 15;
+      }
+      const sum = (a + f + MD5_K_ENC[i] + m[g]) >>> 0;
+      const s = MD5_SHIFTS_ENC[i];
+      const rot = ((sum << s) | (sum >>> (32 - s))) >>> 0;
+      a = d;
+      d = c;
+      c = b;
+      b = (b + rot) >>> 0;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+
+  return md5WordToLeHex(a0) + md5WordToLeHex(b0) + md5WordToLeHex(c0) + md5WordToLeHex(d0);
+}
+
+

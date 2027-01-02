@@ -1080,6 +1080,12 @@ fn build_side_pills(meta: &ImageMetaDto) -> Vec<String> {
         escape_html(&meta.color_type),
         format_file_size(meta.file_size),
     ];
+    if let Some(bit_depth) = meta.bit_depth {
+        pills.push(format!("{bit_depth}-bit"));
+    }
+    if let Some(ref icc) = meta.icc_profile {
+        pills.push(format!("ICC: {}", escape_html(icc)));
+    }
     if !meta.sha256.is_empty() {
         let full = escape_html(&meta.sha256);
         let short = escape_html(&short_hash(&meta.sha256));
@@ -1798,6 +1804,8 @@ mod tests {
                 sha256: "abcdef0123456789abcdef0123456789".into(),
                 data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
                 exif_orientation: None,
+                icc_profile: None,
+                bit_depth: Some(8),
             },
             right: ImageMetaDto {
                 path: r"C:\assets\right_hero.png".into(),
@@ -1809,6 +1817,8 @@ mod tests {
                 sha256: "0123456789abcdef0123456789abcdef".into(),
                 data_url: "data:image/png;base64,AAAA////AA==".into(),
                 exif_orientation: None,
+                icc_profile: None,
+                bit_depth: Some(8),
             },
             diff_data_url: "data:image/png;base64,R0lGODlhAQABAIAA".into(),
             stats: ImageDiffStats {

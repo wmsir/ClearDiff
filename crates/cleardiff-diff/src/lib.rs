@@ -8,10 +8,10 @@ pub mod transform;
 
 pub use merge::{
     apply_two_way_merge_choice, merge_three_way, merge_three_way_with_anchors,
-    merge_three_way_with_options, merge_two_way_lines, render_two_way_merged_text, MergeHunk,
-    MergeHunkKind, MergeOptions, MergeResolution, ThreeWayAlignmentAnchor, ThreeWayMergeOptions,
-    ThreeWayMergeResult, TwoWayMergeChoice, TwoWayMergeHunk, TwoWayMergeHunkKind,
-    TwoWayMergeResult,
+    merge_three_way_with_options, merge_two_way_lines, render_two_way_merged_text,
+    try_merge_line_word_level, MergeHunk, MergeHunkKind, MergeOptions, MergeResolution,
+    ThreeWayAlignmentAnchor, ThreeWayMergeOptions, ThreeWayMergeResult, TwoWayMergeChoice,
+    TwoWayMergeHunk, TwoWayMergeHunkKind, TwoWayMergeResult,
 };
 pub use patch::{
     apply_patch_text, apply_patch_to_directory, apply_unified_patch, apply_unified_patch_with,
@@ -21,8 +21,10 @@ pub use patch::{
     PatchVisualHunk, PatchVisualPreview, PatchVisualRow, RejectedHunk, UnifiedPatch,
 };
 pub use report::{
-    export_document_redline_html, export_document_redline_html_localized, export_text_diff_html,
-    export_text_diff_html_localized, export_three_way_merge_html_localized, export_unified_patch,
+    export_document_redline_html, export_document_redline_html_localized,
+    export_document_redline_html_with_comments, export_text_diff_html,
+    export_text_diff_html_localized, export_text_diff_html_with_comments,
+    export_three_way_merge_html_localized, export_unified_patch, ReportReviewComment,
 };
 pub use semantic::{
     compare_semantic, extract_semantic_symbols, normalize_semantic_language, SemanticChangeKind,
@@ -35,9 +37,10 @@ pub use semantic_merge::{
 };
 pub use text::{
     compute_inline_spans, compute_line_detail_alignment, compute_word_inline_spans, diff_texts,
-    normalize_grammar_elements, AlignedDiffRow, DelimitedIgnoreRule, DiffAlgorithmKind,
-    DiffHunkSummary, DiffRowKind, InlineSpan, LineDetailAlignment, LineDetailByte, LineDetailChar,
-    MovedBlock, ReplacementRule, TextDiffOptions, TextDiffResult, TextDiffStats, WhitespaceRule,
+    normalize_grammar_elements, normalize_grammar_elements_stateful, AlignedDiffRow,
+    DelimitedIgnoreRule, DiffAlgorithmKind, DiffHunkSummary, DiffRowKind, GrammarLexerState,
+    InlineSpan, LineDetailAlignment, LineDetailByte, LineDetailChar, MovedBlock, ReplacementRule,
+    TextDiffOptions, TextDiffResult, TextDiffStats, WhitespaceRule,
 };
 pub use transform::{
     dedupe_lines, format_ini, format_json, format_structured_text, format_toml, format_xml,

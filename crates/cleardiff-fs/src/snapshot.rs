@@ -242,6 +242,7 @@ pub(crate) fn scan_snapshot(
                     is_executable: None,
                     posix_mode: None,
                     symlink_target: None,
+                    win_attributes: None,
                 },
                 source_root: path.to_path_buf(),
                 sha256,

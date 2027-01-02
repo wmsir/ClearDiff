@@ -1,7 +1,14 @@
+pub mod audio_wave;
 pub mod file_info;
 mod psd_heif;
 pub mod report;
 
+pub use audio_wave::{
+    compare_audio_waveforms, compare_decoded_audio, decode_aiff_bytes, decode_ieee_extended_80,
+    decode_wav_bytes, AudioDiffRegion, AudioWaveformBin, AudioWaveformCompareResult,
+    AudioWaveformMeta, DecodedAudio, DEFAULT_WAVEFORM_BINS, MAX_WAVEFORM_BINS, MIN_WAVEFORM_BINS,
+    SILENCE_DBFS,
+};
 pub use file_info::{
     build_file_info_compare, compare_file_info, inspect_file_info, inspect_file_info_bytes,
     is_version_or_audio_path, FileInfoCompare, FileInfoSummary,
@@ -44,6 +51,34 @@ pub struct ImageMetaDto {
     /// Primary-IFD EXIF orientation tag (1..=8) when present.
     #[serde(default)]
     pub exif_orientation: Option<u32>,
+    /// Embedded ICC color profile name or description when present (PNG `iCCP`, JPEG `APP2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icc_profile: Option<String>,
+    /// Bits per color channel (e.g. 8, 16, 32) detected from decoded image color type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+}
+
+/// Axis-aligned Region of Interest (ROI) crop rectangle in image pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageRoiRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One rectangular region override used by 3-way image composite merge export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCompositeRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Source image for this region: `"base"`, `"left"`, or `"right"`.
+    pub source: String,
 }
 
 /// Structural text/element diff summary populated when comparing SVG vector graphics.
@@ -144,6 +179,14 @@ pub struct ImageCompareOptions {
     /// Expected color swap pairs ignored during pixel comparison.
     #[serde(default)]
     pub replaced_colors: Vec<ColorReplacementPair>,
+    /// Optional Region of Interest (ROI) crop rectangle applied to both sides (or Left only when
+    /// `right_roi` is also provided), clamped cleanly to image bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi: Option<ImageRoiRect>,
+    /// Optional independent ROI crop rectangle applied to the Right image so matching components
+    /// can be compared across differently sized screenshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_roi: Option<ImageRoiRect>,
 }
 
 fn default_include_sources() -> bool {
@@ -166,6 +209,8 @@ impl Default for ImageCompareOptions {
             include_sources: true,
             frame_index: None,
             replaced_colors: Vec::new(),
+            roi: None,
+            right_roi: None,
         }
     }
 }
@@ -649,17 +694,309 @@ fn decode_animation_frame<'a, D: AnimationDecoder<'a>>(
     Ok((rgba, frame_count.max(1)))
 }
 
+/// Returns bits per color channel from `image::ColorType` (e.g. 8, 16, 32).
+pub fn color_type_bit_depth(color: image::ColorType) -> u8 {
+    match color {
+        image::ColorType::L8
+        | image::ColorType::La8
+        | image::ColorType::Rgb8
+        | image::ColorType::Rgba8 => 8,
+        image::ColorType::L16
+        | image::ColorType::La16
+        | image::ColorType::Rgb16
+        | image::ColorType::Rgba16 => 16,
+        image::ColorType::Rgb32F | image::ColorType::Rgba32F => 32,
+        other => {
+            let ch = u16::from(other.channel_count().max(1));
+            (other.bits_per_pixel() / ch).min(255) as u8
+        }
+    }
+}
+
+fn sanitize_icc_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(160)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn parse_icc_desc_tag(icc: &[u8]) -> Option<String> {
+    if icc.len() < 132 {
+        return None;
+    }
+    let tag_count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]).min(1024) as usize;
+    let table_end = 132usize.checked_add(tag_count.checked_mul(12)?)?;
+    if table_end > icc.len() {
+        return None;
+    }
+
+    for i in 0..tag_count {
+        let off = 132 + i * 12;
+        if &icc[off..off + 4] != b"desc" {
+            continue;
+        }
+        let data_off = u32::from_be_bytes([icc[off + 4], icc[off + 5], icc[off + 6], icc[off + 7]])
+            as usize;
+        let data_len = u32::from_be_bytes([icc[off + 8], icc[off + 9], icc[off + 10], icc[off + 11]])
+            as usize;
+        let data_end = data_off.checked_add(data_len)?;
+        let tag = icc.get(data_off..data_end)?;
+        if tag.len() < 12 {
+            return None;
+        }
+
+        // ICC v2 textDescriptionType ("desc")
+        if &tag[0..4] == b"desc" {
+            let ascii_len = u32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]) as usize;
+            let end = 12usize.saturating_add(ascii_len).min(tag.len());
+            let slice = &tag[12..end];
+            let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            let text = String::from_utf8_lossy(&slice[..nul_pos]);
+            return sanitize_icc_name(&text);
+        }
+
+        // ICC v4 multiLocalizedUnicodeType ("mluc")
+        if &tag[0..4] == b"mluc" && tag.len() >= 16 {
+            let record_count =
+                u32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]).min(64) as usize;
+            let record_size =
+                u32::from_be_bytes([tag[12], tag[13], tag[14], tag[15]]).max(12) as usize;
+            let mut fallback: Option<String> = None;
+            for r in 0..record_count {
+                let roff = 16usize.checked_add(r.checked_mul(record_size)?)?;
+                let rec = tag.get(roff..roff + 12)?;
+                let lang = &rec[0..2];
+                let str_len =
+                    u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]).min(1024) as usize;
+                let str_off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+                let Some(str_end) = str_off.checked_add(str_len) else {
+                    continue;
+                };
+                let Some(raw_utf16) = tag.get(str_off..str_end) else {
+                    continue;
+                };
+                let units: Vec<u16> = raw_utf16
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_be_bytes(c))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                let decoded = String::from_utf16_lossy(&units);
+                if let Some(clean) = sanitize_icc_name(&decoded) {
+                    if lang.eq_ignore_ascii_case(b"en") {
+                        return Some(clean);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(clean);
+                    }
+                }
+            }
+            return fallback;
+        }
+    }
+    None
+}
+
+fn extract_png_icc_profile(raw: &[u8]) -> Option<String> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if raw.len() < 8 || raw[..8] != PNG_SIG {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut chunks = 0usize;
+    while pos.saturating_add(12) <= raw.len() && chunks < 4096 {
+        chunks += 1;
+        let len = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        let chunk_type = &raw[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        let Some(next_pos) = data_end.checked_add(4) else {
+            break;
+        };
+        if next_pos > raw.len() {
+            break;
+        }
+        if chunk_type == b"iCCP" {
+            let chunk_data = &raw[data_start..data_end];
+            let search_end = chunk_data.len().min(80);
+            let nul_pos = chunk_data[..search_end]
+                .iter()
+                .position(|&b| b == 0)?;
+            let name: String = chunk_data[..nul_pos]
+                .iter()
+                .map(|&b| char::from(b))
+                .collect();
+            return sanitize_icc_name(&name);
+        }
+        if chunk_type == b"IEND" {
+            break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+fn extract_jpeg_icc_profile(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+        return None;
+    }
+    const ICC_MARKER: &[u8] = b"ICC_PROFILE\0";
+    const MAX_ICC_BYTES: usize = 8 * 1024 * 1024;
+
+    let mut chunks: BTreeMap<u8, &[u8]> = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    let mut expected_count: Option<u8> = None;
+
+    let mut pos = 2usize;
+    let mut segments = 0usize;
+    while pos + 1 < raw.len() && segments < 4096 {
+        segments += 1;
+        while pos < raw.len() && raw[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < raw.len() && raw[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= raw.len() {
+            break;
+        }
+        let marker = raw[pos];
+        pos += 1;
+        // Stop at End of Image (0xD9) or Start of Scan (0xDA)
+        if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+            break;
+        }
+        // Standalone markers with no payload length
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if pos + 2 > raw.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > raw.len() {
+            break;
+        }
+        let payload = &raw[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        if marker == 0xE2 && payload.len() >= 14 && payload.starts_with(ICC_MARKER) {
+            let seq_no = payload[12];
+            let count = payload[13];
+            if seq_no >= 1 && count >= 1 && seq_no <= count {
+                let body = &payload[14..];
+                if total_bytes.saturating_add(body.len()) <= MAX_ICC_BYTES {
+                    expected_count.get_or_insert(count);
+                    if chunks.insert(seq_no, body).is_none() {
+                        total_bytes = total_bytes.saturating_add(body.len());
+                    }
+                }
+            }
+        }
+    }
+
+    if chunks.is_empty() {
+        return None;
+    }
+    let count = expected_count.unwrap_or(1);
+    let mut assembled = Vec::with_capacity(total_bytes);
+    for seq in 1..=count {
+        if let Some(part) = chunks.get(&seq) {
+            assembled.extend_from_slice(part);
+        }
+    }
+    if assembled.is_empty() {
+        for part in chunks.values() {
+            assembled.extend_from_slice(part);
+        }
+    }
+    parse_icc_desc_tag(&assembled)
+}
+
+/// Extracts embedded ICC color profile description cleanly from PNG `iCCP` chunks and JPEG `APP2`
+/// (`ICC_PROFILE\0`) `desc` / `mluc` tags.
+pub fn extract_icc_profile(raw: &[u8]) -> Option<String> {
+    if raw.len() >= 8 && raw[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return extract_png_icc_profile(raw);
+    }
+    if raw.len() >= 4 && raw[0] == 0xFF && raw[1] == 0xD8 {
+        return extract_jpeg_icc_profile(raw);
+    }
+    None
+}
+
+/// Clamps an [`ImageRoiRect`] cleanly to `[0..img_w) × [0..img_h)` so width and height are always
+/// at least 1 pixel whenever the image is non-empty.
+pub fn clamp_roi_rect(roi: ImageRoiRect, img_w: u32, img_h: u32) -> ImageRoiRect {
+    if img_w == 0 || img_h == 0 {
+        return ImageRoiRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    let x = roi.x.min(img_w.saturating_sub(1));
+    let y = roi.y.min(img_h.saturating_sub(1));
+    let max_w = img_w.saturating_sub(x).max(1);
+    let max_h = img_h.saturating_sub(y).max(1);
+    let width = roi.width.max(1).min(max_w);
+    let height = roi.height.max(1).min(max_h);
+    ImageRoiRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Crops an `RgbaImage` to `roi` (clamped cleanly to image bounds via [`clamp_roi_rect`]).
+pub fn crop_rgba_roi(img: &RgbaImage, roi: ImageRoiRect) -> RgbaImage {
+    let (img_w, img_h) = img.dimensions();
+    if img_w == 0 || img_h == 0 {
+        return img.clone();
+    }
+    let r = clamp_roi_rect(roi, img_w, img_h);
+    if r.x == 0 && r.y == 0 && r.width == img_w && r.height == img_h {
+        return img.clone();
+    }
+    let src_raw = img.as_raw();
+    let src_stride = (img_w as usize) * 4;
+    let dst_stride = (r.width as usize) * 4;
+    let mut dst = vec![0u8; dst_stride * (r.height as usize)];
+    let x_byte = (r.x as usize) * 4;
+    for row in 0..(r.height as usize) {
+        let src_off = ((r.y as usize) + row) * src_stride + x_byte;
+        let dst_off = row * dst_stride;
+        dst[dst_off..dst_off + dst_stride]
+            .copy_from_slice(&src_raw[src_off..src_off + dst_stride]);
+    }
+    RgbaImage::from_raw(r.width, r.height, dst).unwrap_or_else(|| RgbaImage::new(r.width, r.height))
+}
+
 struct DecodedRaster {
     rgba: RgbaImage,
     format: String,
     color_type: String,
     exif_orientation: Option<u32>,
+    icc_profile: Option<String>,
+    bit_depth: Option<u8>,
     frame_count: usize,
     /// True when pixel buffer differs from raw file bytes (rotated or non-primary frame).
     transformed_pixels: bool,
 }
 
 fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> CoreResult<DecodedRaster> {
+    let icc_profile = extract_icc_profile(raw);
+
     // Native Photoshop PSD / PSB (8BPS v1/v2) composite image decoder
     if psd_heif::is_psd_bytes(raw) {
         let hdr = psd_heif::parse_psd_header(raw, display)?;
@@ -670,6 +1007,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
             format: psd_heif::psd_format_label(hdr.version).to_string(),
             color_type,
             exif_orientation: None,
+            icc_profile,
+            bit_depth: Some(hdr.depth.min(255) as u8),
             frame_count: 1,
             transformed_pixels: true,
         });
@@ -690,6 +1029,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
                     format: fmt.to_string(),
                     color_type: "Rgba8".to_string(),
                     exif_orientation: read_exif_orientation(raw),
+                    icc_profile,
+                    bit_depth: Some(8),
                     frame_count: 1,
                     transformed_pixels: true,
                 });
@@ -719,6 +1060,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
             format,
             color_type: "Rgba8".to_string(),
             exif_orientation: None,
+            icc_profile,
+            bit_depth: Some(8),
             frame_count,
             transformed_pixels: frame_count > 1,
         });
@@ -744,6 +1087,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
                     format,
                     color_type: "Rgba8".to_string(),
                     exif_orientation: orientation,
+                    icc_profile,
+                    bit_depth: Some(8),
                     frame_count,
                     transformed_pixels: true,
                 });
@@ -789,7 +1134,9 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
                     CoreError::ParseError(format!("解码 TIFF 第 {} 页失败 ({display}): {e}", actual_idx + 1))
                 })?;
                 let orientation = read_exif_orientation(&patched);
-                let color_type = format!("{:?}", dyn_img.color());
+                let color = dyn_img.color();
+                let color_type = format!("{color:?}");
+                let bit_depth = Some(color_type_bit_depth(color));
                 let oriented = apply_exif_orientation(dyn_img, orientation);
                 let (w, h) = oriented.dimensions();
                 check_image_dimensions(w, h, display)?;
@@ -798,6 +1145,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
                     format,
                     color_type,
                     exif_orientation: orientation,
+                    icc_profile,
+                    bit_depth,
                     frame_count,
                     transformed_pixels: true,
                 });
@@ -812,7 +1161,9 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
             let dyn_img = DynamicImage::from_decoder(dec)
                 .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
             let orientation = read_exif_orientation(raw);
-            let color_type = format!("{:?}", dyn_img.color());
+            let color = dyn_img.color();
+            let color_type = format!("{color:?}");
+            let bit_depth = Some(color_type_bit_depth(color));
             let oriented = apply_exif_orientation(dyn_img, orientation);
             let (w, h) = oriented.dimensions();
             check_image_dimensions(w, h, display)?;
@@ -821,6 +1172,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
                 format,
                 color_type,
                 exif_orientation: orientation,
+                icc_profile,
+                bit_depth,
                 frame_count,
                 transformed_pixels: true,
             });
@@ -829,7 +1182,7 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
 
     // Standard single-frame raster (JPEG / PNG / BMP / ICO / static WebP / fallback)
     reader.limits(image_limits());
-    let native_res: CoreResult<(DynamicImage, String)> = (|| {
+    let native_res: CoreResult<(DynamicImage, String, u8)> = (|| {
         let decoder = reader
             .into_decoder()
             .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
@@ -837,11 +1190,13 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
         check_image_dimensions(hdr_w, hdr_h, display)?;
         let dyn_img = DynamicImage::from_decoder(decoder)
             .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
-        let color_type = format!("{:?}", dyn_img.color());
-        Ok((dyn_img, color_type))
+        let color = dyn_img.color();
+        let color_type = format!("{color:?}");
+        let bit_depth = color_type_bit_depth(color);
+        Ok((dyn_img, color_type, bit_depth))
     })();
 
-    let (dyn_img, color_type) = match native_res {
+    let (dyn_img, color_type, bit_depth) = match native_res {
         Ok(ok) => ok,
         Err(err) => {
             if let Some(fmt) = heif_avif_hint {
@@ -851,6 +1206,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
                     format: fmt.to_string(),
                     color_type: "Rgba8".to_string(),
                     exif_orientation: read_exif_orientation(raw),
+                    icc_profile,
+                    bit_depth: Some(8),
                     frame_count: 1,
                     transformed_pixels: true,
                 });
@@ -868,6 +1225,8 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
         format,
         color_type,
         exif_orientation: orientation,
+        icc_profile,
+        bit_depth: Some(bit_depth),
         frame_count: 1,
         transformed_pixels: rotated,
     })
@@ -1131,6 +1490,8 @@ fn build_svg_meta(raw: &[u8], display: String, include_source: bool) -> ImageMet
         sha256: sha256_hex(raw),
         data_url,
         exif_orientation: None,
+        icc_profile: None,
+        bit_depth: None,
     }
 }
 
@@ -1201,6 +1562,8 @@ fn load_image_info(path: &Path, frame_index: usize) -> CoreResult<(ImageMetaDto,
         sha256: sha256_hex(&raw),
         data_url,
         exif_orientation: decoded.exif_orientation,
+        icc_profile: decoded.icc_profile,
+        bit_depth: decoded.bit_depth,
     };
     let frame_count = decoded.frame_count;
 
@@ -1701,6 +2064,11 @@ pub fn diff_rgba_images_with_options(
     right: &RgbaImage,
     opts: &ImageCompareOptions,
 ) -> (RgbaImage, ImageDiffStats) {
+    let left_cropped = opts.roi.map(|r| crop_rgba_roi(left, r));
+    let right_cropped = opts.right_roi.or(opts.roi).map(|r| crop_rgba_roi(right, r));
+    let left = left_cropped.as_ref().unwrap_or(left);
+    let right = right_cropped.as_ref().unwrap_or(right);
+
     let ox = opts.offset_x.clamp(-2048, 2048);
     let oy = opts.offset_y.clamp(-2048, 2048);
     let parsed_pairs: Vec<ParsedColorPair> = opts
@@ -2045,6 +2413,30 @@ pub fn compare_images_with_options(
     );
     let (mut left_meta, left_img, left_frame_count) = left_res?;
     let (mut right_meta, right_img, right_frame_count) = right_res?;
+
+    let left_roi = opts.roi;
+    let right_roi = opts.right_roi.or(opts.roi);
+    let left_cropped = left_roi.map(|r| crop_rgba_roi(&left_img, r));
+    let right_cropped = right_roi.map(|r| crop_rgba_roi(&right_img, r));
+
+    let left_eval: &RgbaImage = left_cropped.as_ref().unwrap_or(left_img.as_ref());
+    let right_eval: &RgbaImage = right_cropped.as_ref().unwrap_or(right_img.as_ref());
+
+    if let Some(ref lc) = left_cropped {
+        left_meta.width = lc.width();
+        left_meta.height = lc.height();
+        if opts.include_sources {
+            left_meta.data_url = encode_png_data_url(lc)?;
+        }
+    }
+    if let Some(ref rc) = right_cropped {
+        right_meta.width = rc.width();
+        right_meta.height = rc.height();
+        if opts.include_sources {
+            right_meta.data_url = encode_png_data_url(rc)?;
+        }
+    }
+
     if !opts.include_sources {
         left_meta.data_url = String::new();
         right_meta.data_url = String::new();
@@ -2052,7 +2444,13 @@ pub fn compare_images_with_options(
     let out_w = left_meta.width.max(right_meta.width).max(1);
     let out_h = left_meta.height.max(right_meta.height).max(1);
     check_image_dimensions(out_w, out_h, "diff canvas")?;
-    let (diff_img, stats) = diff_rgba_images_with_options(&left_img, &right_img, opts);
+
+    // ROI has already been applied to `left_eval` / `right_eval`; clear ROI fields so
+    // `diff_rgba_images_with_options` does not crop a second time.
+    let mut diff_opts = opts.clone();
+    diff_opts.roi = None;
+    diff_opts.right_roi = None;
+    let (diff_img, stats) = diff_rgba_images_with_options(left_eval, right_eval, &diff_opts);
     let diff_data_url = encode_png_data_url(&diff_img)?;
     let active_frame_index =
         req_frame.min(left_frame_count.max(right_frame_count).saturating_sub(1));
@@ -2065,6 +2463,166 @@ pub fn compare_images_with_options(
         left_frame_count,
         right_frame_count,
         active_frame_index,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum CompositeSource {
+    Base,
+    Left,
+    Right,
+}
+
+fn parse_composite_source(raw: &str) -> CoreResult<CompositeSource> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "base" => Ok(CompositeSource::Base),
+        "left" => Ok(CompositeSource::Left),
+        "right" => Ok(CompositeSource::Right),
+        other => Err(CoreError::InvalidInput(format!(
+            "无效的图像合成来源 \"{other}\"，仅支持 base / left / right"
+        ))),
+    }
+}
+
+fn blit_rgba_region(
+    dst: &mut RgbaImage,
+    src: &RgbaImage,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) {
+    let dst_w = dst.width() as usize;
+    let (src_w, src_h) = src.dimensions();
+    let src_w_u = src_w as usize;
+    let dst_raw = dst.as_mut();
+    let src_raw = src.as_raw();
+
+    for y in y0..y1 {
+        let dst_row_base = (y as usize) * dst_w;
+        if y < src_h {
+            let copy_x1 = x1.min(src_w);
+            if x0 < copy_x1 {
+                let count_bytes = ((copy_x1 - x0) as usize) * 4;
+                let src_off = ((y as usize) * src_w_u + (x0 as usize)) * 4;
+                let dst_off = (dst_row_base + (x0 as usize)) * 4;
+                dst_raw[dst_off..dst_off + count_bytes]
+                    .copy_from_slice(&src_raw[src_off..src_off + count_bytes]);
+            }
+            // Clear overhang inside the region when `src` is narrower than the canvas.
+            let clear_x0 = x0.max(src_w);
+            if clear_x0 < x1 {
+                let clear_bytes = ((x1 - clear_x0) as usize) * 4;
+                let dst_off = (dst_row_base + (clear_x0 as usize)) * 4;
+                dst_raw[dst_off..dst_off + clear_bytes].fill(0);
+            }
+        } else {
+            let clear_bytes = ((x1 - x0) as usize) * 4;
+            let dst_off = (dst_row_base + (x0 as usize)) * 4;
+            dst_raw[dst_off..dst_off + clear_bytes].fill(0);
+        }
+    }
+}
+
+/// Composites chosen rectangular regions from `base`, `left`, and `right` images on top of
+/// `default_source` (`"base" | "left" | "right"`) and saves the merged RGBA result atomically as
+/// a PNG to `output_path`.
+pub fn compose_three_way_image_merge(
+    base_path: &str,
+    left_path: &str,
+    right_path: &str,
+    default_source: &str,
+    regions: &[ImageCompositeRegion],
+    output_path: &str,
+) -> CoreResult<ImageMetaDto> {
+    let out_p = Path::new(output_path);
+    validate_path(out_p)?;
+    let default_src = parse_composite_source(default_source)?;
+    let mut parsed_regions: Vec<(u32, u32, u32, u32, CompositeSource)> =
+        Vec::with_capacity(regions.len());
+    for reg in regions {
+        let src = parse_composite_source(&reg.source)?;
+        parsed_regions.push((reg.x, reg.y, reg.width, reg.height, src));
+    }
+
+    let bp = Path::new(base_path);
+    let lp = Path::new(left_path);
+    let rp = Path::new(right_path);
+    validate_path(bp)?;
+    validate_path(lp)?;
+    validate_path(rp)?;
+
+    let ((base_res, left_res), right_res) = rayon::join(
+        || rayon::join(|| load_rgba_only(bp), || load_rgba_only(lp)),
+        || load_rgba_only(rp),
+    );
+    let base_img = base_res?;
+    let left_img = left_res?;
+    let right_img = right_res?;
+
+    let out_w = base_img
+        .width()
+        .max(left_img.width())
+        .max(right_img.width())
+        .max(1);
+    let out_h = base_img
+        .height()
+        .max(left_img.height())
+        .max(right_img.height())
+        .max(1);
+    check_image_dimensions(out_w, out_h, "composite canvas")?;
+
+    let pick_src = |s: CompositeSource| -> &RgbaImage {
+        match s {
+            CompositeSource::Base => &base_img,
+            CompositeSource::Left => &left_img,
+            CompositeSource::Right => &right_img,
+        }
+    };
+
+    let mut canvas = RgbaImage::new(out_w, out_h);
+    blit_rgba_region(&mut canvas, pick_src(default_src), 0, 0, out_w, out_h);
+
+    for (rx, ry, rw, rh, src) in parsed_regions {
+        if rw == 0 || rh == 0 || rx >= out_w || ry >= out_h {
+            continue;
+        }
+        let x1 = rx.saturating_add(rw).min(out_w);
+        let y1 = ry.saturating_add(rh).min(out_h);
+        blit_rgba_region(&mut canvas, pick_src(src), rx, ry, x1, y1);
+    }
+
+    let mut png_bytes = Vec::with_capacity((canvas.as_raw().len() / 4).max(1024));
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Default, FilterType::Adaptive);
+    encoder
+        .write_image(
+            canvas.as_raw(),
+            out_w,
+            out_h,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| CoreError::Internal(format!("编码三方合成 PNG 失败: {e}")))?;
+
+    cleardiff_core::atomic_write_bytes(out_p, &png_bytes)?;
+
+    let mut data_url =
+        String::with_capacity("data:image/png;base64,".len() + png_bytes.len().div_ceil(3) * 4);
+    data_url.push_str("data:image/png;base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(&png_bytes, &mut data_url);
+
+    Ok(ImageMetaDto {
+        path: cleardiff_core::clean_display_path(out_p),
+        width: out_w,
+        height: out_h,
+        format: "PNG".to_string(),
+        color_type: "Rgba8".to_string(),
+        file_size: png_bytes.len() as u64,
+        sha256: sha256_hex(&png_bytes),
+        data_url,
+        exif_orientation: None,
+        icc_profile: None,
+        bit_depth: Some(8),
     })
 }
 
@@ -3860,5 +4418,447 @@ mod tests {
         let (no_ssim, no_psnr) = compute_image_quality_metrics(&left, &right, 500, 0);
         assert_eq!(no_ssim, None);
         assert_eq!(no_psnr, None);
+    }
+
+    #[test]
+    fn roi_crop_same_rect_and_dual_independent_rects_across_different_sizes() {
+        let tmp = tmp_dir("roi_crop");
+
+        // 1. Same ROI crops matching inner region while ignoring noisy border differences
+        let mut left = RgbaImage::from_pixel(64, 48, Rgba([20, 20, 20, 255]));
+        let mut right = RgbaImage::from_pixel(64, 48, Rgba([240, 10, 10, 255])); // completely different border
+        for y in 12..36 {
+            for x in 16..48 {
+                let px = Rgba([((x * 5) % 255) as u8, ((y * 7) % 255) as u8, 180, 255]);
+                left.put_pixel(x, y, px);
+                right.put_pixel(x, y, px);
+            }
+        }
+        let p_l = tmp.join("same_roi_l.png");
+        let p_r = tmp.join("same_roi_r.png");
+        left.save(&p_l).unwrap();
+        right.save(&p_r).unwrap();
+
+        let full_cmp = compare_images(&p_l, &p_r, 0, false).unwrap();
+        assert!(!full_cmp.stats.identical);
+
+        let roi_cmp = compare_images_with_options(
+            &p_l,
+            &p_r,
+            &ImageCompareOptions {
+                tolerance: 0,
+                roi: Some(ImageRoiRect {
+                    x: 16,
+                    y: 12,
+                    width: 32,
+                    height: 24,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(roi_cmp.stats.identical);
+        assert!(roi_cmp.stats.same_dimensions);
+        assert_eq!(roi_cmp.stats.mismatched_pixels, 0);
+        assert_eq!(roi_cmp.stats.ssim, Some(1.0));
+        assert_eq!((roi_cmp.left.width, roi_cmp.left.height), (32, 24));
+        assert_eq!((roi_cmp.right.width, roi_cmp.right.height), (32, 24));
+
+        // Clamping test: ROI extending past right/bottom edges clamps cleanly without panicking
+        let clamped = clamp_roi_rect(
+            ImageRoiRect {
+                x: 50,
+                y: 40,
+                width: 100,
+                height: 100,
+            },
+            64,
+            48,
+        );
+        assert_eq!(
+            clamped,
+            ImageRoiRect {
+                x: 50,
+                y: 40,
+                width: 14,
+                height: 8,
+            }
+        );
+        let oob = clamp_roi_rect(
+            ImageRoiRect {
+                x: 500,
+                y: 500,
+                width: 20,
+                height: 20,
+            },
+            64,
+            48,
+        );
+        assert_eq!(
+            oob,
+            ImageRoiRect {
+                x: 63,
+                y: 47,
+                width: 1,
+                height: 1,
+            }
+        );
+
+        // 2. Dual independent ROI across two completely differently sized screenshots (120x80 vs 200x150)
+        let mut shot_a = RgbaImage::from_pixel(120, 80, Rgba([15, 25, 35, 255]));
+        let mut shot_b = RgbaImage::from_pixel(200, 150, Rgba([220, 210, 200, 255]));
+        // Identical 24x18 UI button placed at (10, 14) in shot_a and at (130, 95) in shot_b
+        for dy in 0..18u32 {
+            for dx in 0..24u32 {
+                let px = Rgba([(40 + dx * 6) as u8, (80 + dy * 8) as u8, 210, 255]);
+                shot_a.put_pixel(10 + dx, 14 + dy, px);
+                shot_b.put_pixel(130 + dx, 95 + dy, px);
+            }
+        }
+        let p_a = tmp.join("shot_a.png");
+        let p_b = tmp.join("shot_b.png");
+        shot_a.save(&p_a).unwrap();
+        shot_b.save(&p_b).unwrap();
+
+        let dual_match = compare_images_with_options(
+            &p_a,
+            &p_b,
+            &ImageCompareOptions {
+                tolerance: 0,
+                roi: Some(ImageRoiRect {
+                    x: 10,
+                    y: 14,
+                    width: 24,
+                    height: 18,
+                }),
+                right_roi: Some(ImageRoiRect {
+                    x: 130,
+                    y: 95,
+                    width: 24,
+                    height: 18,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dual_match.stats.identical);
+        assert!(dual_match.stats.same_dimensions);
+        assert_eq!(dual_match.stats.total_pixels, 24 * 18);
+        assert_eq!(dual_match.stats.ssim, Some(1.0));
+        assert_eq!((dual_match.left.width, dual_match.left.height), (24, 18));
+        assert_eq!((dual_match.right.width, dual_match.right.height), (24, 18));
+
+        // Perturb one pixel inside right's UI component and verify diff_rgba_images_with_options detects it
+        shot_b.put_pixel(135, 100, Rgba([255, 0, 0, 255]));
+        let (_, dual_diff) = diff_rgba_images_with_options(
+            &shot_a,
+            &shot_b,
+            &ImageCompareOptions {
+                tolerance: 0,
+                roi: Some(ImageRoiRect {
+                    x: 10,
+                    y: 14,
+                    width: 24,
+                    height: 18,
+                }),
+                right_roi: Some(ImageRoiRect {
+                    x: 130,
+                    y: 95,
+                    width: 24,
+                    height: 18,
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(!dual_diff.identical);
+        assert_eq!(dual_diff.mismatched_pixels, 1);
+        assert_eq!(
+            dual_diff.diff_bbox,
+            Some(DiffBoundingBox {
+                x: 5,
+                y: 5,
+                width: 1,
+                height: 1,
+                pixel_count: 1,
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn test_crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn inject_png_iccp_chunk(png_bytes: &[u8], profile_name: &str) -> Vec<u8> {
+        // Insert valid iCCP chunk right after PNG signature (8) + IHDR chunk (25) = offset 33.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(profile_name.as_bytes());
+        payload.push(0); // NUL terminator
+        payload.push(0); // compression method = zlib
+        // Valid 2-byte minimal zlib stream for empty payload (header 0x78 0x9C + raw empty block + Adler32)
+        payload.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+
+        let mut chunk = Vec::with_capacity(12 + payload.len());
+        chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"iCCP");
+        chunk.extend_from_slice(&payload);
+        let crc = test_crc32_ieee(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+
+        let mut out = Vec::with_capacity(png_bytes.len() + chunk.len());
+        out.extend_from_slice(&png_bytes[..33]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png_bytes[33..]);
+        out
+    }
+
+    fn build_icc_v2_profile(desc: &str) -> Vec<u8> {
+        let mut icc = vec![0u8; 128];
+        icc[36..40].copy_from_slice(b"acsp");
+        // Tag table: 1 tag ("desc") at offset 144
+        icc.extend_from_slice(&1u32.to_be_bytes());
+        let mut desc_tag = Vec::new();
+        desc_tag.extend_from_slice(b"desc");
+        desc_tag.extend_from_slice(&0u32.to_be_bytes());
+        let ascii_len = (desc.len() + 1) as u32;
+        desc_tag.extend_from_slice(&ascii_len.to_be_bytes());
+        desc_tag.extend_from_slice(desc.as_bytes());
+        desc_tag.push(0);
+
+        icc.extend_from_slice(b"desc");
+        icc.extend_from_slice(&144u32.to_be_bytes());
+        icc.extend_from_slice(&(desc_tag.len() as u32).to_be_bytes());
+        icc.extend_from_slice(&desc_tag);
+        let total = icc.len() as u32;
+        icc[0..4].copy_from_slice(&total.to_be_bytes());
+        icc
+    }
+
+    fn build_icc_v4_mluc_profile(desc: &str) -> Vec<u8> {
+        let mut icc = vec![0u8; 128];
+        icc[36..40].copy_from_slice(b"acsp");
+        icc.extend_from_slice(&1u32.to_be_bytes());
+
+        let utf16_bytes: Vec<u8> = desc
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut mluc_tag = Vec::new();
+        mluc_tag.extend_from_slice(b"mluc");
+        mluc_tag.extend_from_slice(&0u32.to_be_bytes());
+        mluc_tag.extend_from_slice(&1u32.to_be_bytes()); // record_count
+        mluc_tag.extend_from_slice(&12u32.to_be_bytes()); // record_size
+        mluc_tag.extend_from_slice(b"enUS");
+        mluc_tag.extend_from_slice(&(utf16_bytes.len() as u32).to_be_bytes());
+        mluc_tag.extend_from_slice(&28u32.to_be_bytes()); // string offset inside mluc tag
+        mluc_tag.extend_from_slice(&utf16_bytes);
+
+        icc.extend_from_slice(b"desc");
+        icc.extend_from_slice(&144u32.to_be_bytes());
+        icc.extend_from_slice(&(mluc_tag.len() as u32).to_be_bytes());
+        icc.extend_from_slice(&mluc_tag);
+        let total = icc.len() as u32;
+        icc[0..4].copy_from_slice(&total.to_be_bytes());
+        icc
+    }
+
+    fn inject_jpeg_app2_icc(jpeg_bytes: &[u8], icc: &[u8], split_chunks: usize) -> Vec<u8> {
+        let parts = split_chunks.max(1);
+        let chunk_sz = icc.len().div_ceil(parts).max(1);
+        let slices: Vec<&[u8]> = icc.chunks(chunk_sz).collect();
+        let count = slices.len() as u8;
+
+        let mut out = Vec::with_capacity(jpeg_bytes.len() + icc.len() + slices.len() * 20);
+        out.extend_from_slice(&jpeg_bytes[..2]); // SOI
+        for (idx, part) in slices.iter().enumerate() {
+            let mut seg = Vec::with_capacity(14 + part.len());
+            seg.extend_from_slice(b"ICC_PROFILE\0");
+            seg.push((idx + 1) as u8);
+            seg.push(count);
+            seg.extend_from_slice(part);
+            out.extend_from_slice(&[0xFF, 0xE2]);
+            out.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(&seg);
+        }
+        out.extend_from_slice(&jpeg_bytes[2..]);
+        out
+    }
+
+    #[test]
+    fn detects_png_iccp_jpeg_app2_icc_and_image_bit_depth() {
+        let tmp = tmp_dir("icc_bitdepth");
+
+        // 1. Unit check for all bit depths from image::ColorType
+        assert_eq!(color_type_bit_depth(image::ColorType::L8), 8);
+        assert_eq!(color_type_bit_depth(image::ColorType::Rgba8), 8);
+        assert_eq!(color_type_bit_depth(image::ColorType::Rgb16), 16);
+        assert_eq!(color_type_bit_depth(image::ColorType::Rgba16), 16);
+        assert_eq!(color_type_bit_depth(image::ColorType::Rgb32F), 32);
+        assert_eq!(color_type_bit_depth(image::ColorType::Rgba32F), 32);
+
+        // 2. PNG with embedded iCCP profile ("Display P3") + 16-bit RGB PNG bit depth detection
+        let mut png8_buf = Vec::new();
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([100, 150, 200, 255])))
+            .write_to(&mut Cursor::new(&mut png8_buf), ImageFormat::Png)
+            .unwrap();
+        let png_p3 = inject_png_iccp_chunk(&png8_buf, "Display P3");
+        assert_eq!(extract_icc_profile(&png_p3).as_deref(), Some("Display P3"));
+        assert_eq!(extract_icc_profile(&png8_buf), None);
+
+        let p_png_p3 = tmp.join("p3.png");
+        let p_png16 = tmp.join("deep16.png");
+        std::fs::write(&p_png_p3, &png_p3).unwrap();
+        let img16 =
+            image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_pixel(8, 8, image::Rgb([30_000, 40_000, 50_000]));
+        DynamicImage::ImageRgb16(img16).save(&p_png16).unwrap();
+
+        let cmp_png = compare_images(&p_png_p3, &p_png16, 0, false).unwrap();
+        assert_eq!(cmp_png.left.icc_profile.as_deref(), Some("Display P3"));
+        assert_eq!(cmp_png.left.bit_depth, Some(8));
+        assert_eq!(cmp_png.right.icc_profile, None);
+        assert_eq!(cmp_png.right.bit_depth, Some(16));
+
+        // Verify serde(skip_serializing_if = "Option::is_none") & camelCase
+        let json_left = serde_json::to_string(&cmp_png.left).unwrap();
+        assert!(json_left.contains("\"iccProfile\":\"Display P3\""));
+        assert!(json_left.contains("\"bitDepth\":8"));
+        let json_right = serde_json::to_string(&cmp_png.right).unwrap();
+        assert!(!json_right.contains("\"iccProfile\""));
+        assert!(json_right.contains("\"bitDepth\":16"));
+
+        // 3. JPEG with ICC v2 `desc` tag (single APP2) & ICC v4 `mluc` tag (multi-segment APP2)
+        let mut raw_jpg = Vec::new();
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([80, 120, 160]),
+        ))
+        .write_to(&mut Cursor::new(&mut raw_jpg), ImageFormat::Jpeg)
+        .unwrap();
+
+        let jpg_v2 = inject_jpeg_app2_icc(&raw_jpg, &build_icc_v2_profile("Adobe RGB (1998)"), 1);
+        let jpg_v4 =
+            inject_jpeg_app2_icc(&raw_jpg, &build_icc_v4_mluc_profile("sRGB IEC61966-2.1"), 3);
+
+        let p_jpg_v2 = tmp.join("v2.jpg");
+        let p_jpg_v4 = tmp.join("v4.jpg");
+        std::fs::write(&p_jpg_v2, &jpg_v2).unwrap();
+        std::fs::write(&p_jpg_v4, &jpg_v4).unwrap();
+
+        let cmp_jpg = compare_images(&p_jpg_v2, &p_jpg_v4, 0, false).unwrap();
+        assert_eq!(
+            cmp_jpg.left.icc_profile.as_deref(),
+            Some("Adobe RGB (1998)")
+        );
+        assert_eq!(
+            cmp_jpg.right.icc_profile.as_deref(),
+            Some("sRGB IEC61966-2.1")
+        );
+        assert_eq!(cmp_jpg.left.bit_depth, Some(8));
+        assert_eq!(cmp_jpg.right.bit_depth, Some(8));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn composes_three_way_image_merge_atomically_and_roundtrips_regions() {
+        let tmp = tmp_dir("three_way_merge");
+        let p_base = tmp.join("base.png");
+        let p_left = tmp.join("left.png");
+        let p_right = tmp.join("right.png");
+        let p_out = tmp.join("merged.png");
+
+        let c_base = Rgba([10, 10, 10, 255]);
+        let c_left = Rgba([220, 40, 40, 255]);
+        let c_right = Rgba([40, 80, 240, 255]);
+
+        RgbaImage::from_pixel(16, 12, c_base).save(&p_base).unwrap();
+        RgbaImage::from_pixel(16, 12, c_left).save(&p_left).unwrap();
+        RgbaImage::from_pixel(20, 12, c_right).save(&p_right).unwrap(); // wider right image
+
+        let regions = vec![
+            ImageCompositeRegion {
+                x: 0,
+                y: 0,
+                width: 6,
+                height: 6,
+                source: "left".into(),
+            },
+            ImageCompositeRegion {
+                x: 10,
+                y: 4,
+                width: 15, // extends past 20 -> clamped cleanly
+                height: 8,
+                source: "right".into(),
+            },
+            // Overlapping override back to base inside left's box
+            ImageCompositeRegion {
+                x: 2,
+                y: 2,
+                width: 2,
+                height: 2,
+                source: "base".into(),
+            },
+        ];
+
+        let meta = compose_three_way_image_merge(
+            p_base.to_str().unwrap(),
+            p_left.to_str().unwrap(),
+            p_right.to_str().unwrap(),
+            "base",
+            &regions,
+            p_out.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!((meta.width, meta.height), (20, 12));
+        assert_eq!(meta.format, "PNG");
+        assert_eq!(meta.color_type, "Rgba8");
+        assert_eq!(meta.bit_depth, Some(8));
+        assert!(meta.data_url.starts_with("data:image/png;base64,"));
+        let disk_bytes = std::fs::read(&p_out).unwrap();
+        assert_eq!(meta.file_size, disk_bytes.len() as u64);
+        assert_eq!(meta.sha256, sha256_hex(&disk_bytes));
+
+        // Decode saved PNG back from disk and verify every region pixel
+        let decoded = image::open(&p_out).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (20, 12));
+        assert_eq!(*decoded.get_pixel(0, 0), c_left); // left region
+        assert_eq!(*decoded.get_pixel(2, 2), c_base); // later overlapping base override wins
+        assert_eq!(*decoded.get_pixel(8, 2), c_base); // untouched default base area
+        assert_eq!(*decoded.get_pixel(12, 6), c_right); // right region
+        assert_eq!(*decoded.get_pixel(19, 11), c_right); // right region in extended width
+        assert_eq!(*decoded.get_pixel(18, 1), Rgba([0, 0, 0, 0])); // outside base width on untouched row
+
+        // Invalid source & traversal output path are cleanly rejected
+        assert!(compose_three_way_image_merge(
+            p_base.to_str().unwrap(),
+            p_left.to_str().unwrap(),
+            p_right.to_str().unwrap(),
+            "unknown",
+            &[],
+            p_out.to_str().unwrap(),
+        )
+        .is_err());
+        assert!(compose_three_way_image_merge(
+            p_base.to_str().unwrap(),
+            p_left.to_str().unwrap(),
+            p_right.to_str().unwrap(),
+            "base",
+            &[],
+            "../evil.png",
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

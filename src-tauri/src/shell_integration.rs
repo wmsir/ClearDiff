@@ -1493,6 +1493,200 @@ fn update_compare_with_left_menu(left_path: &str) -> Result<(), String> {
     platform_menu::update_compare_with_left(left_path, &locale)
 }
 
+// ============================================================================
+// Windows 11 Modern IExplorerCommand Sparse Package Manifest Generator
+// ============================================================================
+
+/// Stable COM CLSIDs for ClearDiff's Windows 11 top-level modern context menu verbs.
+pub const WIN11_CLSID_COMPARE: &str = "7C9E6679-7425-40DE-944B-E07FC1F90AE7";
+pub const WIN11_CLSID_SELECT_LEFT: &str = "7C9E6679-7425-40DE-944B-E07FC1F90AE8";
+pub const WIN11_CLSID_COMPARE_WITH_LEFT: &str = "7C9E6679-7425-40DE-944B-E07FC1F90AE9";
+
+fn normalize_msix_four_part_version(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts: Vec<u16> = cleaned
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .filter_map(|s| s.parse::<u16>().ok())
+        .collect();
+    if parts.is_empty() {
+        return "1.12.0.0".to_string();
+    }
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+}
+
+fn sanitize_manifest_exe_name(exe_name: &str) -> String {
+    let leaf = exe_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = leaf
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"' | '\'' | '&' | '|' | ';' | '?'))
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "ClearDiff.exe".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn xml_escape_attr(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Builds a standards-compliant Windows 11 MSIX Sparse Package `AppxManifest.xml` declaring
+/// `uap10:AllowExternalContent` and `desktop4:FileExplorerContextMenus` `IExplorerCommand` verbs
+/// (`ClearDiffCompare`, `ClearDiffSelectLeft` / Compare Left, and `ClearDiffCompareWithLeft` /
+/// Compare with Left) for both files (`*`) and folders (`Directory`).
+pub fn build_win11_sparse_package_manifest(app_version: &str, exe_name: &str) -> String {
+    let version = normalize_msix_four_part_version(app_version);
+    let safe_exe = xml_escape_attr(&sanitize_manifest_exe_name(exe_name));
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  IgnorableNamespaces="uap uap10 rescap desktop4 desktop5 com">
+
+  <Identity
+    Name="cn.fwpt.ClearDiff.ShellMenu"
+    Publisher="CN=fwpt.cn"
+    Version="{version}"
+    ProcessorArchitecture="neutral" />
+
+  <Properties>
+    <DisplayName>ClearDiff</DisplayName>
+    <PublisherDisplayName>fwpt.cn</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-CN" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="ClearDiffApp"
+      Executable="{safe_exe}"
+      uap10:TrustLevel="mediumIL"
+      uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements
+        DisplayName="ClearDiff"
+        Description="ClearDiff File and Folder Compare"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
+      <Extensions>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="ClearDiffCompare" Clsid="{WIN11_CLSID_COMPARE}" />
+              <desktop5:Verb Id="ClearDiffSelectLeft" Clsid="{WIN11_CLSID_SELECT_LEFT}" />
+              <desktop5:Verb Id="ClearDiffCompareWithLeft" Clsid="{WIN11_CLSID_COMPARE_WITH_LEFT}" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="ClearDiffCompare" Clsid="{WIN11_CLSID_COMPARE}" />
+              <desktop5:Verb Id="ClearDiffSelectLeft" Clsid="{WIN11_CLSID_SELECT_LEFT}" />
+              <desktop5:Verb Id="ClearDiffCompareWithLeft" Clsid="{WIN11_CLSID_COMPARE_WITH_LEFT}" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="ClearDiff Explorer Command Server">
+              <com:Class Id="{WIN11_CLSID_COMPARE}" Path="ClearDiffShellExt.dll" ThreadingModel="STA" />
+              <com:Class Id="{WIN11_CLSID_SELECT_LEFT}" Path="ClearDiffShellExt.dll" ThreadingModel="STA" />
+              <com:Class Id="{WIN11_CLSID_COMPARE_WITH_LEFT}" Path="ClearDiffShellExt.dll" ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+</Package>
+"#
+    )
+}
+
+/// Exports the Windows 11 modern top-level context menu sparse package files (`AppxManifest.xml`
+/// plus register/unregister PowerShell helpers) atomically into `target_dir`.
+pub fn export_win11_modern_menu_package_files(
+    target_dir: &Path,
+    app_version: &str,
+) -> Result<Vec<PathBuf>, String> {
+    validate_path(target_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("无法创建 Windows 11 右键菜单打包目录: {e}"))?;
+
+    let manifest_path = target_dir.join("AppxManifest.xml");
+    let register_script_path = target_dir.join("register-win11-context-menu.ps1");
+    let unregister_script_path = target_dir.join("unregister-win11-context-menu.ps1");
+
+    let manifest_xml = build_win11_sparse_package_manifest(app_version, "ClearDiff.exe");
+    let register_ps1 = concat!(
+        "param(\n",
+        "  [Parameter(Mandatory=$true)]\n",
+        "  [string]$InstallDir\n",
+        ")\n",
+        "$ErrorActionPreference = 'Stop'\n",
+        "$manifest = Join-Path $PSScriptRoot 'AppxManifest.xml'\n",
+        "Add-AppxPackage -Register $manifest -ExternalLocation $InstallDir\n",
+        "Write-Host 'ClearDiff Windows 11 modern context menu registered.'\n",
+    );
+    let unregister_ps1 = concat!(
+        "$ErrorActionPreference = 'Stop'\n",
+        "Get-AppxPackage -Name 'cn.fwpt.ClearDiff.ShellMenu' | Remove-AppxPackage\n",
+        "Write-Host 'ClearDiff Windows 11 modern context menu removed.'\n",
+    );
+
+    cleardiff_core::atomic_write_bytes(&manifest_path, manifest_xml.as_bytes())
+        .map_err(|e| format!("写入 AppxManifest.xml 失败: {e}"))?;
+    cleardiff_core::atomic_write_bytes(&register_script_path, register_ps1.as_bytes())
+        .map_err(|e| format!("写入注册脚本失败: {e}"))?;
+    cleardiff_core::atomic_write_bytes(&unregister_script_path, unregister_ps1.as_bytes())
+        .map_err(|e| format!("写入卸载脚本失败: {e}"))?;
+
+    Ok(vec![
+        manifest_path,
+        register_script_path,
+        unregister_script_path,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1697,6 +1891,51 @@ mod tests {
         assert!(!intent.valid);
         assert_eq!(intent.state, "invalid");
         assert!(intent.error.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_and_exports_win11_sparse_package_manifest_files() {
+        let xml = build_win11_sparse_package_manifest("v1.12.0-rc1", r"C:\Apps\ClearDiff.exe");
+        assert!(xml.contains("Version=\"1.12.0.0\""));
+        assert!(xml.contains("Executable=\"ClearDiff.exe\""));
+        assert!(xml.contains("<uap10:AllowExternalContent>true</uap10:AllowExternalContent>"));
+        assert!(xml.contains("<desktop4:FileExplorerContextMenus>"));
+        assert!(xml.contains("<desktop5:ItemType Type=\"*\">"));
+        assert!(xml.contains("<desktop5:ItemType Type=\"Directory\">"));
+        assert!(xml.contains("Id=\"ClearDiffCompare\""));
+        assert!(xml.contains("Id=\"ClearDiffSelectLeft\""));
+        assert!(xml.contains("Id=\"ClearDiffCompareWithLeft\""));
+        assert!(xml.contains("Category=\"windows.comServer\""));
+
+        // Fallback & XML escaping guards
+        let fallback_xml = build_win11_sparse_package_manifest("", "../\"bad&<>.exe");
+        assert!(fallback_xml.contains("Version=\"1.12.0.0\""));
+        assert!(!fallback_xml.contains("../"));
+        assert!(!fallback_xml.contains("&<>"));
+
+        // Export to temp directory and verify traversal rejection
+        assert!(export_win11_modern_menu_package_files(Path::new("../escape"), "1.12.0").is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_win11_sparse_pkg_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let files = export_win11_modern_menu_package_files(&tmp, "1.12.0")
+            .expect("export win11 sparse package files");
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().all(|p| p.is_file()));
+
+        let manifest_content = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(manifest_content.contains("Version=\"1.12.0.0\""));
+        assert!(manifest_content.contains("uap10:AllowExternalContent"));
+        let reg_ps1 = std::fs::read_to_string(&files[1]).unwrap();
+        assert!(reg_ps1.contains("Add-AppxPackage"));
+        assert!(reg_ps1.contains("-ExternalLocation"));
+        let unreg_ps1 = std::fs::read_to_string(&files[2]).unwrap();
+        assert!(unreg_ps1.contains("Remove-AppxPackage"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

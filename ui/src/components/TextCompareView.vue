@@ -7,18 +7,24 @@ import LineDetailsRuler from './text/LineDetailsRuler.vue';
 import TwoWayMergeDrawer from './text/TwoWayMergeDrawer.vue';
 import TextRulesPopover from './text/TextRulesPopover.vue';
 import MarkdownDiffPreview from './text/MarkdownDiffPreview.vue';
+import ReviewCommentsDrawer from './text/ReviewCommentsDrawer.vue';
+import TextFindReplaceBar from './text/TextFindReplaceBar.vue';
 import { localeTag, localizeDisplayText, t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
 import { clampPopoverToViewport } from '../utils/popoverPosition';
 import {
   applyLargeTextWindowEdits,
+  compareOfficePagesVisual,
   compareSemanticCode,
   dedupeTextLines,
   detectOcrEngine,
   diffTexts,
+  exportDocxRedline,
   exportDocumentRedlineHtml,
+  exportDocumentRedlineHtmlWithComments,
   exportLargeTextPatch,
   exportTextDiffHtml,
+  exportTextDiffHtmlWithComments,
   exportUnifiedPatch,
   findNextLargeTextDiffWindow,
   formatStructuredText,
@@ -30,6 +36,7 @@ import {
   readClipboardText,
   readLargeTextWindow,
   readTextFile,
+  replaceInLargeText,
   runOcrOnFile,
   saveExportReport,
   saveFileDialog,
@@ -49,11 +56,13 @@ import {
 } from '../composables/useDraftRecovery';
 import type {
   DelimitedIgnoreRule,
+  DiffReviewComment,
   DiffRowKind,
   EffectivePolicyDto,
   InlineSpan,
   LargeTextLineEdit,
   LargeTextSearchMatch,
+  OfficeVisualPageCompare,
   ReplacementRule,
   SemanticDiffEntry,
   SemanticDiffResult,
@@ -316,6 +325,10 @@ function formatDisplay(id: string): string {
       return 'ODP';
     case 'rtf':
       return 'RTF';
+    case 'ofd':
+      return 'OFD';
+    case 'epub':
+      return 'EPUB';
     default:
       return id.toUpperCase();
   }
@@ -388,8 +401,8 @@ async function reloadSideFromDisk(side: 'left' | 'right') {
 function openRowContextMenu(row: ExtendedDiffRow, ev: MouseEvent) {
   ev.preventDefault();
   activeRowIndex.value = row.rowIndex;
-  const menuW = 215;
-  const menuH = 240;
+  const menuW = 236;
+  const menuH = 348;
   rowCtxMenu.value = {
     x: Math.max(6, Math.min(ev.clientX, window.innerWidth - menuW)),
     y: Math.max(6, Math.min(ev.clientY, window.innerHeight - menuH)),
@@ -419,7 +432,16 @@ const wordWrap = ref(Boolean(props.wordWrap));
 const showRules = ref(false);
 const showFind = ref(false);
 const showGoto = ref(false);
-type ToolbarPopoverKind = 'format' | 'bookmarks' | 'fold' | 'macros' | 'multicursor' | 'replacements' | 'export';
+type ToolbarPopoverKind =
+  | 'format'
+  | 'bookmarks'
+  | 'fold'
+  | 'macros'
+  | 'multicursor'
+  | 'replacements'
+  | 'export'
+  | 'selfRange'
+  | 'largeReplace';
 const activePopover = ref<ToolbarPopoverKind | null>(null);
 const showFormatMenu = computed({
   get: () => activePopover.value === 'format',
@@ -511,8 +533,7 @@ const largePatchExporting = ref(false);
 
 const replacementRules = ref<ReplacementRule[]>([]);
 
-const findInputRef = ref<HTMLInputElement | null>(null);
-const replaceInputRef = ref<HTMLInputElement | null>(null);
+const findBarRef = ref<InstanceType<typeof TextFindReplaceBar> | null>(null);
 const gotoInputRef = ref<HTMLInputElement | null>(null);
 const formatMenuRef = ref<HTMLElement | null>(null);
 const bookmarksMenuRef = ref<HTMLElement | null>(null);
@@ -521,12 +542,489 @@ const macrosMenuRef = ref<HTMLElement | null>(null);
 const multiCursorMenuRef = ref<HTMLElement | null>(null);
 const replacementsMenuRef = ref<HTMLElement | null>(null);
 const exportMenuRef = ref<HTMLElement | null>(null);
+const selfRangeMenuRef = ref<HTMLElement | null>(null);
+const largeReplaceMenuRef = ref<HTMLElement | null>(null);
 const multiCursorFindInputRef = ref<HTMLInputElement | null>(null);
 const scrollContainer = ref<HTMLElement | null>(null);
 const hScrollBarRef = ref<HTMLElement | null>(null);
 
-// ---------- Enterprise Policy, Rich Office Format, Visual PDF & Local OCR ----------
+// ---------- Scoped Compare: Selection vs Clipboard & Two Ranges in Same File ----------
+interface ScopedCompareBackup {
+  mode: 'clipboard' | 'selfRange';
+  bannerLabel: string;
+  leftText: string;
+  rightText: string;
+  leftPath: string;
+  rightPath: string;
+  leftLabel: string;
+  rightLabel: string;
+  leftDirty: boolean;
+  rightDirty: boolean;
+  leftLocked: boolean;
+  rightLocked: boolean;
+  leftSourceFormat: string;
+  rightSourceFormat: string;
+  leftLang: string;
+  rightLang: string;
+}
+
+const scopedCompareBackup = ref<ScopedCompareBackup | null>(null);
+const selfRangeSide = ref<'left' | 'right'>('left');
+const selfRangeAStart = ref('1');
+const selfRangeAEnd = ref('20');
+const selfRangeBStart = ref('21');
+const selfRangeBEnd = ref('40');
+
+function captureScopedBackupIfNeeded(mode: 'clipboard' | 'selfRange', bannerLabel: string) {
+  if (!scopedCompareBackup.value) {
+    scopedCompareBackup.value = {
+      mode,
+      bannerLabel,
+      leftText: leftText.value,
+      rightText: rightText.value,
+      leftPath: leftPathInput.value,
+      rightPath: rightPathInput.value,
+      leftLabel: leftLabel.value,
+      rightLabel: rightLabel.value,
+      leftDirty: leftDirty.value,
+      rightDirty: rightDirty.value,
+      leftLocked: leftLocked.value,
+      rightLocked: rightLocked.value,
+      leftSourceFormat: leftSourceFormat.value,
+      rightSourceFormat: rightSourceFormat.value,
+      leftLang: leftLang.value,
+      rightLang: rightLang.value,
+    };
+  } else {
+    scopedCompareBackup.value = {
+      ...scopedCompareBackup.value,
+      mode,
+      bannerLabel,
+    };
+  }
+}
+
+async function restoreFullFileFromScopedCompare() {
+  const backup = scopedCompareBackup.value;
+  if (!backup) return;
+  scopedCompareBackup.value = null;
+  cancelInlineEdit();
+  leftText.value = backup.leftText;
+  rightText.value = backup.rightText;
+  leftPathInput.value = backup.leftPath;
+  rightPathInput.value = backup.rightPath;
+  leftLabel.value = backup.leftLabel;
+  rightLabel.value = backup.rightLabel;
+  leftDirty.value = backup.leftDirty;
+  rightDirty.value = backup.rightDirty;
+  leftLocked.value = backup.leftLocked;
+  rightLocked.value = backup.rightLocked;
+  leftSourceFormat.value = backup.leftSourceFormat;
+  rightSourceFormat.value = backup.rightSourceFormat;
+  leftLang.value = backup.leftLang;
+  rightLang.value = backup.rightLang;
+  await computeDiff();
+  emit('notify', tr('已返回原文件完整对比视图', 'Restored full file comparison'), 'info');
+}
+
+function extractSelectionSliceForClipboard(preferredRow?: ExtendedDiffRow | null): string {
+  if (isSingleFileMode.value && singleEditorTaRef.value) {
+    const ta = singleEditorTaRef.value;
+    if (ta.selectionEnd > ta.selectionStart) {
+      return ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    }
+  }
+  if (typeof window !== 'undefined' && rootRef.value) {
+    const sel = window.getSelection();
+    if (
+      sel &&
+      !sel.isCollapsed &&
+      sel.anchorNode &&
+      rootRef.value.contains(sel.anchorNode)
+    ) {
+      const selected = sel.toString();
+      if (selected.length > 0) return selected;
+    }
+  }
+  const rows = diffResult.value?.rows ?? [];
+  const range = effectiveSelectedRowRange.value;
+  if (range && rows.length > 0) {
+    const start = Math.max(0, range[0]);
+    const end = Math.min(rows.length - 1, range[1]);
+    const leftLines: string[] = [];
+    const rightLines: string[] = [];
+    for (let i = start; i <= end; i++) {
+      if (rows[i].leftText != null) leftLines.push(rows[i].leftText!);
+      if (rows[i].rightText != null) rightLines.push(rows[i].rightText!);
+    }
+    if (leftLines.length > 0) return leftLines.join('\n');
+    if (rightLines.length > 0) return rightLines.join('\n');
+  }
+  const row = preferredRow ?? activeRow.value;
+  if (row) {
+    if (row.hunkId != null && diffResult.value) {
+      const hunk = diffResult.value.hunks.find((h) => h.id === row.hunkId);
+      if (hunk) {
+        const lSlice: string[] = [];
+        const rSlice: string[] = [];
+        for (let i = hunk.startRow; i <= hunk.endRow && i < rows.length; i++) {
+          if (rows[i].leftText != null) lSlice.push(rows[i].leftText!);
+          if (rows[i].rightText != null) rSlice.push(rows[i].rightText!);
+        }
+        if (lSlice.length > 0) return lSlice.join('\n');
+        if (rSlice.length > 0) return rSlice.join('\n');
+      }
+    }
+    if (row.leftText != null) return row.leftText;
+    if (row.rightText != null) return row.rightText;
+  }
+  return leftText.value || rightText.value;
+}
+
+async function compareSelectionWithClipboard(preferredRow?: ExtendedDiffRow | null) {
+  const selectedSlice = extractSelectionSliceForClipboard(preferredRow);
+  if (!selectedSlice) {
+    emit(
+      'notify',
+      tr('请先选中代码行或加载文本内容，再与剪贴板对比', 'Select lines or load text before comparing with clipboard'),
+      'info',
+    );
+    return;
+  }
+  let clipText: string | null = null;
+  if (!isHarmonyRuntime()) {
+    try {
+      clipText = await readClipboardText();
+    } catch {
+      clipText = null;
+    }
+  }
+  if (clipText === null) {
+    const manual = await appPrompt(
+      tr('请按 Ctrl+V 粘贴需要与选区对比的剪贴板文本：', 'Press Ctrl+V to paste clipboard text to compare against selection:'),
+      {
+        title: tr('选区与剪贴板对比', 'Compare Selection vs Clipboard'),
+        multiline: true,
+      },
+    );
+    if (manual === null) return;
+    clipText = manual;
+  }
+  if (clipText.length === 0) {
+    emit('notify', tr('剪贴板内容为空', 'Clipboard is empty'), 'info');
+    return;
+  }
+
+  captureScopedBackupIfNeeded(
+    'clipboard',
+    tr('选区片段 vs 剪贴板即时对比', 'Selection vs Clipboard Quick Compare'),
+  );
+  localSingleFileEdit.value = false;
+  editRawMode.value = false;
+  showPdfVisual.value = false;
+  showOfficeVisual.value = false;
+  showMarkdownPreview.value = false;
+  activePopover.value = null;
+  cancelInlineEdit();
+
+  const preservedLang = effectiveLanguage.value;
+  leftPathInput.value = '';
+  rightPathInput.value = '';
+  leftLabel.value = tr('选中片段', 'Selected Slice');
+  rightLabel.value = tr('剪贴板', 'Clipboard');
+  leftText.value = selectedSlice;
+  rightText.value = clipText;
+  leftLang.value = preservedLang !== 'plaintext' ? preservedLang : inferLanguage('', selectedSlice);
+  rightLang.value = preservedLang !== 'plaintext' ? preservedLang : inferLanguage('', clipText);
+  leftSourceFormat.value = '';
+  rightSourceFormat.value = '';
+  leftDirty.value = false;
+  rightDirty.value = false;
+  leftLocked.value = false;
+  rightLocked.value = false;
+  await computeDiff();
+  emit('notify', tr('已进入选区与剪贴板即时对比视图', 'Comparing selection against clipboard'), 'success');
+}
+
+function getFullSourceForSelfRange(side: 'left' | 'right'): string {
+  if (scopedCompareBackup.value) {
+    return side === 'left' ? scopedCompareBackup.value.leftText : scopedCompareBackup.value.rightText;
+  }
+  return side === 'left' ? leftText.value : rightText.value;
+}
+
+const selfRangeLineTotal = computed<number>(() =>
+  Math.max(1, countLines(getFullSourceForSelfRange(selfRangeSide.value))),
+);
+
+function openSelfRangePopover(row?: ExtendedDiffRow | null) {
+  const srcLeft = getFullSourceForSelfRange('left');
+  const srcRight = getFullSourceForSelfRange('right');
+  if (!srcLeft && srcRight) selfRangeSide.value = 'right';
+  else if (srcLeft && !srcRight) selfRangeSide.value = 'left';
+
+  const total = Math.max(1, countLines(getFullSourceForSelfRange(selfRangeSide.value)));
+  const focusLine =
+    selfRangeSide.value === 'left'
+      ? (row?.leftLineNo ?? activeRow.value?.leftLineNo ?? 1)
+      : (row?.rightLineNo ?? activeRow.value?.rightLineNo ?? 1);
+  const half = Math.max(1, Math.floor(total / 2));
+  const aStart = Math.max(1, Math.min(total, focusLine));
+  const aEnd = Math.min(total, Math.max(aStart, aStart + Math.min(19, Math.max(1, half - 1))));
+  const bStart = aEnd < total ? aEnd + 1 : 1;
+  const bEnd = Math.min(total, bStart + (aEnd - aStart));
+  selfRangeAStart.value = String(aStart);
+  selfRangeAEnd.value = String(aEnd);
+  selfRangeBStart.value = String(bStart);
+  selfRangeBEnd.value = String(bEnd);
+  activePopover.value = 'selfRange';
+}
+
+async function runSelfRangeCompare() {
+  const fullText = getFullSourceForSelfRange(selfRangeSide.value);
+  if (!fullText) {
+    emit('notify', tr('当前选定侧无文本内容可供范围对比', 'Selected side has no text to compare'), 'info');
+    return;
+  }
+  const lines = fullText.split('\n');
+  const total = lines.length;
+  const clampLine = (raw: string | number, fallback: number) => {
+    const n = Number.parseInt(String(raw ?? '').trim(), 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(1, Math.min(total, n));
+  };
+  let a1 = clampLine(selfRangeAStart.value, 1);
+  let a2 = clampLine(selfRangeAEnd.value, Math.min(total, a1 + 19));
+  let b1 = clampLine(selfRangeBStart.value, Math.min(total, a2 + 1));
+  let b2 = clampLine(selfRangeBEnd.value, total);
+  if (a1 > a2) [a1, a2] = [a2, a1];
+  if (b1 > b2) [b1, b2] = [b2, b1];
+
+  const sliceA = lines.slice(a1 - 1, a2).join('\n');
+  const sliceB = lines.slice(b1 - 1, b2).join('\n');
+  const sideTag = selfRangeSide.value === 'left' ? tr('左侧文件', 'Left File') : tr('右侧文件', 'Right File');
+  const sourcePath = scopedCompareBackup.value
+    ? (selfRangeSide.value === 'left' ? scopedCompareBackup.value.leftPath : scopedCompareBackup.value.rightPath)
+    : (selfRangeSide.value === 'left' ? leftPathInput.value : rightPathInput.value);
+  const sourceName = sourcePath.trim() ? basename(sourcePath.trim()) : sideTag;
+
+  captureScopedBackupIfNeeded(
+    'selfRange',
+    `${tr('同文件两段范围自对比', 'Same-File Range Compare')}: ${sourceName} (L${a1}–L${a2} vs L${b1}–L${b2})`,
+  );
+  localSingleFileEdit.value = false;
+  editRawMode.value = false;
+  showPdfVisual.value = false;
+  showOfficeVisual.value = false;
+  showMarkdownPreview.value = false;
+  activePopover.value = null;
+  cancelInlineEdit();
+
+  const preservedLang =
+    selfRangeSide.value === 'left'
+      ? (scopedCompareBackup.value?.leftLang || leftLang.value)
+      : (scopedCompareBackup.value?.rightLang || rightLang.value);
+  leftPathInput.value = '';
+  rightPathInput.value = '';
+  leftLabel.value = `${sourceName} [L${a1}–L${a2}]`;
+  rightLabel.value = `${sourceName} [L${b1}–L${b2}]`;
+  leftText.value = sliceA;
+  rightText.value = sliceB;
+  leftLang.value = preservedLang;
+  rightLang.value = preservedLang;
+  leftSourceFormat.value = '';
+  rightSourceFormat.value = '';
+  leftDirty.value = false;
+  rightDirty.value = false;
+  leftLocked.value = false;
+  rightLocked.value = false;
+  await computeDiff();
+  emit('notify', tr('已展开同文件两段范围自对比', 'Comparing two selected ranges within the same file'), 'success');
+}
+
+// ---------- Inline Diff Review Comments Drawer (per file-pair localStorage) ----------
+const showReviewComments = ref(false);
+const reviewComments = ref<DiffReviewComment[]>([]);
+const reviewPrefillNonce = ref(0);
+const reviewPrefillSide = ref<'left' | 'right'>('right');
+const reviewPrefillLineNo = ref<number | null>(null);
+
+const reviewCommentsStorageKey = computed<string>(() => {
+  const lp = (scopedCompareBackup.value?.leftPath ?? leftPathInput.value).trim() || leftLabel.value.trim();
+  const rp = (scopedCompareBackup.value?.rightPath ?? rightPathInput.value).trim() || rightLabel.value.trim();
+  return lp || rp ? `cleardiff.reviewComments.v1::${lp}::${rp}` : 'cleardiff.reviewComments.v1::scratch';
+});
+
+const openReviewCommentCount = computed<number>(
+  () => reviewComments.value.filter((c) => c.status !== 'resolved').length,
+);
+
+function loadReviewCommentsForCurrentPair() {
+  try {
+    const raw = window.localStorage.getItem(reviewCommentsStorageKey.value);
+    if (!raw) {
+      reviewComments.value = [];
+      return;
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      reviewComments.value = [];
+      return;
+    }
+    reviewComments.value = parsed
+      .filter(
+        (item): item is DiffReviewComment =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          typeof item.body === 'string' &&
+          typeof item.lineNo === 'number',
+      )
+      .map((item) => ({
+        id: item.id,
+        side: item.side === 'left' ? 'left' : 'right',
+        lineNo: Math.max(1, Math.round(item.lineNo)),
+        author: typeof item.author === 'string' && item.author.trim() ? item.author : 'Reviewer',
+        body: item.body,
+        status: item.status === 'resolved' ? 'resolved' : 'open',
+        createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+      }));
+  } catch {
+    reviewComments.value = [];
+  }
+}
+
+function persistReviewComments() {
+  try {
+    if (reviewComments.value.length === 0) {
+      window.localStorage.removeItem(reviewCommentsStorageKey.value);
+    } else {
+      window.localStorage.setItem(reviewCommentsStorageKey.value, JSON.stringify(reviewComments.value));
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
+
+watch(reviewCommentsStorageKey, () => {
+  loadReviewCommentsForCurrentPair();
+}, { immediate: true });
+
+function handleAddReviewComment(payload: {
+  side: 'left' | 'right';
+  lineNo: number;
+  author: string;
+  body: string;
+}) {
+  const comment: DiffReviewComment = {
+    id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    side: payload.side,
+    lineNo: payload.lineNo,
+    author: payload.author,
+    body: payload.body,
+    status: 'open',
+    createdAt: new Date().toISOString(),
+  };
+  reviewComments.value = [comment, ...reviewComments.value];
+  persistReviewComments();
+}
+
+function handleToggleReviewCommentStatus(id: string) {
+  reviewComments.value = reviewComments.value.map((c) =>
+    c.id === id ? { ...c, status: c.status === 'resolved' ? 'open' : 'resolved' } : c,
+  );
+  persistReviewComments();
+}
+
+function handleDeleteReviewComment(id: string) {
+  reviewComments.value = reviewComments.value.filter((c) => c.id !== id);
+  persistReviewComments();
+}
+
+function handleJumpReviewComment(side: 'left' | 'right', lineNo: number) {
+  showPdfVisual.value = false;
+  showOfficeVisual.value = false;
+  showMarkdownPreview.value = false;
+  editRawMode.value = false;
+  void nextTick(() => {
+    jumpToLineForSide(side, lineNo);
+  });
+}
+
+function openReviewCommentForRow(row: ExtendedDiffRow) {
+  const side: 'left' | 'right' = row.rightLineNo != null ? 'right' : 'left';
+  reviewPrefillSide.value = side;
+  reviewPrefillLineNo.value = side === 'right' ? (row.rightLineNo ?? 1) : (row.leftLineNo ?? 1);
+  reviewPrefillNonce.value++;
+  showReviewComments.value = true;
+}
+
+// ---------- Large-Text (>64 MB) Streaming Replace Popover State ----------
+const largeReplaceSide = ref<'left' | 'right'>('left');
+const largeReplaceQuery = ref('');
+const largeReplaceReplacement = ref('');
+const largeReplaceCaseSensitive = ref(false);
+const largeReplaceIsRegex = ref(false);
+const largeReplaceCreateBak = ref(true);
+const largeReplaceRunning = ref(false);
+
+async function runLargeTextReplace() {
+  const side = largeReplaceSide.value;
+  if (!guardWritable(side) || largeReplaceRunning.value) return;
+  const query = largeReplaceQuery.value;
+  const targetPath = (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
+  if (!query || !targetPath) return;
+  if (largeReplaceIsRegex.value) {
+    if (isPotentiallyUnsafeRegex(query)) {
+      emit('notify', t('findInvalidRegex'), 'error');
+      return;
+    }
+    try {
+      new RegExp(query);
+    } catch {
+      emit('notify', t('findInvalidRegex'), 'error');
+      return;
+    }
+  }
+  largeReplaceRunning.value = true;
+  try {
+    const report = await replaceInLargeText(
+      targetPath,
+      query,
+      largeReplaceReplacement.value,
+      largeReplaceCaseSensitive.value,
+      largeReplaceIsRegex.value,
+      null,
+      largeReplaceCreateBak.value,
+    );
+    activePopover.value = null;
+    await loadLargeChunkWindow(chunkWindowIndex.value, true);
+    const bakNote = report.backupPath ? ` (${tr('已备份', 'Backup')}: ${basename(report.backupPath)})` : '';
+    emit(
+      'notify',
+      `${tr('大文件流式批量替换完成', 'Large-file streaming replace completed')}: ${report.replacementsMade} ${tr('处替换', 'replacements')}, ${report.linesModified} ${tr('行变更', 'lines modified')}${bakNote}`,
+      report.replacementsMade > 0 ? 'success' : 'info',
+    );
+  } catch (err) {
+    emit('notify', localizeDisplayText(err instanceof Error ? err.message : String(err)), 'error');
+  } finally {
+    largeReplaceRunning.value = false;
+  }
+}
+
+// ---------- Enterprise Policy, Rich Office Format, Visual PDF/Office & Local OCR ----------
 const OFFICE_DOC_FORMATS = new Set(['docx', 'pptx', 'doc', 'ppt', 'odt', 'odp']);
+const OFFICE_VISUAL_DOC_FORMATS = new Set([
+  'docx',
+  'doc',
+  'pptx',
+  'ppt',
+  'ofd',
+  'epub',
+  'odt',
+  'odp',
+  'rtf',
+]);
 const IMAGE_OCR_EXT_RE = /\.(png|jpe?g|webp|bmp|tiff?|gif)$/i;
 
 const loadedEnterprisePolicy = ref<EffectivePolicyDto | null>(null);
@@ -543,6 +1041,13 @@ const rightPdfPassword = ref('');
 const leftArchivePassword = ref('');
 const rightArchivePassword = ref('');
 const showPdfVisual = ref(false);
+const showOfficeVisual = ref(false);
+const officeVisualPageIndex = ref(0);
+const officeVisualOverlay = ref(false);
+const officeVisualLoading = ref(false);
+const officeVisualError = ref<string | null>(null);
+const officeVisualResult = shallowRef<OfficeVisualPageCompare | null>(null);
+let officeVisualSeq = 0;
 const showMarkdownPreview = ref(false);
 const dedupeCaseInsensitive = ref(false);
 const ocrRunning = ref(false);
@@ -564,6 +1069,7 @@ function toggleMarkdownPreview() {
   if (showMarkdownPreview.value) {
     editRawMode.value = false;
     showPdfVisual.value = false;
+    showOfficeVisual.value = false;
     activePopover.value = null;
   }
 }
@@ -578,6 +1084,11 @@ function handleMarkdownJumpLine(side: 'left' | 'right', lineNo: number) {
 function isOfficeDocSide(path: string, sourceFmt: string): boolean {
   const kind = documentKindFromPath(path.trim()) || sourceFmt;
   return Boolean(kind && OFFICE_DOC_FORMATS.has(kind));
+}
+
+function isOfficeVisualSide(path: string, sourceFmt: string): boolean {
+  const kind = documentKindFromPath(path.trim()) || sourceFmt;
+  return Boolean(kind && OFFICE_VISUAL_DOC_FORMATS.has(kind));
 }
 
 function isPdfSide(path: string, sourceFmt: string): boolean {
@@ -595,6 +1106,18 @@ const hasOfficeDoc = computed<boolean>(
     isOfficeDocSide(rightPathInput.value, rightSourceFormat.value),
 );
 
+const hasOfficeVisualDoc = computed<boolean>(
+  () =>
+    isOfficeVisualSide(leftPathInput.value, leftSourceFormat.value) ||
+    isOfficeVisualSide(rightPathInput.value, rightSourceFormat.value),
+);
+
+const officeVisualTotalPages = computed<number>(() => {
+  const r = officeVisualResult.value;
+  if (!r) return 1;
+  return Math.max(1, r.leftTotalPages, r.rightTotalPages);
+});
+
 const hasPdfDoc = computed<boolean>(
   () =>
     isPdfSide(leftPathInput.value, leftSourceFormat.value) ||
@@ -610,6 +1133,64 @@ const hasOcrEligibleDoc = computed<boolean>(
 watch(hasPdfDoc, (isPdf) => {
   if (!isPdf && showPdfVisual.value) {
     showPdfVisual.value = false;
+  }
+});
+
+watch(hasOfficeVisualDoc, (eligible) => {
+  if (!eligible && showOfficeVisual.value) {
+    showOfficeVisual.value = false;
+  }
+});
+
+async function loadOfficeVisualPage(targetIndex = officeVisualPageIndex.value) {
+  const seq = ++officeVisualSeq;
+  const lp = leftPathInput.value.trim();
+  const rp = rightPathInput.value.trim();
+  if (!lp && !rp) {
+    officeVisualResult.value = null;
+    officeVisualError.value = tr('请先选择待对比的文档文件', 'Select document files to preview');
+    return;
+  }
+  const safePage = Math.max(0, targetIndex);
+  officeVisualPageIndex.value = safePage;
+  officeVisualLoading.value = true;
+  officeVisualError.value = null;
+  try {
+    const res = await compareOfficePagesVisual(lp || rp, rp || lp, safePage);
+    if (seq !== officeVisualSeq) return;
+    officeVisualResult.value = res;
+    officeVisualPageIndex.value = res.pageIndex;
+  } catch (err) {
+    if (seq !== officeVisualSeq) return;
+    officeVisualResult.value = null;
+    officeVisualError.value = localizeDisplayText(err instanceof Error ? err.message : String(err));
+  } finally {
+    if (seq === officeVisualSeq) officeVisualLoading.value = false;
+  }
+}
+
+function toggleOfficeVisual() {
+  if (!hasOfficeVisualDoc.value) return;
+  showOfficeVisual.value = !showOfficeVisual.value;
+  if (showOfficeVisual.value) {
+    editRawMode.value = false;
+    showPdfVisual.value = false;
+    showMarkdownPreview.value = false;
+    activePopover.value = null;
+    void loadOfficeVisualPage(0);
+  }
+}
+
+function stepOfficeVisualPage(delta: -1 | 1) {
+  const next = Math.max(0, Math.min(officeVisualTotalPages.value - 1, officeVisualPageIndex.value + delta));
+  if (next !== officeVisualPageIndex.value) {
+    void loadOfficeVisualPage(next);
+  }
+}
+
+watch([leftPathInput, rightPathInput], () => {
+  if (showOfficeVisual.value && hasOfficeVisualDoc.value) {
+    void loadOfficeVisualPage(0);
   }
 });
 
@@ -633,6 +1214,7 @@ function togglePdfVisual() {
   showPdfVisual.value = !showPdfVisual.value;
   if (showPdfVisual.value) {
     editRawMode.value = false;
+    showOfficeVisual.value = false;
     showMarkdownPreview.value = false;
     activePopover.value = null;
   }
@@ -653,6 +1235,7 @@ async function handleOcrTextApplied(payload: {
     rightDirty.value = false;
   }
   showPdfVisual.value = false;
+  showOfficeVisual.value = false;
   await computeDiff();
   emit(
     'notify',
@@ -705,6 +1288,7 @@ async function runLocalOcr() {
         }
       }
       showPdfVisual.value = false;
+      showOfficeVisual.value = false;
       await computeDiff();
       emit('notify', t('text.docAdv.ocrSuccess', { pages: totalPages, ms: totalMs }), 'success');
     }
@@ -755,6 +1339,7 @@ function toggleSemanticOutline() {
   showSemanticOutline.value = !showSemanticOutline.value;
   if (showSemanticOutline.value) {
     showPdfVisual.value = false;
+    showOfficeVisual.value = false;
     showMarkdownPreview.value = false;
     void refreshSemanticOutline();
   }
@@ -763,6 +1348,7 @@ function toggleSemanticOutline() {
 function jumpToSemanticEntry(entry: SemanticDiffEntry) {
   activeSemanticEntryId.value = entry.id;
   showPdfVisual.value = false;
+  showOfficeVisual.value = false;
   editRawMode.value = false;
   const rows = diffResult.value?.rows ?? [];
   if (rows.length === 0) return;
@@ -2714,10 +3300,21 @@ watch([leftPathInput, rightPathInput], () => {
   }
 });
 
+const TEXT_AND_DOC_PICKER_EXTENSIONS = [
+  'txt', 'md', 'markdown', 'log', 'csv', 'tsv', 'json', 'jsonc', 'json5', 'yaml', 'yml', 'toml',
+  'ini', 'conf', 'cfg', 'env', 'properties', 'xml', 'html', 'htm', 'css', 'scss', 'less', 'svg',
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'vue', 'svelte', 'py', 'rs', 'go', 'java',
+  'kt', 'kts', 'swift', 'dart', 'php', 'rb', 'lua', 'cs', 'c', 'cpp', 'cc', 'h', 'hpp', 'sql',
+  'sh', 'bash', 'ps1', 'bat', 'cmd', 'tf', 'tfvars', 'hcl', 'proto', 'graphql', 'gql', 'patch',
+  'diff', 'docx', 'doc', 'pptx', 'ppt', 'odt', 'odp', 'rtf', 'pdf', 'ofd', 'epub',
+];
+
 async function browseSide(side: 'left' | 'right') {
   if (!(await confirmDiscardSideDirty(side))) return;
   const picked = await pickFile(
     side === 'left' ? tr('选择左侧文件', 'Select Left File') : tr('选择右侧文件', 'Select Right File'),
+    tr('文本、代码与文档 (含 OFD/EPUB)', 'Text, Code & Documents (incl. OFD/EPUB)'),
+    TEXT_AND_DOC_PICKER_EXTENSIONS,
   );
   if (!picked) return;
   if (side === 'left') {
@@ -2825,7 +3422,9 @@ function clearBoth() {
   leftArchivePassword.value = '';
   rightArchivePassword.value = '';
   showPdfVisual.value = false;
+  showOfficeVisual.value = false;
   showMarkdownPreview.value = false;
+  scopedCompareBackup.value = null;
   leftDirty.value = false;
   rightDirty.value = false;
   textBookmarks.clearBookmarks();
@@ -3586,6 +4185,7 @@ const showHScrollBar = computed<boolean>(
     !editRawMode.value &&
     !showMarkdownPreview.value &&
     !(showPdfVisual.value && hasPdfDoc.value) &&
+    !(showOfficeVisual.value && hasOfficeVisualDoc.value) &&
     hScrollOverflowPx.value > 0,
 );
 
@@ -4452,7 +5052,7 @@ watch([debouncedFindQuery, findCaseSensitive, findWholeWord, findRegex], () => {
   let idx = list.findIndex((m) => m.rowIndex >= activeRowIndex.value);
   if (idx < 0) idx = 0;
   activeMatchIndex.value = idx;
-  if (showFind.value && document.activeElement !== replaceInputRef.value) {
+  if (showFind.value && !findBarRef.value?.isReplaceInputFocused()) {
     jumpToRow(list[idx].rowIndex);
   }
 });
@@ -4756,12 +5356,10 @@ function onMinimapClick(ev: MouseEvent) {
 function openFindBar(focusReplace = false) {
   showFind.value = true;
   void nextTick(() => {
-    if (focusReplace && findQuery.value.length > 0 && replaceInputRef.value) {
-      replaceInputRef.value.focus();
-      replaceInputRef.value.select();
+    if (focusReplace) {
+      findBarRef.value?.focusReplace();
     } else {
-      findInputRef.value?.focus();
-      findInputRef.value?.select();
+      findBarRef.value?.focusFind();
     }
   });
 }
@@ -5002,14 +5600,26 @@ async function doExportHtml() {
     const leftDisplay = leftPathInput.value || leftLabel.value || 'Left';
     const rightDisplay = rightPathInput.value || rightLabel.value || 'Right';
     const title = `${basename(leftDisplay) || leftDisplay} vs ${basename(rightDisplay) || rightDisplay}`;
-    const html = await exportTextDiffHtml(
-      title,
-      leftDisplay,
-      rightDisplay,
-      leftText.value,
-      rightText.value,
-      buildEffectiveDiffOptions(),
-    );
+    const comments = reviewComments.value;
+    const html =
+      comments.length > 0
+        ? await exportTextDiffHtmlWithComments(
+            leftDisplay,
+            rightDisplay,
+            leftText.value,
+            rightText.value,
+            buildEffectiveDiffOptions(),
+            comments,
+            localeTag(),
+          )
+        : await exportTextDiffHtml(
+            title,
+            leftDisplay,
+            rightDisplay,
+            leftText.value,
+            rightText.value,
+            buildEffectiveDiffOptions(),
+          );
     const saved = await saveExportReport(`text-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
     if (saved) emit('notify', t('msg.text.exportedHtml', { path: saved }), 'success');
   } catch (err) {
@@ -5023,14 +5633,26 @@ async function doExportRedlineHtml() {
     const rightDisplay = rightPathInput.value || rightLabel.value || tr('右侧文档', 'Right Document');
     const leftTitle = basename(leftDisplay) || leftDisplay;
     const rightTitle = basename(rightDisplay) || rightDisplay;
-    const html = await exportDocumentRedlineHtml(
-      leftTitle,
-      rightTitle,
-      leftText.value,
-      rightText.value,
-      buildEffectiveDiffOptions(),
-      localeTag(),
-    );
+    const comments = reviewComments.value;
+    const html =
+      comments.length > 0
+        ? await exportDocumentRedlineHtmlWithComments(
+            leftTitle,
+            rightTitle,
+            leftText.value,
+            rightText.value,
+            buildEffectiveDiffOptions(),
+            comments,
+            localeTag(),
+          )
+        : await exportDocumentRedlineHtml(
+            leftTitle,
+            rightTitle,
+            leftText.value,
+            rightText.value,
+            buildEffectiveDiffOptions(),
+            localeTag(),
+          );
     const saved = await saveExportReport(
       `redline-report-${Date.now()}.html`,
       html,
@@ -5044,6 +5666,46 @@ async function doExportRedlineHtml() {
         'success',
       );
     }
+  } catch (err) {
+    emit('notify', localizeDisplayText(err instanceof Error ? err.message : String(err)), 'error');
+  }
+}
+
+async function doExportDocxRedline() {
+  try {
+    const leftDisplay = leftPathInput.value || leftLabel.value || tr('左侧文档', 'Left Document');
+    const rightDisplay = rightPathInput.value || rightLabel.value || tr('右侧文档', 'Right Document');
+    const leftTitle = basename(leftDisplay) || leftDisplay;
+    const rightTitle = basename(rightDisplay) || rightDisplay;
+    const title = `${leftTitle} vs ${rightTitle}`;
+    const outPath = await saveFileDialog(
+      tr('导出 Word 修订文档 (.docx)', 'Export Word Redline (.docx)'),
+      `redline-${Date.now()}.docx`,
+      'Word Document',
+      ['docx'],
+    );
+    if (!outPath) return;
+    let author = 'ClearDiff';
+    try {
+      const savedAuthor = window.localStorage.getItem('cleardiff.reviewAuthor.v1');
+      if (savedAuthor && savedAuthor.trim()) author = savedAuthor.trim();
+    } catch {
+      // ignore storage errors
+    }
+    const revCount = await exportDocxRedline(
+      outPath,
+      title,
+      author,
+      leftText.value,
+      rightText.value,
+      buildEffectiveDiffOptions(),
+      reviewComments.value,
+    );
+    emit(
+      'notify',
+      `${tr('已导出 Word 修订文档 (.docx)', 'Exported Word Redline (.docx)')}: ${basename(outPath)} (${revCount})`,
+      'success',
+    );
   } catch (err) {
     emit('notify', localizeDisplayText(err instanceof Error ? err.message : String(err)), 'error');
   }
@@ -5272,6 +5934,8 @@ function handleDocumentClick(ev: MouseEvent) {
     multicursor: multiCursorMenuRef.value,
     replacements: replacementsMenuRef.value,
     export: exportMenuRef.value,
+    selfRange: selfRangeMenuRef.value,
+    largeReplace: largeReplaceMenuRef.value,
   };
   const activeContainer = containerMap[activePopover.value];
   if (activeContainer && target && !activeContainer.contains(target)) {
@@ -5289,11 +5953,13 @@ watch(activePopover, (kind) => {
     multicursor: multiCursorMenuRef.value,
     replacements: replacementsMenuRef.value,
     export: exportMenuRef.value,
+    selfRange: selfRangeMenuRef.value,
+    largeReplace: largeReplaceMenuRef.value,
   };
   void nextTick(() => {
     const container = containerMap[kind];
     const panel = container?.querySelector<HTMLElement>(
-      '.pro-popover, .format-menu, [role="region"], [role="menu"]',
+      '.pro-popover, .format-popover, .format-menu, [role="region"], [role="menu"]',
     );
     clampPopoverToViewport(panel ?? null);
   });
@@ -5602,6 +6268,20 @@ onBeforeUnmount(() => {
           {{ t('text.docAdv.pdfVisual') }}
         </button>
 
+        <!-- Contextual Office / OFD / EPUB Visual Page Diff Toggle -->
+        <button
+          v-if="hasOfficeVisualDoc"
+          type="button"
+          class="btn sm"
+          :class="{ active: showOfficeVisual }"
+          :aria-pressed="showOfficeVisual"
+          data-testid="btn-office-visual-diff"
+          :title="tr('逐页视觉渲染对比 Word / PowerPoint / OFD / EPUB / ODT / RTF 文档版式差异', 'Side-by-side visual page rendering comparison for Office, OFD & EPUB documents')"
+          @click="toggleOfficeVisual"
+        >
+          {{ tr('文档版式视觉对比', 'Visual Page Diff') }}
+        </button>
+
         <!-- Side-by-Side Markdown Rendered Diff Preview Toggle -->
         <button
           type="button"
@@ -5658,7 +6338,7 @@ onBeforeUnmount(() => {
         v-if="!isSingleFileMode"
         class="btn sm"
         :class="{ active: editRawMode }"
-        @click="editRawMode = !editRawMode; if (editRawMode) showMarkdownPreview = false"
+        @click="editRawMode = !editRawMode; if (editRawMode) { showMarkdownPreview = false; showOfficeVisual = false; }"
       >
         <Icon name="edit" :size="13" /> {{ editRawMode ? tr('退出双栏源码编辑', 'Exit Raw Edit') : tr('直接编辑文本', 'Raw Edit') }}
       </button>
@@ -6061,6 +6741,136 @@ onBeforeUnmount(() => {
           <Icon name="textMerge" :size="13" /> {{ tr('双路合并输出', '2-Way Merge Output') }}
         </button>
 
+        <!-- Compare Selection vs Clipboard -->
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-compare-sel-clipboard"
+          :title="tr('将当前选中行或当前差异块与剪贴板内容即时对比', 'Compare selected lines or current hunk with clipboard text')"
+          @click="compareSelectionWithClipboard()"
+        >
+          <Icon name="clipboard" :size="13" /> {{ tr('选区与剪贴板对比', 'Selection vs Clipboard') }}
+        </button>
+
+        <!-- Compare Two Ranges Within Same File Popover -->
+        <div ref="selfRangeMenuRef" class="pro-dropdown">
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ active: activePopover === 'selfRange' || scopedCompareBackup?.mode === 'selfRange' }"
+            :aria-expanded="activePopover === 'selfRange'"
+            data-testid="btn-self-range-compare"
+            :title="tr('在同一个文件内选取两段行号范围进行自对比', 'Compare two line ranges within the same file')"
+            @click.stop="activePopover === 'selfRange' ? (activePopover = null) : openSelfRangePopover()"
+          >
+            {{ tr('同文件范围对比', 'Compare Two Ranges') }}
+          </button>
+          <div
+            v-if="activePopover === 'selfRange'"
+            class="pro-popover align-right"
+            data-testid="self-range-popover"
+            role="region"
+            :aria-label="tr('同文件两段范围自对比', 'Compare Two Ranges in File')"
+            @click.stop
+          >
+            <div class="pro-popover-head">
+              <span class="pro-popover-title">{{ tr('同文件两段范围自对比', 'Compare Two Ranges in File') }}</span>
+              <button
+                type="button"
+                class="btn ghost sm pro-icon-close"
+                :aria-label="t('close')"
+                @click="activePopover = null"
+              >
+                <Icon name="close" :size="12" />
+              </button>
+            </div>
+            <div class="pro-popover-form">
+              <label class="pro-field-row">
+                <span class="pro-field-label">{{ tr('来源侧', 'Side') }}</span>
+                <select
+                  v-model="selfRangeSide"
+                  class="select pro-field-input"
+                  data-testid="select-self-range-side"
+                >
+                  <option value="left">{{ t('leftSide') }}</option>
+                  <option value="right">{{ t('rightSide') }}</option>
+                </select>
+              </label>
+              <div class="sr-range-row">
+                <span class="sr-range-lbl">{{ tr('范围 A', 'Range A') }}</span>
+                <input
+                  v-model="selfRangeAStart"
+                  type="number"
+                  min="1"
+                  :max="selfRangeLineTotal"
+                  class="input mono sr-num-in"
+                  data-testid="input-self-range-a-start"
+                  :aria-label="tr('范围 A 起始行', 'Range A start line')"
+                />
+                <span>..</span>
+                <input
+                  v-model="selfRangeAEnd"
+                  type="number"
+                  min="1"
+                  :max="selfRangeLineTotal"
+                  class="input mono sr-num-in"
+                  data-testid="input-self-range-a-end"
+                  :aria-label="tr('范围 A 结束行', 'Range A end line')"
+                />
+              </div>
+              <div class="sr-range-row">
+                <span class="sr-range-lbl">{{ tr('范围 B', 'Range B') }}</span>
+                <input
+                  v-model="selfRangeBStart"
+                  type="number"
+                  min="1"
+                  :max="selfRangeLineTotal"
+                  class="input mono sr-num-in"
+                  data-testid="input-self-range-b-start"
+                  :aria-label="tr('范围 B 起始行', 'Range B start line')"
+                />
+                <span>..</span>
+                <input
+                  v-model="selfRangeBEnd"
+                  type="number"
+                  min="1"
+                  :max="selfRangeLineTotal"
+                  class="input mono sr-num-in"
+                  data-testid="input-self-range-b-end"
+                  :aria-label="tr('范围 B 结束行', 'Range B end line')"
+                />
+              </div>
+              <div class="pro-mc-footer">
+                <span class="sr-total-hint mono">1..{{ selfRangeLineTotal }}</span>
+                <button
+                  type="button"
+                  class="btn sm primary"
+                  data-testid="btn-run-self-range-compare"
+                  @click="runSelfRangeCompare"
+                >
+                  {{ tr('开始对比', 'Compare') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline Diff Review Comments Drawer Toggle -->
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showReviewComments }"
+          :aria-pressed="showReviewComments"
+          data-testid="btn-review-comments"
+          :title="tr('打开行内评审批注抽屉，按文件对自动保存并在导出报告与 Word 修订中嵌入', 'Toggle inline review comments drawer (persisted per file pair and embedded in exports)')"
+          @click="showReviewComments = !showReviewComments"
+        >
+          {{ tr('评审批注', 'Review Comments') }}
+          <span v-if="reviewComments.length > 0" class="fold-count-pill">
+            {{ openReviewCommentCount > 0 ? openReviewCommentCount : reviewComments.length }}
+          </span>
+        </button>
+
         <!-- B7 Session Manual Ignore Selected Lines + Clear Badge -->
         <button
           type="button"
@@ -6200,6 +7010,15 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="pro-popover-item"
+            data-testid="btn-export-docx-redline"
+            :title="tr('导出带原生修订追踪与审阅批注的 Word (.docx) 修订文档', 'Export native Word (.docx) track-changes redline document with review comments')"
+            @click="activePopover = null; doExportDocxRedline()"
+          >
+            {{ tr('导出 Word 修订文档 (.docx)', 'Export Word Redline (.docx)') }}
+          </button>
+          <button
+            type="button"
+            class="pro-popover-item"
             :title="t('printDiffTitle')"
             @click="activePopover = null; printDiffView()"
           >
@@ -6237,93 +7056,28 @@ onBeforeUnmount(() => {
       @notify="(m, lv) => emit('notify', m, lv)"
     />
 
-    <!-- Find & Replace Bar -->
-    <div v-if="showFind" class="rules-bar">
-      <input
-        ref="findInputRef"
-        v-model="findQuery"
-        class="input"
-        style="width: 196px"
-        :placeholder="tr('查找文本 (Enter 下一个 / Shift+Enter 上一个)...', 'Find text (Enter next / Shift+Enter prev)...')"
-        @keydown.enter.prevent="findStep($event.shiftKey ? -1 : 1)"
-      />
-      <button
-        class="btn sm"
-        :class="{ active: findCaseSensitive }"
-        :title="tr('区分大小写', 'Match Case')"
-        @click="findCaseSensitive = !findCaseSensitive"
-      >
-        Aa
-      </button>
-      <button
-        class="btn sm mono"
-        :class="{ active: findWholeWord }"
-        :title="t('findWholeWord')"
-        @click="findWholeWord = !findWholeWord"
-      >
-        \b
-      </button>
-      <button
-        class="btn sm mono"
-        :class="{ active: findRegex }"
-        :title="t('findRegex')"
-        @click="findRegex = !findRegex"
-      >
-        .*
-      </button>
-      <span
-        v-if="debouncedFindQuery"
-        class="stat-pill"
-        :class="!findRegexError && totalMatchCount > 0 ? 'amber' : 'red'"
-        :title="findRegexError || t('msg.text.acrossRows', { count: matchedRowSet.size })"
-      >
-        {{ findMatchCounterText }}
-      </span>
-      <button class="btn sm" @click="findStep(-1)" :title="tr('查找上一个 (Shift+Enter / Shift+F3)', 'Previous match (Shift+Enter / Shift+F3)')">
-        {{ tr('上一个', 'Prev') }}
-      </button>
-      <button class="btn sm" @click="findStep(1)" :title="tr('查找下一个 (Enter / F3)', 'Next match (Enter / F3)')">
-        {{ tr('下一个', 'Next') }}
-      </button>
-      <input
-        ref="replaceInputRef"
-        v-model="replaceQuery"
-        class="input"
-        style="width: 155px"
-        :placeholder="tr('替换为...', 'Replace with...')"
-        @keydown.enter.prevent="replaceCurrentMatch(true)"
-      />
-      <select
-        v-if="!isSingleFileMode"
-        v-model="replaceTargetSide"
-        class="select"
-        style="width: 72px"
-        :aria-label="t('replaceSideLabel')"
-        :title="t('replaceSideLabel')"
-      >
-        <option value="left">{{ t('leftSide') }}</option>
-        <option value="right">{{ t('rightSide') }}</option>
-      </select>
-      <button class="btn sm" :disabled="computing || !!findRegexError || totalMatchCount === 0" @click="replaceCurrentMatch(false)">
-        {{ t('replaceOne') }}
-      </button>
-      <button class="btn sm" :disabled="computing || !!findRegexError || totalMatchCount === 0" @click="replaceCurrentMatch(true)">
-        {{ t('replaceAndNext') }}
-      </button>
-      <button class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('left')">
-        {{ isSingleFileMode ? tr('全部替换', 'Replace All') : tr('全部替换(左)', 'Replace All (L)') }}
-      </button>
-      <button v-if="!isSingleFileMode" class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('right')">{{ tr('全部替换(右)', 'Replace All (R)') }}</button>
-      <button
-        class="btn ghost sm"
-        style="margin-left: auto"
-        :title="tr('关闭查找栏 (Esc)', 'Close Find (Esc)')"
-        :aria-label="tr('关闭查找栏', 'Close Find')"
-        @click="showFind = false"
-      >
-        <Icon name="close" :size="13" />
-      </button>
-    </div>
+    <!-- Find & Replace Bar (Modularized Child Component) -->
+    <TextFindReplaceBar
+      v-if="showFind"
+      ref="findBarRef"
+      v-model:find-query="findQuery"
+      v-model:replace-query="replaceQuery"
+      v-model:replace-target-side="replaceTargetSide"
+      v-model:find-case-sensitive="findCaseSensitive"
+      v-model:find-whole-word="findWholeWord"
+      v-model:find-regex="findRegex"
+      :debounced-find-query="debouncedFindQuery"
+      :find-regex-error="findRegexError"
+      :total-match-count="totalMatchCount"
+      :matched-row-count="matchedRowSet.size"
+      :find-match-counter-text="findMatchCounterText"
+      :computing="computing"
+      :is-single-file-mode="isSingleFileMode"
+      @find-step="findStep"
+      @replace-current="replaceCurrentMatch"
+      @replace-all="replaceAll"
+      @close="showFind = false"
+    />
 
     <!-- Go to Line Bar (Ctrl+G) -->
     <div v-if="showGoto" class="rules-bar">
@@ -6507,6 +7261,24 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Scoped Compare Banner (Selection vs Clipboard / Same-File Range Compare) -->
+    <div
+      v-if="scopedCompareBackup"
+      class="scoped-compare-banner"
+      data-testid="scoped-compare-banner"
+      role="status"
+    >
+      <span class="scoped-banner-text">{{ scopedCompareBackup.bannerLabel }}</span>
+      <button
+        type="button"
+        class="btn sm primary"
+        data-testid="btn-restore-full-file"
+        @click="restoreFullFileFromScopedCompare"
+      >
+        {{ tr('返回原文件', 'Restore Full File') }}
+      </button>
+    </div>
+
     <!-- Large-File (>64 MB) Streaming Chunk Navigation & Write-Back Bar (A3) -->
     <div v-if="chunkModeActive && !isSingleFileMode" class="td-chunk-bar">
       <div class="td-chunk-meta">
@@ -6581,6 +7353,88 @@ onBeforeUnmount(() => {
         >
           <Icon name="search" :size="12" /> {{ t('text.adv.largeSearch') }}
         </button>
+        <div ref="largeReplaceMenuRef" class="pro-dropdown">
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ active: activePopover === 'largeReplace' }"
+            :aria-expanded="activePopover === 'largeReplace'"
+            data-testid="btn-large-replace"
+            @click.stop="togglePopover('largeReplace')"
+          >
+            {{ tr('流式批量替换', 'Streaming Replace') }}
+          </button>
+          <div
+            v-if="activePopover === 'largeReplace'"
+            class="pro-popover align-right"
+            data-testid="large-replace-popover"
+            role="region"
+            :aria-label="tr('大文件流式批量替换', 'Large-File Streaming Replace')"
+            @click.stop
+          >
+            <div class="pro-popover-head">
+              <span class="pro-popover-title">{{ tr('流式批量替换', 'Streaming Replace') }}</span>
+              <button
+                type="button"
+                class="btn ghost sm pro-icon-close"
+                :aria-label="t('close')"
+                @click="activePopover = null"
+              >
+                <Icon name="close" :size="12" />
+              </button>
+            </div>
+            <div class="pro-popover-form">
+              <label class="pro-field-row">
+                <span class="pro-field-label">{{ t('replaceSideLabel') }}</span>
+                <select
+                  v-model="largeReplaceSide"
+                  class="select pro-field-input"
+                  data-testid="select-large-replace-side"
+                >
+                  <option value="left">{{ t('leftSide') }}</option>
+                  <option value="right">{{ t('rightSide') }}</option>
+                </select>
+              </label>
+              <input
+                v-model="largeReplaceQuery"
+                class="input mono"
+                data-testid="input-large-replace-query"
+                :placeholder="tr('查找文本或正则...', 'Find text or regex...')"
+                :aria-label="t('find')"
+              />
+              <input
+                v-model="largeReplaceReplacement"
+                class="input mono"
+                data-testid="input-large-replace-replacement"
+                :placeholder="tr('替换为...', 'Replace with...')"
+                :aria-label="t('replace')"
+              />
+              <div class="lr-check-row">
+                <label class="rule-check">
+                  <input v-model="largeReplaceCaseSensitive" type="checkbox" data-testid="chk-large-replace-case" />
+                  Aa
+                </label>
+                <label class="rule-check">
+                  <input v-model="largeReplaceIsRegex" type="checkbox" data-testid="chk-large-replace-regex" />
+                  {{ t('text.adv.isRegex') }}
+                </label>
+                <label class="rule-check">
+                  <input v-model="largeReplaceCreateBak" type="checkbox" data-testid="chk-large-replace-bak" />
+                  .bak
+                </label>
+              </div>
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-large-replace-run"
+                :disabled="largeReplaceRunning || !largeReplaceQuery"
+                @click="runLargeTextReplace"
+              >
+                {{ largeReplaceRunning ? tr('正在流式替换...', 'Replacing...') : tr('执行流式替换', 'Run Streaming Replace') }}
+              </button>
+            </div>
+          </div>
+        </div>
         <button
           type="button"
           class="btn sm"
@@ -6748,6 +7602,147 @@ onBeforeUnmount(() => {
       @close="showPdfVisual = false"
       @ocr-text="handleOcrTextApplied"
     />
+
+    <!-- Visual Office / OFD / EPUB Page Diff Pane -->
+    <div
+      v-else-if="showOfficeVisual && hasOfficeVisualDoc"
+      class="ov-pane"
+      data-testid="office-visual-pane"
+      role="region"
+      :aria-label="tr('文档版式视觉对比', 'Visual Page Diff')"
+    >
+      <div class="ov-toolbar">
+        <span class="ov-title">{{ tr('文档版式视觉对比', 'Visual Page Diff') }}</span>
+        <div class="ov-nav">
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-office-visual-prev"
+            :disabled="officeVisualLoading || officeVisualPageIndex <= 0"
+            @click="stepOfficeVisualPage(-1)"
+          >
+            {{ tr('上一页', 'Prev Page') }}
+          </button>
+          <span class="mono ov-page-label" data-testid="office-visual-page-label">
+            {{ officeVisualPageIndex + 1 }} / {{ officeVisualTotalPages }}
+          </span>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-office-visual-next"
+            :disabled="officeVisualLoading || officeVisualPageIndex + 1 >= officeVisualTotalPages"
+            @click="stepOfficeVisualPage(1)"
+          >
+            {{ tr('下一页', 'Next Page') }}
+          </button>
+        </div>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: officeVisualOverlay }"
+          :aria-pressed="officeVisualOverlay"
+          data-testid="btn-office-visual-overlay"
+          :disabled="!officeVisualResult?.diffOverlayDataUrl"
+          @click="officeVisualOverlay = !officeVisualOverlay"
+        >
+          {{ tr('差异叠加层', 'Diff Overlay') }}
+        </button>
+        <span
+          v-if="officeVisualResult"
+          class="stat-pill"
+          :class="officeVisualResult.visualIdentical ? 'green' : officeVisualResult.mismatchPercent > 5 ? 'red' : 'amber'"
+          data-testid="office-visual-mismatch-pill"
+        >
+          {{
+            officeVisualResult.visualIdentical
+              ? tr('0.00% 视觉一致', '0.00% Identical')
+              : `${officeVisualResult.mismatchPercent.toFixed(2)}% ${tr('差异', 'Diff')}`
+          }}
+        </span>
+        <span v-if="officeVisualResult?.renderer" class="ov-renderer-tag mono">
+          {{ officeVisualResult.renderer }}
+        </span>
+        <div style="flex: 1" />
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="officeVisualLoading"
+          @click="loadOfficeVisualPage(officeVisualPageIndex)"
+        >
+          <Icon name="refresh" :size="12" /> {{ tr('刷新', 'Refresh') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm ghost"
+          data-testid="btn-office-visual-close"
+          :aria-label="t('close')"
+          @click="showOfficeVisual = false"
+        >
+          <Icon name="close" :size="13" />
+        </button>
+      </div>
+
+      <div v-if="officeVisualLoading" class="ov-state">
+        {{ tr('正在渲染文档页面对比...', 'Rendering visual document pages...') }}
+      </div>
+      <div v-else-if="officeVisualError" class="ov-state ov-error">
+        {{ officeVisualError }}
+      </div>
+      <div v-else-if="officeVisualResult" class="ov-canvas">
+        <div v-if="officeVisualOverlay && officeVisualResult.diffOverlayDataUrl" class="ov-overlay-wrap">
+          <div class="ov-card-head">
+            <span class="side-pill out">{{ tr('差异叠加图', 'Diff Overlay') }}</span>
+            <span class="mono ov-dim">{{ officeVisualResult.width }} × {{ officeVisualResult.height }}</span>
+          </div>
+          <img
+            :src="officeVisualResult.diffOverlayDataUrl"
+            class="ov-page-img"
+            :alt="tr('文档差异叠加预览图', 'Visual page diff overlay')"
+          />
+        </div>
+        <div v-else class="ov-side-grid">
+          <div class="ov-page-card">
+            <div class="ov-card-head">
+              <span class="side-pill left">{{ t('leftSide') }}</span>
+              <span class="ov-card-name mono">{{ basename(leftPathInput) || leftLabel || t('leftSide') }}</span>
+              <span v-if="officeVisualResult.left" class="mono ov-dim">
+                {{ officeVisualResult.left.width }} × {{ officeVisualResult.left.height }}
+              </span>
+            </div>
+            <img
+              v-if="officeVisualResult.left?.dataUrl"
+              :src="officeVisualResult.left.dataUrl"
+              class="ov-page-img"
+              :alt="tr('左侧文档页面预览', 'Left document page preview')"
+            />
+            <div v-else class="ov-missing">
+              {{ tr('左侧文档无此页', 'No page on Left document') }}
+            </div>
+          </div>
+          <div class="ov-page-card">
+            <div class="ov-card-head">
+              <span class="side-pill right">{{ t('rightSide') }}</span>
+              <span class="ov-card-name mono">{{ basename(rightPathInput) || rightLabel || t('rightSide') }}</span>
+              <span v-if="officeVisualResult.right" class="mono ov-dim">
+                {{ officeVisualResult.right.width }} × {{ officeVisualResult.right.height }}
+              </span>
+            </div>
+            <img
+              v-if="officeVisualResult.right?.dataUrl"
+              :src="officeVisualResult.right.dataUrl"
+              class="ov-page-img"
+              :alt="tr('右侧文档页面预览', 'Right document page preview')"
+            />
+            <div v-else class="ov-missing">
+              {{ tr('右侧文档无此页', 'No page on Right document') }}
+            </div>
+          </div>
+        </div>
+        <div v-if="officeVisualResult.summary" class="ov-summary">
+          {{ officeVisualResult.summary }}
+        </div>
+      </div>
+    </div>
 
     <!-- Zero-XSS Side-by-Side Markdown Rendered Diff Preview -->
     <MarkdownDiffPreview
@@ -7537,6 +8532,22 @@ onBeforeUnmount(() => {
           <div>{{ t('noDiffs') }}</div>
         </div>
       </div>
+
+      <!-- Inline Diff Review Comments Drawer -->
+      <ReviewCommentsDrawer
+        v-if="showReviewComments"
+        :comments="reviewComments"
+        :active-left-line="activeRow?.leftLineNo ?? null"
+        :active-right-line="activeRow?.rightLineNo ?? null"
+        :prefill-nonce="reviewPrefillNonce"
+        :prefill-side="reviewPrefillSide"
+        :prefill-line-no="reviewPrefillLineNo"
+        @add="handleAddReviewComment"
+        @toggle-status="handleToggleReviewCommentStatus"
+        @delete="handleDeleteReviewComment"
+        @jump="handleJumpReviewComment"
+        @close="showReviewComments = false"
+      />
     </div>
 
     <!-- Synchronized Horizontal Scroll Track (when soft-wrap is off & lines are long) -->
@@ -7552,7 +8563,7 @@ onBeforeUnmount(() => {
 
     <!-- Bottom Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler (B6) -->
     <LineDetailsRuler
-      v-if="showLineDetails && activeRow && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc)"
+      v-if="showLineDetails && activeRow && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc) && !(showOfficeVisual && hasOfficeVisualDoc)"
       :active-row="activeRow"
       :show-whitespace="showWhitespaceLocal"
       :computing="computing"
@@ -7563,7 +8574,7 @@ onBeforeUnmount(() => {
 
     <!-- Bottom 2-Way Merge Output Drawer (B9) -->
     <TwoWayMergeDrawer
-      v-if="showTwoWayMerge && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc)"
+      v-if="showTwoWayMerge && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc) && !(showOfficeVisual && hasOfficeVisualDoc)"
       :left-text="leftText"
       :right-text="rightText"
       :left-path="leftPathInput"
@@ -7654,6 +8665,28 @@ onBeforeUnmount(() => {
         @click="toggleBookmarkForRow(rowCtxMenu.row, 'left'); rowCtxMenu = null"
       >
         {{ bookmarkedRows.has(rowCtxMenu.row.rowIndex) ? tr('取消行书签', 'Remove Bookmark') : tr('添加行书签 (F2)', 'Toggle Bookmark (F2)') }}
+      </button>
+      <button
+        class="td-ctx-item"
+        data-testid="ctx-add-review-comment"
+        @click="openReviewCommentForRow(rowCtxMenu.row); rowCtxMenu = null"
+      >
+        {{ tr('在此行添加评审批注', 'Add Review Comment Here') }}
+      </button>
+      <div class="td-ctx-sep" />
+      <button
+        class="td-ctx-item"
+        data-testid="ctx-compare-sel-clipboard"
+        @click="compareSelectionWithClipboard(rowCtxMenu.row); rowCtxMenu = null"
+      >
+        {{ tr('选区与剪贴板对比', 'Compare Selection vs Clipboard') }}
+      </button>
+      <button
+        class="td-ctx-item"
+        data-testid="ctx-self-range-compare"
+        @click="openSelfRangePopover(rowCtxMenu.row); rowCtxMenu = null"
+      >
+        {{ tr('同文件两段范围自对比', 'Compare Two Ranges in File') }}
       </button>
       <div class="td-ctx-sep" />
       <button
@@ -8965,5 +9998,185 @@ mark.find-hl {
 .td-urow.manually-ignored .td-ucode {
   opacity: 0.68;
   font-style: italic;
+}
+
+/* Scoped Compare Banner & Self-Range Popover */
+.scoped-compare-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-blue-bg);
+  border-bottom: 1px solid var(--accent);
+  color: var(--text-primary);
+  font-size: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.scoped-banner-text {
+  font-weight: 600;
+}
+.sr-range-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.sr-range-lbl {
+  width: 54px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.sr-num-in {
+  width: 70px;
+  height: 25px;
+  font-size: 11.5px;
+}
+.sr-total-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.lr-check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Office / OFD / EPUB Visual Page Preview Pane */
+.ov-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+.ov-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.ov-title {
+  font-size: 12.2px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.ov-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ov-page-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 48px;
+  text-align: center;
+}
+.ov-renderer-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+.ov-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.ov-error {
+  color: var(--diff-red);
+}
+.ov-canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg-surface);
+}
+.ov-side-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 780px) {
+  .ov-side-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.ov-page-card,
+.ov-overlay-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+.ov-overlay-wrap {
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+}
+.ov-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ov-card-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-dim {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.ov-page-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: #ffffff;
+}
+.ov-missing {
+  padding: 40px 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.ov-summary {
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 </style>

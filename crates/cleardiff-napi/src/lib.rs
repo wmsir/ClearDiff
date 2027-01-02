@@ -10,12 +10,18 @@ use std::os::raw::c_char;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use cleardiff_core::{compare_registry_sources, MAX_REGISTRY_MAX_DEPTH};
+use cleardiff_core::{
+    compare_registry_sources, extract_document_bytes_with_options, DocumentExtractOptions,
+    MAX_REGISTRY_MAX_DEPTH,
+};
 use cleardiff_diff::{
-    diff_texts, merge_three_way_structured, StructuredFormat, TextDiffOptions,
+    apply_patch_text, compare_semantic, diff_texts, merge_three_way_structured,
+    merge_three_way_with_options, MergeOptions, PatchApplyOptions, StructuredFormat,
+    TextDiffOptions,
 };
 use cleardiff_fs::{
-    apply_archive_batch_ops_any, compare_folders, FolderCompareOptions, ZipBatchOp,
+    analyze_folder_insights, apply_archive_batch_ops_any, compare_folders, plan_folder_sync,
+    FolderCompareOptions, FolderCompareResult, SyncPreset, ZipBatchOp,
 };
 use cleardiff_hex::scan_hex_diff;
 use cleardiff_media::{compare_images_with_options, ImageCompareOptions};
@@ -25,7 +31,7 @@ use cleardiff_table::{
 use serde::{Deserialize, Serialize};
 
 /// Semantic ABI version incremented on breaking JSON payload schema changes.
-pub const CLEARDIFF_BRIDGE_ABI_VERSION: u32 = 110;
+pub const CLEARDIFF_BRIDGE_ABI_VERSION: u32 = 112;
 
 // ---------- JSON Request & Envelope DTOs ----------
 
@@ -124,6 +130,70 @@ pub struct ApplyArchiveBatchRequest {
 pub struct ScanHexDiffRequest {
     pub left_path: String,
     pub right_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareSemanticRequest {
+    pub left: String,
+    pub right: String,
+    #[serde(default)]
+    pub language: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeThreeWayRequest {
+    pub left: String,
+    pub base: String,
+    pub right: String,
+    #[serde(default)]
+    pub options: MergeOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyUnifiedPatchRequest {
+    pub original: String,
+    pub patch_text: String,
+    #[serde(default)]
+    pub file_index: usize,
+    #[serde(default)]
+    pub options: PatchApplyOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyzeFolderInsightsRequest {
+    pub left_root: String,
+    #[serde(default)]
+    pub right_root: String,
+    #[serde(default)]
+    pub max_files: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanFolderSyncRequest {
+    pub compare: FolderCompareResult,
+    #[serde(default)]
+    pub preset: SyncPreset,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractDocumentTextRequest {
+    pub path: String,
+    #[serde(default)]
+    pub options: DocumentExtractOptions,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedDocumentDto {
+    pub format_id: String,
+    pub note: String,
+    pub text: String,
 }
 
 // ---------- Envelope Serialization Helpers ----------
@@ -304,6 +374,76 @@ pub fn dispatch_scan_hex_diff(payload_json: &str) -> String {
     })
 }
 
+pub fn dispatch_compare_semantic(payload_json: &str) -> String {
+    run_json_bridge(|| {
+        let req: CompareSemanticRequest = serde_json::from_str(payload_json)
+            .map_err(|e| format!("invalid semantic compare request: {e}"))?;
+        let result = compare_semantic(&req.left, &req.right, &req.language);
+        Ok(encode_ok(result))
+    })
+}
+
+pub fn dispatch_merge_three_way(payload_json: &str) -> String {
+    run_json_bridge(|| {
+        let req: MergeThreeWayRequest = serde_json::from_str(payload_json)
+            .map_err(|e| format!("invalid three-way merge request: {e}"))?;
+        let result = merge_three_way_with_options(&req.left, &req.base, &req.right, &req.options);
+        Ok(encode_ok(result))
+    })
+}
+
+pub fn dispatch_apply_unified_patch(payload_json: &str) -> String {
+    run_json_bridge(|| {
+        let req: ApplyUnifiedPatchRequest = serde_json::from_str(payload_json)
+            .map_err(|e| format!("invalid patch apply request: {e}"))?;
+        let result = apply_patch_text(
+            &req.original,
+            &req.patch_text,
+            req.file_index,
+            &req.options,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(encode_ok(result))
+    })
+}
+
+pub fn dispatch_analyze_folder_insights(payload_json: &str) -> String {
+    run_json_bridge(|| {
+        let req: AnalyzeFolderInsightsRequest = serde_json::from_str(payload_json)
+            .map_err(|e| format!("invalid folder insights request: {e}"))?;
+        let result = analyze_folder_insights(&req.left_root, &req.right_root, req.max_files)
+            .map_err(|e| e.to_string())?;
+        Ok(encode_ok(result))
+    })
+}
+
+pub fn dispatch_plan_folder_sync(payload_json: &str) -> String {
+    run_json_bridge(|| {
+        let req: PlanFolderSyncRequest = serde_json::from_str(payload_json)
+            .map_err(|e| format!("invalid folder sync plan request: {e}"))?;
+        let result = plan_folder_sync(&req.compare, req.preset);
+        Ok(encode_ok(result))
+    })
+}
+
+pub fn dispatch_extract_document_text(payload_json: &str) -> String {
+    run_json_bridge(|| {
+        let req: ExtractDocumentTextRequest = serde_json::from_str(payload_json)
+            .map_err(|e| format!("invalid document extract request: {e}"))?;
+        let doc_path = Path::new(&req.path);
+        cleardiff_core::validate_path(doc_path).map_err(|e| e.to_string())?;
+        let raw = std::fs::read(doc_path).map_err(|e| format!("failed to read document: {e}"))?;
+        let extracted = extract_document_bytes_with_options(&req.path, &raw, &req.options)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "unsupported document format".to_string())?;
+        Ok(encode_ok(ExtractedDocumentDto {
+            format_id: extracted.format_id.to_string(),
+            note: extracted.note,
+            text: extracted.text,
+        }))
+    })
+}
+
 // ---------- C-ABI Exported Entrypoints ----------
 
 #[no_mangle]
@@ -412,6 +552,72 @@ pub unsafe extern "C" fn napi_scan_hex_diff(payload_json: *const c_char) -> *mut
     into_c_string_ptr(out)
 }
 
+/// # Safety
+/// `payload_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn napi_compare_semantic(payload_json: *const c_char) -> *mut c_char {
+    let out = match read_c_str_arg(payload_json) {
+        Ok(s) => dispatch_compare_semantic(&s),
+        Err(e) => encode_err(e),
+    };
+    into_c_string_ptr(out)
+}
+
+/// # Safety
+/// `payload_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn napi_merge_three_way(payload_json: *const c_char) -> *mut c_char {
+    let out = match read_c_str_arg(payload_json) {
+        Ok(s) => dispatch_merge_three_way(&s),
+        Err(e) => encode_err(e),
+    };
+    into_c_string_ptr(out)
+}
+
+/// # Safety
+/// `payload_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn napi_apply_unified_patch(payload_json: *const c_char) -> *mut c_char {
+    let out = match read_c_str_arg(payload_json) {
+        Ok(s) => dispatch_apply_unified_patch(&s),
+        Err(e) => encode_err(e),
+    };
+    into_c_string_ptr(out)
+}
+
+/// # Safety
+/// `payload_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn napi_analyze_folder_insights(payload_json: *const c_char) -> *mut c_char {
+    let out = match read_c_str_arg(payload_json) {
+        Ok(s) => dispatch_analyze_folder_insights(&s),
+        Err(e) => encode_err(e),
+    };
+    into_c_string_ptr(out)
+}
+
+/// # Safety
+/// `payload_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn napi_plan_folder_sync(payload_json: *const c_char) -> *mut c_char {
+    let out = match read_c_str_arg(payload_json) {
+        Ok(s) => dispatch_plan_folder_sync(&s),
+        Err(e) => encode_err(e),
+    };
+    into_c_string_ptr(out)
+}
+
+/// # Safety
+/// `payload_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn napi_extract_document_text(payload_json: *const c_char) -> *mut c_char {
+    let out = match read_c_str_arg(payload_json) {
+        Ok(s) => dispatch_extract_document_text(&s),
+        Err(e) => encode_err(e),
+    };
+    into_c_string_ptr(out)
+}
+
 // ---------- ohos-rs #[napi] Native Module Bindings (enabled via `--features ohos-napi`) ----------
 
 #[cfg(feature = "ohos-napi")]
@@ -457,6 +663,36 @@ pub mod ohos_bindings {
     pub fn napi_scan_hex_diff_ohos(payload_json: String) -> String {
         crate::dispatch_scan_hex_diff(&payload_json)
     }
+
+    #[napi]
+    pub fn napi_compare_semantic_ohos(payload_json: String) -> String {
+        crate::dispatch_compare_semantic(&payload_json)
+    }
+
+    #[napi]
+    pub fn napi_merge_three_way_ohos(payload_json: String) -> String {
+        crate::dispatch_merge_three_way(&payload_json)
+    }
+
+    #[napi]
+    pub fn napi_apply_unified_patch_ohos(payload_json: String) -> String {
+        crate::dispatch_apply_unified_patch(&payload_json)
+    }
+
+    #[napi]
+    pub fn napi_analyze_folder_insights_ohos(payload_json: String) -> String {
+        crate::dispatch_analyze_folder_insights(&payload_json)
+    }
+
+    #[napi]
+    pub fn napi_plan_folder_sync_ohos(payload_json: String) -> String {
+        crate::dispatch_plan_folder_sync(&payload_json)
+    }
+
+    #[napi]
+    pub fn napi_extract_document_text_ohos(payload_json: String) -> String {
+        crate::dispatch_extract_document_text(&payload_json)
+    }
 }
 
 #[cfg(test)]
@@ -494,5 +730,44 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&res).unwrap();
         assert_eq!(val["ok"], true);
         assert_eq!(val["data"]["stats"]["diffRows"], 1);
+    }
+
+    #[test]
+    fn v112_semantic_three_way_merge_and_patch_roundtrips() {
+        assert_eq!(cleardiff_napi_abi_version(), 112);
+
+        let sem_req = serde_json::json!({
+            "left": "function alpha() { return 1; }\n",
+            "right": "function alpha() { return 2; }\nfunction beta() { return 3; }\n",
+            "language": "javascript"
+        });
+        let sem_res = dispatch_compare_semantic(&sem_req.to_string());
+        let sem_val: serde_json::Value = serde_json::from_str(&sem_res).unwrap();
+        assert_eq!(sem_val["ok"], true);
+        assert!(sem_val["data"]["summary"]["added"].as_u64().unwrap() >= 1);
+
+        let merge_req = serde_json::json!({
+            "base": "line 1\nline 2\nline 3\n",
+            "left": "line 1 left\nline 2\nline 3\n",
+            "right": "line 1\nline 2\nline 3 right\n"
+        });
+        let merge_res = dispatch_merge_three_way(&merge_req.to_string());
+        let merge_val: serde_json::Value = serde_json::from_str(&merge_res).unwrap();
+        assert_eq!(merge_val["ok"], true);
+        assert_eq!(merge_val["data"]["conflictCount"], 0);
+        assert!(merge_val["data"]["mergedText"]
+            .as_str()
+            .unwrap()
+            .contains("line 1 left"));
+
+        let patch_req = serde_json::json!({
+            "original": "a\nb\nc\n",
+            "patchText": "--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"
+        });
+        let patch_res = dispatch_apply_unified_patch(&patch_req.to_string());
+        let patch_val: serde_json::Value = serde_json::from_str(&patch_res).unwrap();
+        assert_eq!(patch_val["ok"], true);
+        assert_eq!(patch_val["data"]["output"], "a\nB\nc\n");
+        assert_eq!(patch_val["data"]["clean"], true);
     }
 }

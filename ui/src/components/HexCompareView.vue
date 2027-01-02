@@ -5,21 +5,26 @@ import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMe
 import HexAnalysisDrawer from './hex/HexAnalysisDrawer.vue';
 import { t, tr } from '../i18n';
 import {
+  applyBinaryPatch,
   applyHexEdits,
   compareFileInfo,
   computeFileChecksums,
   decodeHexBytesAsText,
+  exportBinaryPatch,
   exportHexDiffHtml,
   findAndReplaceHex,
   findHexPattern,
   findNextHexDiff,
   inspectBinaryStructure,
+  mergeHexThreeWay,
   patchHexFile,
   pickFile,
   readHexDiffOnlyPage,
   readHexDualSlice,
   readHexPage,
+  readHexThreeWayPage,
   saveExportReport,
+  saveFileDialog,
   scanHexAligned,
   scanHexDiff,
   writeClipboardText,
@@ -27,6 +32,9 @@ import {
 } from '../api/ipc';
 import type {
   BinaryFieldNode,
+  BinaryPatchApplyReport,
+  BinaryPatchFormat,
+  BinaryPatchReport,
   BinaryStructureReport,
   FileInfoCompare,
   HexAlignedScan,
@@ -40,9 +48,12 @@ import type {
   HexSearchMode,
   HexSegmentKind,
   HexTextEncoding,
+  HexThreeWayByteStatus,
+  HexThreeWayPage,
   SessionKind,
 } from '../api/types';
 import { formatBytes } from '../utils/format';
+import { clampPopoverToViewport } from '../utils/popoverPosition';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 type HexHistoryEntry =
@@ -392,9 +403,452 @@ interface HexBookmark {
   side: 'left' | 'right';
   label: string;
 }
+const HEX_BOOKMARKS_STORAGE_PREFIX = 'cleardiff.hex.bookmarks.v1:';
 let nextBookmarkId = 1;
 const bookmarks = ref<HexBookmark[]>([]);
 const bookmarkSet = computed(() => new Set(bookmarks.value.map((b) => `${b.side}:${b.offset}`)));
+const showBookmarkPopover = ref(false);
+const bookmarkLabelInput = ref('');
+const bookmarkPopoverEl = ref<HTMLElement | null>(null);
+const bookmarkTriggerWrapEl = ref<HTMLElement | null>(null);
+
+function bookmarkStorageKey(l: string, r: string): string {
+  return `${HEX_BOOKMARKS_STORAGE_PREFIX}${l}||${r}`;
+}
+
+function loadBookmarksForPair(l: string, r: string) {
+  if (!l || !r || typeof localStorage === 'undefined') {
+    bookmarks.value = [];
+    return;
+  }
+  try {
+    const raw = localStorage.getItem(bookmarkStorageKey(l, r));
+    if (!raw) {
+      bookmarks.value = [];
+      return;
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      bookmarks.value = [];
+      return;
+    }
+    const list: HexBookmark[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof item.offset === 'number' &&
+        Number.isFinite(item.offset) &&
+        item.offset >= 0 &&
+        (item.side === 'left' || item.side === 'right')
+      ) {
+        const label =
+          typeof item.label === 'string' && item.label.trim()
+            ? item.label.trim().slice(0, 48)
+            : `0x${toOffsetHex(item.offset)}`;
+        list.push({
+          id: nextBookmarkId++,
+          offset: Math.floor(item.offset),
+          side: item.side,
+          label,
+        });
+      }
+    }
+    bookmarks.value = list.sort((a, b) => a.offset - b.offset);
+  } catch {
+    bookmarks.value = [];
+  }
+}
+
+function persistBookmarksForCurrentPair() {
+  const l = loadedLeftPath.value;
+  const r = loadedRightPath.value;
+  if (!l || !r || typeof localStorage === 'undefined') return;
+  try {
+    const serialized = bookmarks.value.map((b) => ({
+      offset: b.offset,
+      side: b.side,
+      label: b.label,
+    }));
+    if (serialized.length === 0) {
+      localStorage.removeItem(bookmarkStorageKey(l, r));
+    } else {
+      localStorage.setItem(bookmarkStorageKey(l, r), JSON.stringify(serialized));
+    }
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3-Way Hex Compare & Auto-Merge State (v1.12.0)
+// ---------------------------------------------------------------------------
+const threeWayMode = ref(false);
+const basePathIn = ref('');
+const threeWayPage = shallowRef<HexThreeWayPage | null>(null);
+const threeWayOffset = ref(0);
+const threeWayLoading = ref(false);
+const threeWayMerging = ref(false);
+const threeWayConflictPolicy = ref<'left' | 'right' | 'base'>('left');
+const threeWayOverrides = shallowRef<Map<number, number>>(new Map());
+let threeWaySeq = 0;
+
+interface ThreeWayBytePopoverState {
+  offset: number;
+  baseVal: number | null;
+  leftVal: number | null;
+  rightVal: number | null;
+  mergedVal: number | null;
+  status: HexThreeWayByteStatus;
+  x: number;
+  y: number;
+}
+const threeWayBytePopover = ref<ThreeWayBytePopoverState | null>(null);
+const threeWayBytePopoverEl = ref<HTMLElement | null>(null);
+const threeWayCustomHexInput = ref('');
+
+interface ThreeWayCell {
+  offset: number;
+  baseByte: number | null;
+  leftByte: number | null;
+  rightByte: number | null;
+  mergedByte: number | null;
+  status: HexThreeWayByteStatus;
+  overridden: boolean;
+}
+
+interface ThreeWayRow {
+  offset: number;
+  cells: ThreeWayCell[];
+}
+
+const threeWayTotalSize = computed(() => {
+  const p = threeWayPage.value;
+  if (!p) return 0;
+  return Math.max(p.baseSize, p.leftSize, p.rightSize);
+});
+
+const threeWayStats = computed(() => {
+  const p = threeWayPage.value;
+  const stats = { equal: 0, autoLeft: 0, autoRight: 0, autoBothSame: 0, conflict: 0 };
+  if (!p) return stats;
+  for (const st of p.statuses) {
+    if (st === 'equal') stats.equal++;
+    else if (st === 'autoLeft') stats.autoLeft++;
+    else if (st === 'autoRight') stats.autoRight++;
+    else if (st === 'autoBothSame') stats.autoBothSame++;
+    else if (st === 'conflict') stats.conflict++;
+  }
+  return stats;
+});
+
+const threeWayRows = computed<ThreeWayRow[]>(() => {
+  const p = threeWayPage.value;
+  if (!p) return [];
+  const bpr = bytesPerRow.value;
+  const overrides = threeWayOverrides.value;
+  const policy = threeWayConflictPolicy.value;
+  const count = p.statuses.length;
+  const rowCount = Math.ceil(count / bpr);
+  const out: ThreeWayRow[] = [];
+
+  for (let r = 0; r < rowCount; r++) {
+    const rowOff = p.offset + r * bpr;
+    const cells: ThreeWayCell[] = [];
+    for (let c = 0; c < bpr; c++) {
+      const idx = r * bpr + c;
+      if (idx >= count) break;
+      const absOff = p.offset + idx;
+      const baseByte = idx < p.baseBytes.length ? p.baseBytes[idx] : null;
+      const leftByte = idx < p.leftBytes.length ? p.leftBytes[idx] : null;
+      const rightByte = idx < p.rightBytes.length ? p.rightBytes[idx] : null;
+      const status = p.statuses[idx];
+      const overridden = overrides.has(absOff);
+      let mergedByte: number | null;
+      if (overridden) {
+        mergedByte = overrides.get(absOff)!;
+      } else if (status === 'conflict') {
+        mergedByte =
+          policy === 'left'
+            ? leftByte
+            : policy === 'right'
+              ? rightByte
+              : baseByte;
+      } else {
+        mergedByte = idx < p.mergedBytes.length ? p.mergedBytes[idx] : null;
+      }
+      cells.push({
+        offset: absOff,
+        baseByte,
+        leftByte,
+        rightByte,
+        mergedByte,
+        status,
+        overridden,
+      });
+    }
+    out.push({ offset: rowOff, cells });
+  }
+  return out;
+});
+
+function toggleThreeWayMode() {
+  threeWayMode.value = !threeWayMode.value;
+  threeWayBytePopover.value = null;
+  if (threeWayMode.value) {
+    diffRowsOnly.value = false;
+    if (basePathIn.value.trim() && (loadedLeftPath.value || leftPathIn.value.trim()) && (loadedRightPath.value || rightPathIn.value.trim())) {
+      void loadThreeWayPage(0);
+    }
+  }
+}
+
+async function browseBase() {
+  try {
+    const picked = await pickFile(tr('选择基准 (Base) 二进制文件', 'Choose Base binary file'));
+    if (!picked) return;
+    basePathIn.value = picked;
+    if ((loadedLeftPath.value || leftPathIn.value.trim()) && (loadedRightPath.value || rightPathIn.value.trim())) {
+      await loadThreeWayPage(0);
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function loadThreeWayPage(offset = 0) {
+  const b = basePathIn.value.trim();
+  const l = (loadedLeftPath.value || leftPathIn.value).trim();
+  const r = (loadedRightPath.value || rightPathIn.value).trim();
+  if (!b || !l || !r) {
+    emit(
+      'notify',
+      tr('请先指定基准 (Base)、左侧与右侧二进制文件路径', 'Please specify Base, Left, and Right binary file paths first'),
+      'info',
+    );
+    return;
+  }
+  const bpr = bytesPerRow.value;
+  const alignedOff = Math.max(0, Math.floor(offset / bpr) * bpr);
+  const seq = ++threeWaySeq;
+  threeWayLoading.value = true;
+  threeWayBytePopover.value = null;
+  try {
+    const res = await readHexThreeWayPage(b, l, r, alignedOff, pageSize.value);
+    if (seq !== threeWaySeq) return;
+    threeWayPage.value = res;
+    threeWayOffset.value = res.offset;
+  } catch (err) {
+    if (seq !== threeWaySeq) return;
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === threeWaySeq) threeWayLoading.value = false;
+  }
+}
+
+function openThreeWayBytePicker(cell: ThreeWayCell, ev: MouseEvent) {
+  threeWayBytePopover.value = {
+    offset: cell.offset,
+    baseVal: cell.baseByte,
+    leftVal: cell.leftByte,
+    rightVal: cell.rightByte,
+    mergedVal: cell.mergedByte,
+    status: cell.status,
+    x: ev.clientX,
+    y: ev.clientY,
+  };
+  threeWayCustomHexInput.value = cell.mergedByte != null ? toHex(cell.mergedByte) : '00';
+  void nextTick(() => {
+    clampPopoverToViewport(threeWayBytePopoverEl.value, 12);
+  });
+}
+
+function setThreeWayOverride(offset: number, val: number | null) {
+  if (val == null) return;
+  const next = new Map(threeWayOverrides.value);
+  next.set(offset, val & 0xff);
+  threeWayOverrides.value = next;
+  threeWayBytePopover.value = null;
+}
+
+function applyThreeWayCustomHexOverride() {
+  const pop = threeWayBytePopover.value;
+  if (!pop) return;
+  const clean = threeWayCustomHexInput.value.trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{1,2}$/.test(clean)) {
+    emit('notify', tr('请输入合法的十六进制字节 (00–FF)', 'Enter a valid hex byte (00–FF)'), 'error');
+    return;
+  }
+  setThreeWayOverride(pop.offset, parseInt(clean, 16));
+}
+
+function clearThreeWayOverride(offset: number) {
+  const next = new Map(threeWayOverrides.value);
+  next.delete(offset);
+  threeWayOverrides.value = next;
+  threeWayBytePopover.value = null;
+}
+
+function clearAllThreeWayOverrides() {
+  threeWayOverrides.value = new Map();
+  threeWayBytePopover.value = null;
+}
+
+function scrollToThreeWayOffset(offset: number) {
+  const container = scrollEl.value;
+  if (!container || !threeWayPage.value) return;
+  const bpr = bytesPerRow.value;
+  const rowOff =
+    threeWayPage.value.offset +
+    Math.floor((offset - threeWayPage.value.offset) / bpr) * bpr;
+  const rowEl = container.querySelector<HTMLElement>(`[data-tw-row="${rowOff}"]`);
+  rowEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+async function exportThreeWayMerged() {
+  const b = basePathIn.value.trim();
+  const l = (loadedLeftPath.value || leftPathIn.value).trim();
+  const r = (loadedRightPath.value || rightPathIn.value).trim();
+  if (!b || !l || !r || threeWayMerging.value) return;
+  try {
+    const outPath = await saveFileDialog(
+      tr('导出三路合并二进制文件', 'Export 3-Way Merged Binary'),
+      'merged-output.bin',
+      'Binary File',
+      ['bin'],
+    );
+    if (!outPath) return;
+    threeWayMerging.value = true;
+    const overrides: HexBytePatch[] = Array.from(threeWayOverrides.value.entries()).map(
+      ([offset, value]) => ({ offset, value }),
+    );
+    const report = await mergeHexThreeWay(
+      b,
+      l,
+      r,
+      outPath,
+      threeWayConflictPolicy.value,
+      overrides,
+    );
+    emit(
+      'notify',
+      tr('三路二进制合并已导出', '3-Way merged binary exported') +
+        `: ${report.outputPath} (${formatBytes(report.outputSize)}, ` +
+        `Eq=${report.equalBytes}, L=${report.autoLeftBytes}, R=${report.autoRightBytes}, ` +
+        `Conflict=${report.conflictBytes}, SHA-256=${report.sha256.slice(0, 12)}…)`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    threeWayMerging.value = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// IPS / BPS Binary Patch Modal State (v1.12.0)
+// ---------------------------------------------------------------------------
+const showBinaryPatchModal = ref(false);
+const patchExportFormat = ref<BinaryPatchFormat>('bps');
+const patchExportBusy = ref(false);
+const lastExportPatchReport = shallowRef<BinaryPatchReport | null>(null);
+const applyPatchPathIn = ref('');
+const patchApplyBusy = ref(false);
+const lastApplyPatchReport = shallowRef<BinaryPatchApplyReport | null>(null);
+
+function openBinaryPatchModal() {
+  showBinaryPatchModal.value = true;
+}
+
+async function browsePatchFile() {
+  try {
+    const picked = await pickFile(
+      tr('选择二进制补丁文件 (.bps / .ips)', 'Choose Binary Patch File (.bps / .ips)'),
+      'Binary Patch',
+      ['bps', 'ips'],
+    );
+    if (picked) applyPatchPathIn.value = picked;
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function handleExportBinaryPatch() {
+  const src = (loadedLeftPath.value || leftPathIn.value).trim();
+  const dst = (loadedRightPath.value || rightPathIn.value).trim();
+  if (!src || !dst || patchExportBusy.value) return;
+  const fmt = patchExportFormat.value;
+  try {
+    const patchPath = await saveFileDialog(
+      tr('导出二进制补丁', 'Export Binary Patch'),
+      fmt === 'bps' ? 'binary-diff.bps' : 'binary-diff.ips',
+      fmt === 'bps' ? 'BPS Binary Patch' : 'IPS Binary Patch',
+      [fmt],
+    );
+    if (!patchPath) return;
+    patchExportBusy.value = true;
+    const report = await exportBinaryPatch(src, dst, patchPath, fmt);
+    lastExportPatchReport.value = report;
+    emit(
+      'notify',
+      tr('二进制补丁导出成功', 'Binary patch exported') +
+        ` [${report.format.toUpperCase()}] ${report.patchPath} (${formatBytes(report.patchSize)}, ` +
+        `${report.hunkCount} hunks, CRC32=${report.patchCrc32})`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    patchExportBusy.value = false;
+  }
+}
+
+async function handleApplyBinaryPatch() {
+  const src = (loadedLeftPath.value || leftPathIn.value).trim();
+  const patchPath = applyPatchPathIn.value.trim();
+  if (!src || !patchPath || patchApplyBusy.value) {
+    emit(
+      'notify',
+      tr('请先加载左侧源文件并选择 .bps / .ips 补丁文件', 'Please load the Left source file and select a .bps / .ips patch file'),
+      'info',
+    );
+    return;
+  }
+  try {
+    const outPath = await saveFileDialog(
+      tr('保存打补丁后的新二进制文件', 'Save Patched Binary File'),
+      'patched-output.bin',
+      'Binary File',
+      ['bin'],
+    );
+    if (!outPath) return;
+    patchApplyBusy.value = true;
+    const report = await applyBinaryPatch(src, patchPath, outPath);
+    lastApplyPatchReport.value = report;
+    const crcNote = report.crcVerified
+      ? tr('CRC32 校验通过', 'CRC32 Verified')
+      : tr('输出 CRC32', 'Output CRC32');
+    emit(
+      'notify',
+      tr('补丁应用成功', 'Binary patch applied') +
+        ` [${report.format.toUpperCase()}] ${report.outputPath} (${formatBytes(report.outputSize)}, ` +
+        `${report.appliedHunks} hunks, ${crcNote}: ${report.outputCrc32})`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    patchApplyBusy.value = false;
+  }
+}
+
+async function loadPatchedOutputToRight() {
+  const out = lastApplyPatchReport.value?.outputPath;
+  if (!out) return;
+  rightPathIn.value = out;
+  showBinaryPatchModal.value = false;
+  await loadAll({ forceDiscard: true });
+}
 
 const checksums = ref<DualFileChecksumsDto | null>(null);
 const checksumLoading = ref(false);
@@ -609,7 +1063,7 @@ async function loadAll(
       hexRedoStack.value = [];
     }
     if (pathsChanged) {
-      bookmarks.value = [];
+      loadBookmarksForPair(l, r);
       activeRangeIdx.value = -1;
       structReport.value = null;
       collapsedStructKeys.value = new Set();
@@ -783,6 +1237,10 @@ async function onToggleResync() {
 }
 
 async function onChangeBytesPerRow() {
+  if (threeWayMode.value && threeWayPage.value) {
+    await loadThreeWayPage(threeWayOffset.value);
+    return;
+  }
   if (!loadedLeftPath.value || !loadedRightPath.value) return;
   if (diffRowsOnly.value) {
     await loadDiffOnlyPage(0);
@@ -1150,6 +1608,52 @@ function toggleBookmarkAtCursor() {
       { id: nextBookmarkId++, offset: cur.offset, side: cur.side, label: `0x${toOffsetHex(cur.offset)}` },
     ].sort((a, b) => a.offset - b.offset);
   }
+  persistBookmarksForCurrentPair();
+}
+
+function toggleBookmarkPopover() {
+  showBookmarkPopover.value = !showBookmarkPopover.value;
+  if (showBookmarkPopover.value) {
+    const cur = currentSelectedFileOffset();
+    if (cur) {
+      const existing = bookmarks.value.find((b) => b.side === cur.side && b.offset === cur.offset);
+      bookmarkLabelInput.value = existing ? existing.label : '';
+    } else {
+      bookmarkLabelInput.value = '';
+    }
+    void nextTick(() => {
+      clampPopoverToViewport(bookmarkPopoverEl.value, 12);
+    });
+  }
+}
+
+function addOrUpdateLabeledBookmark() {
+  const cur = currentSelectedFileOffset();
+  if (!cur) return;
+  const label = bookmarkLabelInput.value.trim().slice(0, 48) || `0x${toOffsetHex(cur.offset)}`;
+  const existingIdx = bookmarks.value.findIndex((b) => b.side === cur.side && b.offset === cur.offset);
+  if (existingIdx >= 0) {
+    const updated = [...bookmarks.value];
+    updated[existingIdx] = { ...updated[existingIdx], label };
+    bookmarks.value = updated;
+  } else {
+    bookmarks.value = [
+      ...bookmarks.value,
+      { id: nextBookmarkId++, offset: cur.offset, side: cur.side, label },
+    ].sort((a, b) => a.offset - b.offset);
+  }
+  persistBookmarksForCurrentPair();
+  bookmarkLabelInput.value = '';
+  emit(
+    'notify',
+    tr('已保存偏移书签', 'Saved offset bookmark') + ` (${cur.side === 'left' ? 'L' : 'R'}:0x${toOffsetHex(cur.offset)} · ${label})`,
+    'success',
+  );
+}
+
+function clearAllBookmarks() {
+  bookmarks.value = [];
+  persistBookmarksForCurrentPair();
 }
 
 function toggleBookmarkAtRow(row: HexRow) {
@@ -1164,9 +1668,12 @@ function toggleBookmarkAtRow(row: HexRow) {
       (a, b) => a.offset - b.offset,
     );
   }
+  persistBookmarksForCurrentPair();
 }
 
 async function jumpToBookmark(bm: HexBookmark) {
+  if (threeWayMode.value) threeWayMode.value = false;
+  if (diffRowsOnly.value) diffRowsOnly.value = false;
   const vis = fileOffsetToVisual(bm.side, bm.offset);
   selSide.value = bm.side;
   selAnchor.value = vis;
@@ -1177,6 +1684,7 @@ async function jumpToBookmark(bm: HexBookmark) {
   } else {
     scrollToVisualOffset(vis);
   }
+  showBookmarkPopover.value = false;
 }
 
 async function jumpBookmarkStep(dir: 1 | -1) {
@@ -1194,6 +1702,17 @@ async function jumpBookmarkStep(dir: 1 | -1) {
 
 function removeBookmark(id: number) {
   bookmarks.value = bookmarks.value.filter((b) => b.id !== id);
+  persistBookmarksForCurrentPair();
+}
+
+function onHexDocumentPointerDown(ev: MouseEvent) {
+  const target = ev.target as Node | null;
+  if (showBookmarkPopover.value && bookmarkTriggerWrapEl.value && target && !bookmarkTriggerWrapEl.value.contains(target)) {
+    showBookmarkPopover.value = false;
+  }
+  if (threeWayBytePopover.value && threeWayBytePopoverEl.value && target && !threeWayBytePopoverEl.value.contains(target)) {
+    threeWayBytePopover.value = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1725,6 +2244,20 @@ function focusHexGoto() {
 
 function onHexWindowKeydown(e: KeyboardEvent) {
   if (!hexRootEl.value || hexRootEl.value.offsetParent === null) return;
+  if (e.key === 'Escape') {
+    if (showBinaryPatchModal.value) {
+      showBinaryPatchModal.value = false;
+      return;
+    }
+    if (threeWayBytePopover.value) {
+      threeWayBytePopover.value = null;
+      return;
+    }
+    if (showBookmarkPopover.value) {
+      showBookmarkPopover.value = false;
+      return;
+    }
+  }
   if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
   const targetEl = (e.target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
   const tag = targetEl?.tagName;
@@ -1992,18 +2525,28 @@ async function openFileInfoCompare() {
   }
 }
 
-const totalPages = computed(() =>
-  diffRowsOnly.value && diffOnlyPage.value
+const totalPages = computed(() => {
+  if (threeWayMode.value && threeWayPage.value) {
+    return Math.max(1, Math.ceil(threeWayTotalSize.value / pageSize.value));
+  }
+  return diffRowsOnly.value && diffOnlyPage.value
     ? Math.max(1, diffOnlyPage.value.totalPages)
-    : Math.max(1, Math.ceil(totalVisualSize.value / pageSize.value)),
-);
-const currentPageNum = computed(() =>
-  diffRowsOnly.value && diffOnlyPage.value
+    : Math.max(1, Math.ceil(totalVisualSize.value / pageSize.value));
+});
+const currentPageNum = computed(() => {
+  if (threeWayMode.value && threeWayPage.value) {
+    return Math.floor(threeWayOffset.value / pageSize.value) + 1;
+  }
+  return diffRowsOnly.value && diffOnlyPage.value
     ? diffOnlyPage.value.pageIndex + 1
-    : Math.floor(currentVisualOffset.value / pageSize.value) + 1,
-);
+    : Math.floor(currentVisualOffset.value / pageSize.value) + 1;
+});
 
 function goPrevPage() {
+  if (threeWayMode.value && threeWayPage.value) {
+    void loadThreeWayPage(Math.max(0, threeWayOffset.value - pageSize.value));
+    return;
+  }
   if (diffRowsOnly.value && diffOnlyPage.value) {
     if (diffOnlyPage.value.pageIndex > 0) {
       void loadDiffOnlyPage(diffOnlyPage.value.pageIndex - 1);
@@ -2014,6 +2557,12 @@ function goPrevPage() {
 }
 
 function goNextPage() {
+  if (threeWayMode.value && threeWayPage.value) {
+    if (threeWayOffset.value + pageSize.value < threeWayTotalSize.value) {
+      void loadThreeWayPage(threeWayOffset.value + pageSize.value);
+    }
+    return;
+  }
   if (diffRowsOnly.value && diffOnlyPage.value) {
     if (diffOnlyPage.value.pageIndex + 1 < diffOnlyPage.value.totalPages) {
       void loadDiffOnlyPage(diffOnlyPage.value.pageIndex + 1);
@@ -2091,12 +2640,14 @@ async function exportHexSummary() {
 onMounted(() => {
   window.addEventListener('mouseup', stopDrag);
   window.addEventListener('keydown', onHexWindowKeydown);
+  window.addEventListener('mousedown', onHexDocumentPointerDown);
   if (leftPathIn.value.trim() && rightPathIn.value.trim()) void loadAll();
 });
 
 onUnmounted(() => {
   window.removeEventListener('mouseup', stopDrag);
   window.removeEventListener('keydown', onHexWindowKeydown);
+  window.removeEventListener('mousedown', onHexDocumentPointerDown);
 });
 </script>
 
@@ -2238,7 +2789,13 @@ onUnmounted(() => {
       <div style="flex: 1" />
       <button
         class="btn sm"
-        :disabled="diffRowsOnly ? !diffOnlyPage || diffOnlyPage.pageIndex <= 0 : currentVisualOffset === 0"
+        :disabled="
+          threeWayMode
+            ? !threeWayPage || threeWayOffset <= 0
+            : diffRowsOnly
+              ? !diffOnlyPage || diffOnlyPage.pageIndex <= 0
+              : currentVisualOffset === 0
+        "
         @click="goPrevPage"
       >
         {{ tr('上一页', 'Prev') }}
@@ -2248,7 +2805,13 @@ onUnmounted(() => {
       </span>
       <button
         class="btn sm"
-        :disabled="diffRowsOnly ? !diffOnlyPage || diffOnlyPage.pageIndex + 1 >= diffOnlyPage.totalPages : !hasLoadedData || currentVisualOffset + pageSize >= totalVisualSize"
+        :disabled="
+          threeWayMode
+            ? !threeWayPage || threeWayOffset + pageSize >= threeWayTotalSize
+            : diffRowsOnly
+              ? !diffOnlyPage || diffOnlyPage.pageIndex + 1 >= diffOnlyPage.totalPages
+              : !hasLoadedData || currentVisualOffset + pageSize >= totalVisualSize
+        "
         @click="goNextPage"
       >
         {{ tr('下一页', 'Next') }}
@@ -2257,10 +2820,30 @@ onUnmounted(() => {
       <button
         type="button"
         class="btn sm"
+        :class="{ active: threeWayMode }"
+        data-testid="btn-hex-three-way"
+        :title="tr('切换三路二进制对比与自动合并模式', 'Toggle 3-Way Hex Compare & Auto-Merge mode')"
+        @click="toggleThreeWayMode"
+      >
+        <Icon name="textMerge" :size="12" /> {{ tr('三路二进制合并', '3-Way Hex Merge') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: showBinaryPatchModal }"
+        data-testid="btn-hex-binary-patch"
+        :title="tr('导出或应用标准 IPS / BPS 二进制补丁文件', 'Export or apply standard IPS / BPS binary patch files')"
+        @click="openBinaryPatchModal"
+      >
+        <Icon name="patchApply" :size="12" /> {{ tr('二进制补丁 (IPS/BPS)', 'Binary Patch') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
         :class="{ active: showAnalysisDrawer }"
         :disabled="!hasLoadedData"
         data-testid="btn-hex-analysis-drawer"
-        :title="tr('打开或收起二进制分析面板（多算法哈希校验、信息熵分布、可读字符串）', 'Toggle Binary Analysis drawer (Checksums, Entropy Profile, Readable Strings)')"
+        :title="tr('打开或收起二进制分析面板（多算法哈希校验、信息熵分布、可读字符串、结构模板、反汇编）', 'Toggle Binary Analysis drawer (Checksums, Entropy, Strings, Custom Template, Disassembly)')"
         @click="showAnalysisDrawer = !showAnalysisDrawer"
       >
         <Icon name="sliders" :size="12" /> {{ tr('二进制分析', 'Binary Analysis') }}
@@ -2370,9 +2953,70 @@ onUnmounted(() => {
         {{ tr('复制选区', 'Copy') }}
       </button>
       <div class="toolbar-sep" />
-      <button class="btn xs" :title="tr('添加/取消书签 (Ctrl+B)', 'Toggle bookmark (Ctrl+B)')" @click="toggleBookmarkAtCursor">
-        ★ {{ tr('书签', 'Bookmark') }}
-      </button>
+      <div ref="bookmarkTriggerWrapEl" class="hx-pop-anchor">
+        <button
+          type="button"
+          class="btn xs"
+          :class="{ active: showBookmarkPopover }"
+          data-testid="btn-hex-bookmark"
+          :title="tr('管理并持久化偏移书签 (Ctrl+B 快速切换)', 'Manage persisted offset bookmarks (Ctrl+B quick toggle)')"
+          @click="toggleBookmarkPopover"
+        >
+          ★ {{ tr('书签', 'Bookmark') }}<template v-if="bookmarks.length"> ({{ bookmarks.length }})</template>
+        </button>
+        <div
+          v-if="showBookmarkPopover"
+          ref="bookmarkPopoverEl"
+          class="hx-popover"
+          data-testid="hex-bookmark-popover"
+          role="dialog"
+          :aria-label="tr('偏移书签管理', 'Hex Offset Bookmarks')"
+        >
+          <div class="hx-pop-head">
+            <strong>{{ tr('偏移书签 (按文件对持久保存)', 'Offset Bookmarks (Persisted)') }}</strong>
+            <button type="button" class="btn xs ghost" :aria-label="t('close')" @click="showBookmarkPopover = false">×</button>
+          </div>
+          <div class="hx-pop-row">
+            <span class="stat-pill mono">
+              {{ currentSelectedFileOffset()?.side === 'right' ? 'R' : 'L' }}:0x{{ toOffsetHex(currentSelectedFileOffset()?.offset ?? 0) }}
+            </span>
+            <input
+              v-model="bookmarkLabelInput"
+              class="input hx-pop-input"
+              data-testid="input-hex-bookmark-label"
+              maxlength="48"
+              :placeholder="tr('书签短标签（如 Header / CRC）', 'Short label (e.g. Header / CRC)')"
+              @keydown.enter.prevent="addOrUpdateLabeledBookmark"
+            />
+            <button
+              type="button"
+              class="btn xs primary"
+              data-testid="btn-hex-bookmark-add"
+              @click="addOrUpdateLabeledBookmark"
+            >
+              {{ tr('保存', 'Save') }}
+            </button>
+          </div>
+          <div v-if="bookmarks.length === 0" class="hx-pop-empty">
+            {{ tr('当前文件对暂无书签，选中字节后输入标签即可保存', 'No bookmarks yet — select any offset and add a label') }}
+          </div>
+          <div v-else class="hx-pop-list">
+            <div v-for="bm in bookmarks" :key="bm.id" class="hx-pop-bm-item">
+              <button type="button" class="hx-pop-bm-jump" @click="jumpToBookmark(bm)">
+                <span class="side-pill" :class="bm.side">{{ bm.side === 'left' ? 'L' : 'R' }}</span>
+                <span class="mono hx-pop-bm-off">0x{{ toOffsetHex(bm.offset) }}</span>
+                <span class="hx-pop-bm-lbl">{{ bm.label }}</span>
+              </button>
+              <button type="button" class="btn xs ghost" :aria-label="tr('删除书签', 'Remove bookmark')" @click="removeBookmark(bm.id)">×</button>
+            </div>
+            <div class="hx-pop-foot">
+              <button type="button" class="btn xs danger" @click="clearAllBookmarks">
+                {{ tr('清空全部', 'Clear All') }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
       <button
         class="btn xs"
         :class="{ active: !!checksums }"
@@ -2501,8 +3145,166 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 3-Way Hex Base Picker & Auto-Merge Strip -->
+    <div v-if="threeWayMode" class="hex-three-way-bar" data-testid="hex-three-way-bar">
+      <div class="hx-tw-row">
+        <div class="path-box" style="flex: 1; min-width: 240px">
+          <span class="side-pill base">{{ tr('基准 Base', 'Base') }}</span>
+          <input
+            v-model="basePathIn"
+            class="input mono"
+            data-testid="input-hex-base-path"
+            :placeholder="tr('基准 (Base) 二进制文件路径...', 'Base binary file path...')"
+            @keydown.enter="loadThreeWayPage(0)"
+          />
+          <button type="button" class="btn sm" @click="browseBase">{{ t('browse') }}</button>
+        </div>
+        <button
+          type="button"
+          class="btn sm primary"
+          data-testid="btn-hex-load-three-way"
+          :disabled="threeWayLoading || !basePathIn.trim() || !leftPathIn.trim() || !rightPathIn.trim()"
+          @click="loadThreeWayPage(0)"
+        >
+          <Icon name="refresh" :size="12" />
+          {{ threeWayLoading ? tr('加载中…', 'Loading…') : tr('加载三路页', 'Load 3-Way') }}
+        </button>
+        <label class="hx-opt" :title="tr('冲突字节默认合并策略', 'Default merge policy for conflicting bytes')">
+          <span>{{ tr('冲突策略', 'Conflict Policy') }}:</span>
+          <select
+            v-model="threeWayConflictPolicy"
+            class="select sm-select"
+            data-testid="select-hex-three-way-policy"
+          >
+            <option value="left">{{ tr('取左侧', 'Take Left') }}</option>
+            <option value="right">{{ tr('取右侧', 'Take Right') }}</option>
+            <option value="base">{{ tr('保留基准', 'Keep Base') }}</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          class="btn sm primary"
+          data-testid="btn-hex-export-three-way"
+          :disabled="threeWayMerging || !basePathIn.trim() || !leftPathIn.trim() || !rightPathIn.trim()"
+          @click="exportThreeWayMerged"
+        >
+          <Icon name="export" :size="12" />
+          {{ threeWayMerging ? tr('合并导出中…', 'Exporting…') : tr('导出合并二进制', 'Export Merged Binary') }}
+        </button>
+      </div>
+      <div v-if="threeWayPage" class="hx-tw-stats">
+        <span class="stat-pill mono">{{ tr('相同', 'Equal') }}: {{ threeWayStats.equal }}</span>
+        <span class="stat-pill blue mono">{{ tr('自动取左', 'AutoLeft') }}: {{ threeWayStats.autoLeft }}</span>
+        <span class="stat-pill green mono">{{ tr('自动取右', 'AutoRight') }}: {{ threeWayStats.autoRight }}</span>
+        <span class="stat-pill purple mono">{{ tr('双侧一致改', 'AutoBothSame') }}: {{ threeWayStats.autoBothSame }}</span>
+        <span class="stat-pill red mono">{{ tr('冲突', 'Conflict') }}: {{ threeWayStats.conflict }}</span>
+        <span v-if="threeWayOverrides.size > 0" class="stat-pill amber mono">
+          {{ tr('手动覆写', 'Overrides') }}: {{ threeWayOverrides.size }}
+        </span>
+        <button
+          v-if="threeWayOverrides.size > 0"
+          type="button"
+          class="btn xs ghost"
+          @click="clearAllThreeWayOverrides"
+        >
+          {{ tr('清除覆写', 'Clear Overrides') }}
+        </button>
+        <template v-if="threeWayPage.conflictOffsets.length > 0">
+          <span class="hx-tw-hint">{{ tr('点击冲突偏移快速定位或选择字节：', 'Jump to conflicts:') }}</span>
+          <button
+            v-for="off in threeWayPage.conflictOffsets.slice(0, 12)"
+            :key="`tw-c-${off}`"
+            type="button"
+            class="hx-tw-conflict-chip mono"
+            @click="scrollToThreeWayOffset(off)"
+          >
+            0x{{ toOffsetHex(off) }}
+          </button>
+          <span v-if="threeWayPage.conflictOffsets.length > 12" class="stat-pill red mono">
+            +{{ threeWayPage.conflictOffsets.length - 12 }}
+          </span>
+        </template>
+      </div>
+    </div>
+
+    <!-- 3-Way Hex Compare & Auto-Merge Grid -->
+    <div v-if="threeWayMode" class="hex-main-body">
+      <div ref="scrollEl" class="hex-scroll" data-testid="hex-three-way-grid">
+        <div v-if="threeWayLoading" class="hex-fold-empty">
+          {{ tr('正在加载三路二进制对比页…', 'Loading 3-way binary compare page…') }}
+        </div>
+        <div v-else-if="!threeWayPage" class="hex-fold-empty">
+          {{ tr('请选择基准 (Base) 文件并点击「加载三路页」开始三路字节比对与合并', 'Choose a Base file and click Load 3-Way to inspect and merge bytes') }}
+        </div>
+        <template v-else>
+          <div class="hx-tw-grid-row header">
+            <div class="hx-off">{{ tr('偏移', 'Offset') }}</div>
+            <div class="hx-tw-col-hdr">{{ tr('基准 (Base)', 'Base') }}</div>
+            <div class="hx-tw-col-hdr">{{ tr('左侧 (Left)', 'Left') }}</div>
+            <div class="hx-tw-col-hdr">{{ tr('右侧 (Right)', 'Right') }}</div>
+            <div class="hx-tw-col-hdr">{{ tr('合并预览 (点击可覆写)', 'Merged (Click to Pick)') }}</div>
+          </div>
+          <div
+            v-for="row in threeWayRows"
+            :key="`tw-${row.offset}`"
+            :data-tw-row="row.offset"
+            class="hx-tw-grid-row"
+          >
+            <div class="hx-off">{{ toOffsetHex(row.offset) }}</div>
+            <div class="hx-bytes">
+              <span
+                v-for="(c, idx) in row.cells"
+                :key="`tw-b-${c.offset}`"
+                class="hx-b"
+                :class="[`tw-${c.status}`, { gap: byteGroupSize > 1 && idx > 0 && idx % byteGroupSize === 0 }]"
+                :title="`Base @ 0x${toOffsetHex(c.offset)} [${c.status}]`"
+                @click="openThreeWayBytePicker(c, $event)"
+              >{{ toHex(c.baseByte) }}</span>
+            </div>
+            <div class="hx-bytes">
+              <span
+                v-for="(c, idx) in row.cells"
+                :key="`tw-l-${c.offset}`"
+                class="hx-b"
+                :class="[`tw-${c.status}`, { gap: byteGroupSize > 1 && idx > 0 && idx % byteGroupSize === 0 }]"
+                :title="`Left @ 0x${toOffsetHex(c.offset)} [${c.status}]`"
+                @click="openThreeWayBytePicker(c, $event)"
+              >{{ toHex(c.leftByte) }}</span>
+            </div>
+            <div class="hx-bytes">
+              <span
+                v-for="(c, idx) in row.cells"
+                :key="`tw-r-${c.offset}`"
+                class="hx-b"
+                :class="[`tw-${c.status}`, { gap: byteGroupSize > 1 && idx > 0 && idx % byteGroupSize === 0 }]"
+                :title="`Right @ 0x${toOffsetHex(c.offset)} [${c.status}]`"
+                @click="openThreeWayBytePicker(c, $event)"
+              >{{ toHex(c.rightByte) }}</span>
+            </div>
+            <div class="hx-bytes">
+              <span
+                v-for="(c, idx) in row.cells"
+                :key="`tw-m-${c.offset}`"
+                class="hx-b"
+                :class="[
+                  `tw-${c.status}`,
+                  {
+                    'tw-overridden': c.overridden,
+                    gap: byteGroupSize > 1 && idx > 0 && idx % byteGroupSize === 0,
+                  },
+                ]"
+                :data-testid="c.status === 'conflict' ? 'hex-tw-conflict-cell' : undefined"
+                :title="tr('点击选择该偏移的合并字节来源 (左 / 右 / 基准 / 自定义)', 'Click to pick Left / Right / Base / custom byte override')"
+                @click="openThreeWayBytePicker(c, $event)"
+              >{{ toHex(c.mergedByte) }}</span>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+
     <!-- Dual Hex + ASCII Grid + Optional Binary Structure Drawer -->
-    <div v-if="hasLoadedData" class="hex-main-body">
+    <div v-else-if="hasLoadedData" class="hex-main-body">
       <div ref="scrollEl" class="hex-scroll" :class="{ 'no-select': isDragging }">
       <div class="hex-row header" :style="gridStyle">
         <div class="hx-off">{{ !diffRowsOnly && resyncEnabled ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
@@ -2847,6 +3649,199 @@ onUnmounted(() => {
         · UTF8={{ inspector.right.utf8 }}<template v-if="inspector.right.utf16"> · UTF16={{ inspector.right.utf16 }}</template>
         <template v-if="inspector.right.unixTime"> · Time={{ inspector.right.unixTime }}</template>
       </span>
+    </div>
+
+    <!-- Anchored 3-Way Byte Override Popover (viewport-clamped) -->
+    <div
+      v-if="threeWayBytePopover"
+      ref="threeWayBytePopoverEl"
+      class="hx-tw-popover"
+      data-testid="hex-tw-override-popover"
+      role="dialog"
+      :style="{ left: `${threeWayBytePopover.x}px`, top: `${threeWayBytePopover.y + 8}px` }"
+      :aria-label="tr('选择合并字节来源', 'Pick merged byte source')"
+    >
+      <div class="hx-pop-head">
+        <strong class="mono">0x{{ toOffsetHex(threeWayBytePopover.offset) }}</strong>
+        <span class="stat-pill" :class="threeWayBytePopover.status === 'conflict' ? 'red' : 'blue'">
+          {{ threeWayBytePopover.status }}
+        </span>
+        <button type="button" class="btn xs ghost" :aria-label="t('close')" @click="threeWayBytePopover = null">×</button>
+      </div>
+      <div class="hx-tw-pick-btns">
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-hex-tw-pick-left"
+          :disabled="threeWayBytePopover.leftVal == null"
+          @click="setThreeWayOverride(threeWayBytePopover.offset, threeWayBytePopover.leftVal)"
+        >
+          {{ tr('取左侧', 'Left') }} ({{ toHex(threeWayBytePopover.leftVal) }})
+        </button>
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-hex-tw-pick-right"
+          :disabled="threeWayBytePopover.rightVal == null"
+          @click="setThreeWayOverride(threeWayBytePopover.offset, threeWayBytePopover.rightVal)"
+        >
+          {{ tr('取右侧', 'Right') }} ({{ toHex(threeWayBytePopover.rightVal) }})
+        </button>
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-hex-tw-pick-base"
+          :disabled="threeWayBytePopover.baseVal == null"
+          @click="setThreeWayOverride(threeWayBytePopover.offset, threeWayBytePopover.baseVal)"
+        >
+          {{ tr('取基准', 'Base') }} ({{ toHex(threeWayBytePopover.baseVal) }})
+        </button>
+      </div>
+      <div class="hx-pop-row">
+        <input
+          v-model="threeWayCustomHexInput"
+          class="input mono"
+          style="width: 72px; height: 22px"
+          maxlength="4"
+          placeholder="00"
+          @keydown.enter.prevent="applyThreeWayCustomHexOverride"
+        />
+        <button type="button" class="btn xs primary" @click="applyThreeWayCustomHexOverride">
+          {{ tr('自定义覆写', 'Custom') }}
+        </button>
+        <button
+          v-if="threeWayOverrides.has(threeWayBytePopover.offset)"
+          type="button"
+          class="btn xs ghost"
+          @click="clearThreeWayOverride(threeWayBytePopover.offset)"
+        >
+          {{ tr('还原', 'Reset') }}
+        </button>
+      </div>
+    </div>
+
+    <!-- IPS / BPS Binary Patch Export & Apply Modal -->
+    <div
+      v-if="showBinaryPatchModal"
+      class="hx-info-overlay"
+      role="dialog"
+      aria-modal="true"
+      data-testid="hex-binary-patch-modal"
+      @click.self="showBinaryPatchModal = false"
+    >
+      <div class="hx-info-card hx-patch-card">
+        <div class="hx-info-head">
+          <Icon name="patchApply" :size="15" />
+          <strong>{{ tr('二进制补丁工具 (IPS / BPS)', 'Binary Patch Workbench (IPS / BPS)') }}</strong>
+          <div style="flex: 1" />
+          <button
+            type="button"
+            class="btn xs ghost"
+            :aria-label="t('close')"
+            @click="showBinaryPatchModal = false"
+          >
+            ×
+          </button>
+        </div>
+        <div class="hx-info-body hx-patch-body">
+          <!-- Section 1: Export Left -> Right as IPS/BPS -->
+          <section class="hx-patch-section">
+            <div class="hx-patch-sec-title">
+              <strong>1. {{ tr('导出当前差异补丁 (左 → 右)', 'Export Diff Patch (Left → Right)') }}</strong>
+              <span class="stat-pill mono">Left → Right</span>
+            </div>
+            <div class="hx-patch-desc">
+              {{ tr('将左侧文件到右侧文件的字节差异编码为标准 .bps（支持大文件与三重 CRC32 校验）或 .ips 补丁文件。', 'Encode Left → Right byte differences as a standard .bps (arbitrary size + 3x CRC32 verification) or .ips patch.') }}
+            </div>
+            <div class="hx-patch-row">
+              <select
+                v-model="patchExportFormat"
+                class="select sm-select"
+                data-testid="select-hex-patch-format"
+              >
+                <option value="bps">BPS (.bps · CRC32)</option>
+                <option value="ips">IPS (.ips · ≤16 MiB)</option>
+              </select>
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-hex-export-patch"
+                :disabled="patchExportBusy || !leftPathIn.trim() || !rightPathIn.trim()"
+                @click="handleExportBinaryPatch"
+              >
+                <Icon name="export" :size="12" />
+                {{ patchExportBusy ? tr('生成中…', 'Exporting…') : tr('导出补丁文件', 'Export Patch') }}
+              </button>
+            </div>
+            <div v-if="lastExportPatchReport" class="hx-patch-report mono">
+              <div>
+                <span class="stat-pill green">{{ lastExportPatchReport.format.toUpperCase() }}</span>
+                {{ lastExportPatchReport.patchPath }}
+              </div>
+              <div class="hx-patch-meta">
+                {{ tr('补丁体积', 'Patch Size') }}: {{ formatBytes(lastExportPatchReport.patchSize) }}
+                · {{ tr('块数', 'Hunks') }}: {{ lastExportPatchReport.hunkCount }}
+                · Src CRC32: {{ lastExportPatchReport.sourceCrc32 }}
+                · Dst CRC32: {{ lastExportPatchReport.targetCrc32 }}
+                · Patch CRC32: {{ lastExportPatchReport.patchCrc32 }}
+              </div>
+            </div>
+          </section>
+
+          <!-- Section 2: Apply IPS/BPS Patch onto Left -->
+          <section class="hx-patch-section">
+            <div class="hx-patch-sec-title">
+              <strong>2. {{ tr('将已有补丁应用到左侧文件', 'Apply Existing Patch onto Left File') }}</strong>
+              <span class="stat-pill blue mono">Left + Patch → Output</span>
+            </div>
+            <div class="hx-patch-desc">
+              {{ tr('自动识别 .bps 或 .ips 格式，将补丁应用至左侧源文件并输出新二进制文件，BPS 格式自动校验源码与目标 CRC32。', 'Auto-detects .bps or .ips format, applies onto Left source file to produce a new binary, with automatic CRC32 verification for BPS.') }}
+            </div>
+            <div class="hx-patch-row">
+              <input
+                v-model="applyPatchPathIn"
+                class="input mono"
+                style="flex: 1"
+                data-testid="input-hex-apply-patch-path"
+                :placeholder="tr('选择 .bps 或 .ips 补丁文件路径...', 'Select .bps or .ips patch file path...')"
+              />
+              <button type="button" class="btn sm" @click="browsePatchFile">{{ t('browse') }}</button>
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-hex-apply-patch"
+                :disabled="patchApplyBusy || !leftPathIn.trim() || !applyPatchPathIn.trim()"
+                @click="handleApplyBinaryPatch"
+              >
+                <Icon name="check" :size="12" />
+                {{ patchApplyBusy ? tr('应用中…', 'Applying…') : tr('应用补丁并保存', 'Apply Patch') }}
+              </button>
+            </div>
+            <div v-if="lastApplyPatchReport" class="hx-patch-report mono">
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                <span class="stat-pill" :class="lastApplyPatchReport.crcVerified ? 'green' : 'blue'">
+                  {{ lastApplyPatchReport.crcVerified ? tr('✓ CRC32 校验通过', '✓ CRC32 Verified') : lastApplyPatchReport.format.toUpperCase() }}
+                </span>
+                <span>{{ lastApplyPatchReport.outputPath }}</span>
+                <button
+                  type="button"
+                  class="btn xs"
+                  style="margin-inline-start: auto"
+                  @click="loadPatchedOutputToRight"
+                >
+                  {{ tr('加载到右侧对比', 'Load to Right Side') }}
+                </button>
+              </div>
+              <div class="hx-patch-meta">
+                {{ tr('输出体积', 'Output Size') }}: {{ formatBytes(lastApplyPatchReport.outputSize) }}
+                · {{ tr('应用块数', 'Hunks') }}: {{ lastApplyPatchReport.appliedHunks }}
+                · Output CRC32: {{ lastApplyPatchReport.outputCrc32 }}
+                · SHA-256: {{ lastApplyPatchReport.outputSha256.slice(0, 16) }}…
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
     </div>
 
     <!-- Version / Audio Metadata Inspector Modal -->
@@ -3308,5 +4303,257 @@ onUnmounted(() => {
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 12.5px;
+}
+
+/* Persisted Offset Bookmark Popover */
+.hx-pop-anchor {
+  position: relative;
+  display: inline-flex;
+}
+.hx-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 340px;
+  max-width: 92vw;
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-modal);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hx-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.8px;
+  color: var(--text-primary);
+}
+.hx-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.hx-pop-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  font-size: 11.5px;
+}
+.hx-pop-empty {
+  font-size: 11.2px;
+  color: var(--text-muted);
+  padding: 6px 2px;
+}
+.hx-pop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.hx-pop-bm-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.hx-pop-bm-jump {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border-radius: 5px;
+  padding: 3px 6px;
+  cursor: pointer;
+  font-size: 11.2px;
+  text-align: left;
+}
+.hx-pop-bm-jump:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+.hx-pop-bm-off {
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+.hx-pop-bm-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hx-pop-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 3-Way Hex Compare & Auto-Merge */
+.hex-three-way-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+}
+.hx-tw-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hx-tw-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hx-tw-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.hx-tw-conflict-chip {
+  border: 1px solid var(--diff-red);
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10.8px;
+  cursor: pointer;
+}
+.hx-tw-conflict-chip:hover {
+  filter: brightness(1.06);
+}
+.hx-tw-grid-row {
+  display: grid;
+  grid-template-columns: 82px repeat(4, minmax(220px, max-content));
+  align-items: center;
+  gap: 12px;
+  padding: 2px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: pre;
+}
+.hx-tw-grid-row.header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-toolbar);
+  color: var(--text-secondary);
+  font-weight: 600;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.hx-tw-col-hdr {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+}
+.hx-b.tw-autoLeft {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+  font-weight: 600;
+}
+.hx-b.tw-autoRight {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+  font-weight: 600;
+}
+.hx-b.tw-autoBothSame {
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+  font-weight: 600;
+}
+.hx-b.tw-conflict {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--diff-red) 55%, transparent);
+}
+.hx-b.tw-overridden {
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px var(--diff-amber);
+}
+.hx-tw-popover {
+  position: fixed;
+  z-index: 130;
+  width: 290px;
+  max-width: 92vw;
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-modal);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hx-tw-pick-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+/* IPS / BPS Binary Patch Modal */
+.hx-patch-card {
+  width: min(680px, 94vw);
+}
+.hx-patch-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+}
+.hx-patch-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+.hx-patch-sec-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.hx-patch-desc {
+  font-size: 11.6px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.hx-patch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hx-patch-report {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.2px;
+  word-break: break-all;
+}
+.hx-patch-meta {
+  color: var(--text-secondary);
 }
 </style>

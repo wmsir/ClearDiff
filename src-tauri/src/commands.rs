@@ -7,26 +7,28 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use cleardiff_core::{
     append_audit_event, apply_document_extraction_with_options, apply_large_text_window_edits,
     apply_reg_edits_to_file, apply_reg_edits_to_live_key, apply_signed_revocation_attestation,
-    archive_kind_from_name, clean_display_path, clear_seat_lease,
+    archive_kind_from_name, clean_display_path, clear_seat_lease, compare_office_pages_visual,
     compare_pdf_pages_visual_with_renderer, compare_registry_sources, convert_file_for_compare,
     create_bak_backup_if_enabled, decode_bytes, detect_language_from_path, detect_local_ocr_engine,
     detect_session_kind, effective_text_limit_bytes, encode_text, enforce_policy_on_preferences,
-    export_large_text_patch, find_matching_conversion_rule, find_next_large_text_diff_window,
-    import_external_config, inspect_pdf_pages, install_license, is_live_registry_path,
-    is_probably_binary, list_live_registry_hives, load_enterprise_policy, load_license_status,
-    load_seat_lease, now_epoch_ms, read_active_license_token, read_large_text_window_pair,
-    read_recent_audit_entries, read_text_file_with_options, remove_workspace_license,
-    render_pdf_page_png_with_renderer, resolve_user_path, run_local_ocr_on_image,
-    run_local_ocr_on_pdf, save_cached_crl, save_seat_lease, search_large_text_file,
-    split_archive_virtual_path, split_nested_archive_virtual_path, verify_audit_log,
-    verify_seat_lease_token, verify_signed_crl, write_text_file, AppPreferences, ArchiveKind,
-    AuditLogEntry, AuditVerifyReport, ConvertedFileResult, DocumentExtractOptions,
-    EffectivePolicyDto, FileFormatConversionRule, FolderFilterPreset, LargeTextEditSummary,
-    LargeTextLineEdit, LargeTextPatchSummary, LargeTextSearchResult, LargeTextWindowPair,
+    export_docx_redline_file, export_large_text_patch, find_matching_conversion_rule,
+    find_next_large_text_diff_window, import_external_config, inspect_pdf_pages, install_license,
+    is_live_registry_path, is_probably_binary, list_live_registry_hives, load_enterprise_policy,
+    load_license_status, load_seat_lease, now_epoch_ms, read_active_license_token,
+    read_large_text_three_way_window, read_large_text_window_pair, read_recent_audit_entries,
+    read_text_file_with_options, remove_workspace_license, render_pdf_page_png_with_renderer,
+    replace_in_large_text_file, resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf,
+    save_cached_crl, save_seat_lease, search_large_text_file, split_archive_virtual_path,
+    split_nested_archive_virtual_path, verify_audit_log, verify_seat_lease_token,
+    verify_signed_crl, write_text_file, AppPreferences, ArchiveKind, AuditLogEntry,
+    AuditVerifyReport, ConvertedFileResult, DiffReviewComment, DocumentExtractOptions,
+    DocxRedlineParagraph, DocxRedlineRun, EffectivePolicyDto, FileFormatConversionRule,
+    FolderFilterPreset, LargeTextEditSummary, LargeTextLineEdit, LargeTextPatchSummary,
+    LargeTextReplaceReport, LargeTextSearchResult, LargeTextThreeWayWindow, LargeTextWindowPair,
     LicenseStatusDto, LineEnding, OcrEngineInfo, OcrEngineKind, OcrOptions, OcrResult,
-    PdfDocumentInfo, PdfPageVisualDiff, RegCompareResult, RegEditOp, RenderedPdfPage,
-    SavedSession, SavedWorkspace, SeatLeaseState, SessionKind, SessionStoreData, SignedCrlPayload,
-    TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
+    OfficeVisualPageCompare, PdfDocumentInfo, PdfPageVisualDiff, RegCompareResult, RegEditOp,
+    RenderedPdfPage, SavedSession, SavedWorkspace, SeatLeaseState, SessionKind, SessionStoreData,
+    SignedCrlPayload, TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
 };
 use cleardiff_remote::{
     build_remote_uri, compare_remote_folders_three_way, compare_sides_with_remote_cancellable,
@@ -35,36 +37,40 @@ use cleardiff_remote::{
     normalize_remote_rel_path, parse_ssh_config_for_host, plan_remote_folder_sync,
     read_remote_file, read_remote_file_range, read_remote_text_document, refresh_cloud_oauth_token,
     rename_remote_entry, save_remote_snapshot, set_remote_mtime, start_cloud_oauth_loopback_flow,
-    sync_remote_to_remote, write_remote_text_document, AwsProfileCredentials,
-    CloudOAuthStartRequest, CloudOAuthTokenSet, KnownHostEntry, RemoteConnectionConfig,
-    RemoteEntry, RemoteFolderSyncOptions, RemoteProfile, RemoteProtocol, RemoteRangeChunk,
-    RemoteRecursiveCopyReport, RemoteSecret, RemoteSyncDirection, RemoteTestResult,
-    RemoteToRemoteSyncRequest, RemoteToRemoteSyncResult, SideSource, SshConfigHint,
-    DEFAULT_CHECKPOINT_FILENAME,
+    svn_blame, svn_diff, svn_log, sync_remote_to_remote, write_remote_text_document,
+    AwsProfileCredentials, CloudOAuthStartRequest, CloudOAuthTokenSet, KnownHostEntry,
+    RemoteConnectionConfig, RemoteEntry, RemoteFolderSyncOptions, RemoteProfile, RemoteProtocol,
+    RemoteRangeChunk, RemoteRecursiveCopyReport, RemoteSecret, RemoteSyncDirection,
+    RemoteTestResult, RemoteToRemoteSyncRequest, RemoteToRemoteSyncResult, SideSource,
+    SshConfigHint, SvnBlameLine, SvnLogEntry, DEFAULT_CHECKPOINT_FILENAME,
 };
 use cleardiff_diff::{
     apply_patch_text, apply_patch_to_directory, build_patch_side_by_side_preview, compare_semantic,
     compute_line_detail_alignment, dedupe_lines, diff_texts,
-    export_document_redline_html_localized, export_text_diff_html_localized,
+    export_document_redline_html_localized, export_document_redline_html_with_comments,
+    export_text_diff_html_localized, export_text_diff_html_with_comments,
     export_three_way_merge_html_localized, export_unified_patch, format_structured_text,
     merge_three_way_structured, merge_three_way_with_anchors, merge_three_way_with_options,
-    merge_two_way_lines, parse_unified_patch, DirectoryPatchResult, LineDetailAlignment,
-    MergeOptions, PatchApplyOptions, PatchApplyResult, PatchVisualPreview, SemanticDiffResult,
-    StructuredFormat, StructuredMergeResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult,
-    TwoWayMergeResult, UnifiedPatch,
+    merge_two_way_lines, parse_unified_patch, DiffRowKind, DirectoryPatchResult,
+    LineDetailAlignment, MergeOptions, PatchApplyOptions, PatchApplyResult, PatchVisualPreview,
+    ReportReviewComment, SemanticDiffResult, StructuredFormat, StructuredMergeResult,
+    TextDiffOptions, TextDiffResult, ThreeWayMergeResult, TwoWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
-    analyze_folder_insights, apply_archive_batch_ops_any, batch_rename_entries, compare_folders,
-    compare_folders_three_way, compare_folders_with_control, compute_file_checksum,
-    copy_entries_to_folder, copy_file_into_zip, copy_folder_structure_only, copy_path,
-    create_dir_path, delete_path_with_mode, delete_zip_entry, execute_folder_merge_with_options,
-    execute_folder_sync_with_config, export_folder_diff_csv, export_folder_diff_html_localized,
-    export_folder_diff_patch, export_linked_folder_html_report, export_sync_plan_html_localized,
-    find_duplicate_files_cancellable, list_nested_archive_entries, list_portable_devices,
-    move_path, plan_folder_sync, read_nested_archive_entry_bytes, rename_path, rename_zip_entry,
-    save_folder_snapshot, touch_path, validate_zip_inner_path, write_zip_entry,
-    ArchiveWriteSummary, BatchRenameOptions, BatchRenameReport, CopyStructureReport,
-    CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
+    analyze_folder_insights, apply_archive_batch_ops_any, batch_rename_entries,
+    build_sync_state_db_from_compare, compare_folders, compare_folders_three_way,
+    compare_folders_with_control, compute_file_checksum, copy_entries_to_folder,
+    copy_file_into_zip, copy_folder_structure_only, copy_path, create_dir_path,
+    default_sync_state_db_path, delete_path_with_mode, delete_zip_entry,
+    execute_folder_merge_with_options, execute_folder_sync_with_config, export_folder_diff_csv,
+    export_folder_diff_html_localized, export_folder_diff_patch, export_linked_folder_html_report,
+    export_sync_plan_html_localized, find_duplicate_files_cancellable, generate_checksum_manifest,
+    list_nested_archive_entries, list_portable_devices, load_sync_state_db, move_path,
+    plan_folder_sync, plan_stateful_two_way_sync, read_nested_archive_entry_bytes, rename_path,
+    rename_zip_entry, save_folder_snapshot, save_sync_state_db, touch_path,
+    validate_zip_inner_path, verify_checksum_manifest, write_zip_entry, ArchiveWriteSummary,
+    BatchRenameOptions, BatchRenameReport, ChecksumManifestResult, ChecksumVerifyReport,
+    CopyStructureReport, CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
     FolderCompareProgress, FolderCompareResult, FolderInsightsReport, FolderMergePlan,
     FolderMergeReport, LinkedHtmlReportResult, NestedArchiveEntry, PortableDeviceInfo,
     SyncActionItem, SyncActionKind, SyncExecutionReport, SyncOptions, SyncPlan, SyncPreset,
@@ -73,38 +79,47 @@ use cleardiff_fs::{
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
     configure_git_external_tool, export_git_diff_html_localized, export_git_diff_patch,
-    find_git_merge_base, get_git_file_blame, get_git_file_history, get_git_status_entries,
-    git_abort_merge, git_cherry_pick, git_commit_staged, git_create_branch, git_delete_branch,
-    git_fetch_remote, git_list_submodules, git_mark_conflict_resolved, git_merge_branch,
-    git_pull_remote, git_push_remote, git_stage_hunk, git_stash_apply, git_stash_drop,
-    git_stash_pop, git_stash_push, git_switch_branch, inspect_git_repo, parse_git_virtual_path,
+    fetch_pr_diff_patch, find_git_merge_base, get_git_file_blame, get_git_file_history,
+    get_git_status_entries, git_abort_merge, git_abort_rebase, git_cherry_pick, git_commit_amend,
+    git_commit_staged, git_continue_rebase, git_create_branch, git_delete_branch, git_fetch_remote,
+    git_list_reflog, git_list_submodules, git_list_worktrees, git_mark_conflict_resolved,
+    git_merge_branch, git_pull_remote, git_push_remote, git_rebase_todo_preview,
+    git_run_interactive_rebase, git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_pop,
+    git_stash_push, git_switch_branch, inspect_git_repo, parse_git_virtual_path,
     read_git_conflict_stages, read_git_file_content, search_git_commits, stage_git_file,
     unstage_git_file, GitActionResult, GitBlameLine, GitCommitInfo, GitCommitResult,
-    GitCompareResult, GitConflictStages, GitRepoInfo, GitStatusEntry, GitSubmoduleStatus,
-    GIT_EMPTY_TREE_SHA, REF_INDEX, REF_WORKING_TREE,
+    GitCompareResult, GitConflictStages, GitRebaseStep, GitReflogEntry, GitRepoInfo,
+    GitStatusEntry, GitSubmoduleStatus, GitWorktreeEntry, PrDiffPatchResult, GIT_EMPTY_TREE_SHA,
+    REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
-    apply_hex_edits, compute_hex_checksums, compute_hex_entropy_profile,
-    export_hex_diff_html_localized, extract_and_compare_strings, find_and_replace_hex,
-    find_hex_pattern, find_next_hex_diff, inspect_binary_structure, patch_hex_file,
-    read_hex_diff_only_page, read_hex_dual_slice, read_hex_page, scan_hex_aligned, scan_hex_diff,
-    BinaryStructureReport, HexAlignedScan, HexBytePatch, HexChecksumReport, HexDiffOnlyPage,
-    HexDiffRange, HexDualSlice, HexEditOp, HexEditResult, HexEntropyProfile, HexPageResult,
-    HexReplaceReport, HexResyncOptions, HexScanSummary, HexSearchMode, HexStringsCompareResult,
-    MAX_HEX_PAGE_BYTES,
+    apply_binary_patch, apply_hex_edits, compute_hex_checksums, compute_hex_entropy_profile,
+    disassemble_hex_slice, export_binary_patch, export_hex_diff_html_localized,
+    extract_and_compare_strings, find_and_replace_hex, find_hex_pattern, find_next_hex_diff,
+    inspect_binary_structure, merge_hex_three_way_file, parse_binary_with_custom_template,
+    patch_hex_file, read_hex_diff_only_page, read_hex_dual_slice, read_hex_page,
+    read_hex_three_way_page, scan_hex_aligned, scan_hex_diff, BinaryPatchApplyReport,
+    BinaryPatchReport, BinaryStructureReport, DisasmInstruction, HexAlignedScan, HexBytePatch,
+    HexChecksumReport, HexDiffOnlyPage, HexDiffRange, HexDualSlice, HexEditOp, HexEditResult,
+    HexEntropyProfile, HexPageResult, HexReplaceReport, HexResyncOptions, HexScanSummary,
+    HexSearchMode, HexStringsCompareResult, HexThreeWayMergeReport, HexThreeWayPage,
+    DEFAULT_HEX_PAGE_BYTES, MAX_HEX_PAGE_BYTES,
 };
 use cleardiff_media::{
-    auto_align_images, compare_file_info, compare_image_metadata, compare_images,
-    compare_images_with_options, export_image_diff_html_localized, FileInfoCompare,
-    ImageAlignResult, ImageCompareOptions, ImageCompareResult, ImageMetadataCompare,
-    ImageMetadataCompareResult,
+    auto_align_images, compare_audio_waveforms, compare_file_info, compare_image_metadata,
+    compare_images, compare_images_with_options, compose_three_way_image_merge,
+    export_image_diff_html_localized, AudioWaveformCompareResult, FileInfoCompare,
+    ImageAlignResult, ImageCompareOptions, ImageCompareResult, ImageCompositeRegion, ImageMetaDto,
+    ImageMetadataCompare, ImageMetadataCompareResult,
 };
 use cleardiff_table::{
-    apply_table_structural_edits, compare_table_files, compare_tables, compare_workbook_sheets,
+    apply_table_structural_edits, compare_sqlite_schemas, compare_table_files, compare_tables,
+    compare_workbook_sheets, compile_table_filter_expr, compute_table_group_by,
     export_merged_table_file, export_table_as_xlsx, export_table_diff_html_localized,
     is_table_editable, load_table_from_text_with_options, merge_tables_three_way,
-    save_table_cell_edits_for_sheet, SheetDiffSummary, TableCellEdit, TableCompareOptions,
-    TableCompareResult, TableEditResult, TableMergeResult, TableStructuralEdit,
+    save_table_cell_edits_for_sheet, SheetDiffSummary, SqliteSchemaDiffResult, TableCellEdit,
+    TableCompareOptions, TableCompareResult, TableEditResult, TableGroupByResult, TableMergeResult,
+    TableStructuralEdit,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -142,6 +157,17 @@ pub struct AppInfoDto {
     pub distribution_channel: String,
 }
 
+pub struct RealtimeSyncWatchHandle {
+    _watcher: notify::RecommendedWatcher,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl RealtimeSyncWatchHandle {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+}
+
 pub struct AppState {
     pub workspace_dir: PathBuf,
     pub portable: bool,
@@ -153,6 +179,8 @@ pub struct AppState {
     pub pending_license_imports: Mutex<Vec<LicenseImportIntent>>,
     pub open_compare_listener_ready: AtomicBool,
     pub watcher: WatcherManager,
+    pub realtime_watchers: Arc<Mutex<HashMap<String, RealtimeSyncWatchHandle>>>,
+    pub detached_sessions: Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>,
     pub clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
     pub cancel_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
@@ -173,8 +201,18 @@ impl AppState {
             pending_license_imports: Mutex::new(Vec::new()),
             open_compare_listener_ready: AtomicBool::new(false),
             watcher: WatcherManager::new(),
+            realtime_watchers: Arc::new(Mutex::new(HashMap::new())),
+            detached_sessions: Arc::new(Mutex::new(HashMap::new())),
             clipboard: Arc::new(Mutex::new(None)),
             cancel_jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn stop_all_realtime_watchers(&self) {
+        if let Ok(mut map) = self.realtime_watchers.lock() {
+            for (_, handle) in map.drain() {
+                handle.stop();
+            }
         }
     }
 
@@ -2883,6 +2921,7 @@ pub async fn plan_folder_sync_cmd(
     right_root: String,
     preset: SyncPreset,
     options: Option<FolderCompareOptions>,
+    use_stateful_two_way_db: Option<bool>,
 ) -> Result<SyncPlan, String> {
     if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
         let dir = state.workspace_dir.clone();
@@ -2898,12 +2937,27 @@ pub async fn plan_folder_sync_cmd(
         .await
         .map_err(map_err)?;
     }
+    let state_dir = state.workspace_dir.join("sync-state");
+    let use_stateful = use_stateful_two_way_db == Some(true) && preset == SyncPreset::TwoWayUpdate;
     tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
         let opts = options.unwrap_or_default();
         let cmp = compare_folders(&l, &r, &opts)?;
-        Ok::<SyncPlan, cleardiff_core::CoreError>(plan_folder_sync(&cmp, preset))
+        if use_stateful {
+            let db_path = default_sync_state_db_path(
+                &state_dir,
+                &clean_display_path(&l),
+                &clean_display_path(&r),
+            );
+            let prev_db = load_sync_state_db(&db_path)?;
+            Ok::<SyncPlan, cleardiff_core::CoreError>(plan_stateful_two_way_sync(
+                &cmp,
+                prev_db.as_ref(),
+            ))
+        } else {
+            Ok::<SyncPlan, cleardiff_core::CoreError>(plan_folder_sync(&cmp, preset))
+        }
     })
     .await
     .map_err(map_err)?
@@ -2921,6 +2975,10 @@ pub async fn execute_folder_sync_cmd(
     backup_dir: Option<String>,
     sync_permissions: Option<bool>,
     verify_after_copy: Option<bool>,
+    use_stateful_two_way_db: Option<bool>,
+    max_bytes_per_sec: Option<u64>,
+    max_parallel_jobs: Option<usize>,
+    sync_win_attributes: Option<bool>,
 ) -> Result<SyncExecutionReport, String> {
     let pref_perm = state
         .store
@@ -2937,6 +2995,10 @@ pub async fn execute_folder_sync_cmd(
         .map(str::to_string);
     let sync_perms = sync_permissions.unwrap_or(false);
     let verify_copy = verify_after_copy.unwrap_or(false);
+    let save_stateful_db = use_stateful_two_way_db == Some(true);
+    let bps_cap = max_bytes_per_sec.filter(|&v| v > 0);
+    let jobs_cap = max_parallel_jobs.filter(|&v| v > 0);
+    let sync_win_attrs = sync_win_attributes.unwrap_or(false);
 
     if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
         let left_is_remote = is_remote_uri(&left_root);
@@ -3018,16 +3080,32 @@ pub async fn execute_folder_sync_cmd(
     }
     let l_after = left_root.clone();
     let r_after = right_root.clone();
+    let state_dir = state.workspace_dir.join("sync-state");
     let sync_opts = SyncOptions {
         permanent_delete: perm,
         backup_dir: clean_backup_dir,
         sync_permissions: sync_perms,
         verify_after_copy: verify_copy,
+        max_bytes_per_sec: bps_cap,
+        max_parallel_jobs: jobs_cap,
+        sync_win_attributes: sync_win_attrs,
     };
     let res = tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
-        execute_folder_sync_with_config(&l, &r, &items, &sync_opts)
+        let exec = execute_folder_sync_with_config(&l, &r, &items, &sync_opts)?;
+        if save_stateful_db && exec.errors.is_empty() && exec.verification_failures == 0 {
+            let post_cmp = compare_folders(&l, &r, &FolderCompareOptions::default())?;
+            let db = build_sync_state_db_from_compare(&post_cmp);
+            let _ = std::fs::create_dir_all(&state_dir);
+            let db_path = default_sync_state_db_path(
+                &state_dir,
+                &clean_display_path(&l),
+                &clean_display_path(&r),
+            );
+            save_sync_state_db(&db_path, &db)?;
+        }
+        Ok::<SyncExecutionReport, cleardiff_core::CoreError>(exec)
     })
     .await
     .map_err(map_err)?
@@ -3047,7 +3125,7 @@ pub async fn execute_folder_sync_cmd(
         },
         vec![l_after, r_after],
         format!(
-            "copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}, sync_perms={}, verified={}, verify_failures={}",
+            "copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}, sync_perms={}, sync_win_attrs={}, stateful={}, verified={}, verify_failures={}",
             res.copied_files,
             res.deleted_items,
             res.backed_up_count,
@@ -3055,6 +3133,8 @@ pub async fn execute_folder_sync_cmd(
             res.bytes_transferred,
             perm,
             sync_perms,
+            sync_win_attrs,
+            save_stateful_db,
             res.verified_files,
             res.verification_failures
         ),
@@ -7998,6 +8078,1504 @@ pub async fn extract_hex_strings_cmd(
     .map_err(map_err)?
 }
 
+// ============================================================================
+// ClearDiff v1.12.0 Commands: DOCX Redline, Review Comments HTML, Office Visual
+// Page Diff, Large-Text Replace & 3-Way Window, Real-Time Auto-Sync Watch,
+// Checksum Manifests, Win11 Sparse Context Menu, SQLite Schema DDL Diff, Table
+// Filter/Group-By, 3-Way Image Composite, Audio Waveform Diff, 3-Way Hex &
+// IPS/BPS Binary Patch & Custom Struct Template & Disassembler, Git Advanced /
+// PR Diff URL, SVN Workbench, and Detached Tear-Off Session Windows
+// ============================================================================
+
+/// Converts a computed `TextDiffResult` (aligned rows + inline spans) into ordered
+/// `DocxRedlineParagraph`s suitable for native WordprocessingML tracked-changes export.
+pub(crate) fn diff_result_to_docx_redline_paragraphs(
+    diff: &TextDiffResult,
+) -> Vec<DocxRedlineParagraph> {
+    let mut paragraphs = Vec::with_capacity(diff.rows.len());
+    for row in &diff.rows {
+        match row.kind {
+            DiffRowKind::Equal | DiffRowKind::Unimportant => {
+                let text = row
+                    .right_text
+                    .clone()
+                    .or_else(|| row.left_text.clone())
+                    .unwrap_or_default();
+                paragraphs.push(DocxRedlineParagraph {
+                    line_no: row.right_line_no.or(row.left_line_no),
+                    runs: vec![DocxRedlineRun {
+                        kind: "equal".to_string(),
+                        text,
+                    }],
+                });
+            }
+            DiffRowKind::LeftOnly => {
+                paragraphs.push(DocxRedlineParagraph {
+                    line_no: row.left_line_no,
+                    runs: vec![DocxRedlineRun {
+                        kind: "delete".to_string(),
+                        text: row.left_text.clone().unwrap_or_default(),
+                    }],
+                });
+            }
+            DiffRowKind::RightOnly => {
+                paragraphs.push(DocxRedlineParagraph {
+                    line_no: row.right_line_no,
+                    runs: vec![DocxRedlineRun {
+                        kind: "insert".to_string(),
+                        text: row.right_text.clone().unwrap_or_default(),
+                    }],
+                });
+            }
+            DiffRowKind::Changed => {
+                let mut runs = Vec::new();
+                if let (Some(l_spans), Some(r_spans)) =
+                    (row.left_spans.as_deref(), row.right_spans.as_deref())
+                {
+                    let mut li = 0usize;
+                    let mut ri = 0usize;
+                    while li < l_spans.len() || ri < r_spans.len() {
+                        while li < l_spans.len() && l_spans[li].changed {
+                            if !l_spans[li].text.is_empty() {
+                                runs.push(DocxRedlineRun {
+                                    kind: "delete".to_string(),
+                                    text: l_spans[li].text.clone(),
+                                });
+                            }
+                            li += 1;
+                        }
+                        while ri < r_spans.len() && r_spans[ri].changed {
+                            if !r_spans[ri].text.is_empty() {
+                                runs.push(DocxRedlineRun {
+                                    kind: "insert".to_string(),
+                                    text: r_spans[ri].text.clone(),
+                                });
+                            }
+                            ri += 1;
+                        }
+                        if li < l_spans.len()
+                            && ri < r_spans.len()
+                            && !l_spans[li].changed
+                            && !r_spans[ri].changed
+                        {
+                            if !r_spans[ri].text.is_empty() {
+                                runs.push(DocxRedlineRun {
+                                    kind: "equal".to_string(),
+                                    text: r_spans[ri].text.clone(),
+                                });
+                            }
+                            li += 1;
+                            ri += 1;
+                        } else if li < l_spans.len() {
+                            if !l_spans[li].text.is_empty() {
+                                runs.push(DocxRedlineRun {
+                                    kind: if l_spans[li].changed {
+                                        "delete"
+                                    } else {
+                                        "equal"
+                                    }
+                                    .to_string(),
+                                    text: l_spans[li].text.clone(),
+                                });
+                            }
+                            li += 1;
+                        } else if ri < r_spans.len() {
+                            if !r_spans[ri].text.is_empty() {
+                                runs.push(DocxRedlineRun {
+                                    kind: if r_spans[ri].changed {
+                                        "insert"
+                                    } else {
+                                        "equal"
+                                    }
+                                    .to_string(),
+                                    text: r_spans[ri].text.clone(),
+                                });
+                            }
+                            ri += 1;
+                        }
+                    }
+                } else {
+                    if let Some(ref lt) = row.left_text {
+                        if !lt.is_empty() {
+                            runs.push(DocxRedlineRun {
+                                kind: "delete".to_string(),
+                                text: lt.clone(),
+                            });
+                        }
+                    }
+                    if let Some(ref rt) = row.right_text {
+                        if !rt.is_empty() {
+                            runs.push(DocxRedlineRun {
+                                kind: "insert".to_string(),
+                                text: rt.clone(),
+                            });
+                        }
+                    }
+                }
+                if runs.is_empty() {
+                    runs.push(DocxRedlineRun {
+                        kind: "equal".to_string(),
+                        text: String::new(),
+                    });
+                }
+                paragraphs.push(DocxRedlineParagraph {
+                    line_no: row.right_line_no.or(row.left_line_no),
+                    runs,
+                });
+            }
+        }
+    }
+    paragraphs
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_docx_redline_cmd(
+    state: State<'_, AppState>,
+    output_path: String,
+    title: String,
+    author: String,
+    left_text: String,
+    right_text: String,
+    options: Option<TextDiffOptions>,
+    comments: Option<Vec<DiffReviewComment>>,
+) -> Result<usize, String> {
+    if is_remote_uri(&output_path) || is_readonly_virtual_path(&output_path) {
+        return Err(
+            "无法将修订文档写入只读虚拟路径或远程路径 / Cannot write DOCX redline to read-only virtual or remote path"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&output_path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let out_audit = output_path.clone();
+    let review_comments = comments.unwrap_or_default();
+    let comment_count = review_comments.len();
+    let written = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_user_path(&output_path)?;
+        let mut opts = options.unwrap_or_default();
+        opts.compute_inline = true;
+        let diff = diff_texts(&left_text, &right_text, &opts);
+        let paragraphs = diff_result_to_docx_redline_paragraphs(&diff);
+        export_docx_redline_file(
+            &clean_display_path(&resolved),
+            &title,
+            &author,
+            &paragraphs,
+            &review_comments,
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(p) = resolve_user_path(&out_audit) {
+        state.watcher.mark_self_write(&p);
+    }
+    state.record_audit(
+        "export_docx_redline",
+        "ok",
+        vec![out_audit],
+        format!("bytes={written}, comments={comment_count}"),
+    );
+    Ok(written)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_text_diff_html_with_comments_cmd(
+    state: State<'_, AppState>,
+    left_title: String,
+    right_title: String,
+    left_text: String,
+    right_text: String,
+    options: Option<TextDiffOptions>,
+    comments: Option<Vec<ReportReviewComment>>,
+    locale: Option<String>,
+) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    let review_comments = comments.unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let opts = options.unwrap_or_default();
+        let diff = diff_texts(&left_text, &right_text, &opts);
+        export_text_diff_html_with_comments(
+            &left_title,
+            &right_title,
+            &diff,
+            &review_comments,
+            &active_locale,
+        )
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_document_redline_html_with_comments_cmd(
+    state: State<'_, AppState>,
+    left_title: String,
+    right_title: String,
+    left_text: String,
+    right_text: String,
+    options: Option<TextDiffOptions>,
+    comments: Option<Vec<ReportReviewComment>>,
+    locale: Option<String>,
+) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    let review_comments = comments.unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let opts = options.unwrap_or_default();
+        let diff = diff_texts(&left_text, &right_text, &opts);
+        export_document_redline_html_with_comments(
+            &left_title,
+            &right_title,
+            &diff,
+            &review_comments,
+            &active_locale,
+        )
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_office_pages_visual_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    page_index: usize,
+) -> Result<OfficeVisualPageCompare, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<OfficeVisualPageCompare, String> {
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, false)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, false)?;
+        compare_office_pages_visual(
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            page_index,
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_in_large_text_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    query: String,
+    replacement: String,
+    case_sensitive: bool,
+    is_regex: bool,
+    max_replacements: Option<usize>,
+    create_bak: Option<bool>,
+) -> Result<LargeTextReplaceReport, String> {
+    if is_readonly_virtual_path(&path) || is_remote_uri(&path) {
+        return Err(
+            "无法直接流式替换只读虚拟路径或远程大文件 / Cannot stream-replace read-only virtual or remote file"
+                .into(),
+        );
+    }
+    let do_bak = create_bak.unwrap_or_else(|| should_create_bak_on_save(&state));
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let report = tokio::task::spawn_blocking(move || {
+        replace_in_large_text_file(
+            &path,
+            &query,
+            &replacement,
+            case_sensitive,
+            is_regex,
+            max_replacements.unwrap_or(0),
+            do_bak,
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&report.path));
+    state.record_audit(
+        "large_text_replace",
+        "ok",
+        vec![report.path.clone()],
+        format!(
+            "replacements={}, lines_modified={}, lines_scanned={}, truncated={}",
+            report.replacements_made,
+            report.lines_modified,
+            report.lines_scanned,
+            report.truncated
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn read_large_text_three_way_window_cmd(
+    base_path: String,
+    left_path: String,
+    right_path: String,
+    window_index: usize,
+    window_lines: Option<usize>,
+) -> Result<LargeTextThreeWayWindow, String> {
+    tokio::task::spawn_blocking(move || {
+        read_large_text_three_way_window(
+            &base_path,
+            &left_path,
+            &right_path,
+            window_index,
+            window_lines.unwrap_or(DEFAULT_CHUNK_LINES),
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+pub const REALTIME_SYNC_EVENT: &str = "cleardiff://realtime-sync-event";
+const MAX_REALTIME_SYNC_WATCHERS: usize = 16;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeSyncEventPayload {
+    pub watch_id: String,
+    pub left_root: String,
+    pub right_root: String,
+    pub status: String,
+    pub copied_files: usize,
+    pub deleted_items: usize,
+    pub skipped_items: usize,
+    pub bytes_transferred: u64,
+    pub conflict_count: usize,
+    pub errors: Vec<String>,
+    pub timestamp_ms: u64,
+}
+
+fn should_ignore_realtime_sync_path(path: &Path) -> bool {
+    if crate::watcher::should_ignore_path(path) {
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".cdsyncdb") || lower.starts_with(".cleardiff-tmp-") {
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn start_realtime_sync_watch_cmd(
+    watch_id: String,
+    left_root: String,
+    right_root: String,
+    preset: SyncPreset,
+    debounce_ms: Option<u64>,
+    sync_options: Option<SyncOptions>,
+    use_stateful_db: Option<bool>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    use notify::{Event, EventKind, RecursiveMode, Watcher};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+    use tauri::Emitter as _;
+
+    let clean_id = watch_id.trim().to_string();
+    if clean_id.is_empty() || clean_id.len() > 128 {
+        return Err("无效的实时同步监听标识 / Invalid realtime sync watchId".into());
+    }
+    if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
+        return Err(
+            "实时监控自动同步仅支持本地文件夹 / Real-time auto-sync watch supports local folders only"
+                .into(),
+        );
+    }
+
+    let pref_perm = state
+        .store
+        .read()
+        .map(|g| g.preferences.permanent_delete)
+        .unwrap_or(false);
+    let mut effective_sync_opts = sync_options.unwrap_or_default();
+    effective_sync_opts.permanent_delete =
+        !state.policy.disable_permanent_delete && effective_sync_opts.permanent_delete && pref_perm;
+    effective_sync_opts.backup_dir = effective_sync_opts
+        .backup_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let debounce = Duration::from_millis(debounce_ms.unwrap_or(1500).clamp(300, 60_000));
+    let max_coalesce = debounce.saturating_mul(3).min(Duration::from_secs(60));
+    let stateful = use_stateful_db == Some(true) && preset == SyncPreset::TwoWayUpdate;
+    let state_dir = state.workspace_dir.join("sync-state");
+    let watchers = Arc::clone(&state.realtime_watchers);
+    let tab_watcher = state.watcher.clone();
+
+    let (left_disp, right_disp) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+        let left_path = resolve_user_path(&left_root).map_err(map_err)?;
+        let right_path = resolve_user_path(&right_root).map_err(map_err)?;
+        if !left_path.is_dir() || !right_path.is_dir() {
+            return Err(
+                "实时同步需要两个已存在的本地文件夹 / Real-time sync requires two existing local directories"
+                    .into(),
+            );
+        }
+        let left_disp = clean_display_path(&left_path);
+        let right_disp = clean_display_path(&right_path);
+
+        // Stop existing watch under the same id before registering a replacement.
+        {
+            let mut map = watchers
+                .lock()
+                .map_err(|_| "实时同步状态锁异常 / Realtime watch state lock unavailable".to_string())?;
+            if let Some(prev) = map.remove(&clean_id) {
+                prev.stop();
+            }
+            if map.len() >= MAX_REALTIME_SYNC_WATCHERS {
+                return Err(format!(
+                    "实时同步监听任务数量已达上限 ({MAX_REALTIME_SYNC_WATCHERS}) / Maximum realtime sync watchers reached"
+                ));
+            }
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let suppress_until = Arc::new(Mutex::new(Instant::now()));
+        let (tx, rx) = mpsc::channel::<()>();
+
+        let cb_stop = Arc::clone(&stop_flag);
+        let cb_suppress = Arc::clone(&suppress_until);
+        let mut fs_watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if cb_stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(event) = res else {
+                return;
+            };
+            if !matches!(
+                event.kind,
+                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any
+            ) {
+                return;
+            }
+            if let Ok(until) = cb_suppress.lock() {
+                if Instant::now() < *until {
+                    return;
+                }
+            }
+            if event
+                .paths
+                .iter()
+                .any(|p| !should_ignore_realtime_sync_path(p))
+            {
+                let _ = tx.send(());
+            }
+        })
+        .map_err(|e| format!("无法初始化实时同步监听器 / Failed to create realtime watcher: {e}"))?;
+
+        fs_watcher
+            .watch(&left_path, RecursiveMode::Recursive)
+            .map_err(|e| format!("无法监听左侧目录 / Failed watching left folder: {e}"))?;
+        fs_watcher
+            .watch(&right_path, RecursiveMode::Recursive)
+            .map_err(|e| format!("无法监听右侧目录 / Failed watching right folder: {e}"))?;
+
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_suppress = Arc::clone(&suppress_until);
+        let worker_id = clean_id.clone();
+        let worker_left = left_path.clone();
+        let worker_right = right_path.clone();
+        let worker_left_disp = left_disp.clone();
+        let worker_right_disp = right_disp.clone();
+        let worker_app = app.clone();
+
+        std::thread::Builder::new()
+            .name(format!(
+                "cleardiff-rt-sync-{}",
+                worker_id.chars().take(16).collect::<String>()
+            ))
+            .spawn(move || {
+                let cmp_opts = FolderCompareOptions::default();
+                while rx.recv().is_ok() {
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let burst_start = Instant::now();
+                    loop {
+                        if worker_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match rx.recv_timeout(debounce) {
+                            Ok(()) => {
+                                if burst_start.elapsed() >= max_coalesce {
+                                    break;
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let ts_ms = now_epoch_ms();
+                    let run_res = (|| -> Result<RealtimeSyncEventPayload, String> {
+                        let cmp =
+                            compare_folders(&worker_left, &worker_right, &cmp_opts).map_err(map_err)?;
+                        let plan = if stateful {
+                            let db_path = default_sync_state_db_path(
+                                &state_dir,
+                                &worker_left_disp,
+                                &worker_right_disp,
+                            );
+                            let prev_db = load_sync_state_db(&db_path).map_err(map_err)?;
+                            plan_stateful_two_way_sync(&cmp, prev_db.as_ref())
+                        } else {
+                            plan_folder_sync(&cmp, preset)
+                        };
+
+                        let actionable = plan.items.iter().any(|item| item.enabled);
+                        if !actionable {
+                            return Ok(RealtimeSyncEventPayload {
+                                watch_id: worker_id.clone(),
+                                left_root: worker_left_disp.clone(),
+                                right_root: worker_right_disp.clone(),
+                                status: "idle".to_string(),
+                                copied_files: 0,
+                                deleted_items: 0,
+                                skipped_items: 0,
+                                bytes_transferred: 0,
+                                conflict_count: plan.conflict_count,
+                                errors: Vec::new(),
+                                timestamp_ms: ts_ms,
+                            });
+                        }
+
+                        if let Ok(mut until) = worker_suppress.lock() {
+                            *until = Instant::now() + Duration::from_secs(30);
+                        }
+                        tab_watcher.mark_self_write_dir(&worker_left);
+                        tab_watcher.mark_self_write_dir(&worker_right);
+
+                        let exec = execute_folder_sync_with_config(
+                            &worker_left,
+                            &worker_right,
+                            &plan.items,
+                            &effective_sync_opts,
+                        )
+                        .map_err(map_err)?;
+
+                        tab_watcher.mark_self_write_dir(&worker_left);
+                        tab_watcher.mark_self_write_dir(&worker_right);
+                        if let Ok(mut until) = worker_suppress.lock() {
+                            *until = Instant::now() + Duration::from_millis(1200);
+                        }
+
+                        let mut errors = exec.errors.clone();
+                        if exec.verification_failures > 0 {
+                            errors.push(format!(
+                                "{} file(s) failed post-copy SHA-256 verification",
+                                exec.verification_failures
+                            ));
+                        }
+                        if stateful && errors.is_empty() {
+                            if let Ok(post_cmp) =
+                                compare_folders(&worker_left, &worker_right, &cmp_opts)
+                            {
+                                let db = build_sync_state_db_from_compare(&post_cmp);
+                                let _ = std::fs::create_dir_all(&state_dir);
+                                let db_path = default_sync_state_db_path(
+                                    &state_dir,
+                                    &worker_left_disp,
+                                    &worker_right_disp,
+                                );
+                                if let Err(err) = save_sync_state_db(&db_path, &db) {
+                                    errors.push(err.to_string());
+                                }
+                            }
+                        }
+
+                        Ok(RealtimeSyncEventPayload {
+                            watch_id: worker_id.clone(),
+                            left_root: worker_left_disp.clone(),
+                            right_root: worker_right_disp.clone(),
+                            status: if errors.is_empty() {
+                                "synced".to_string()
+                            } else {
+                                "error".to_string()
+                            },
+                            copied_files: exec.copied_files,
+                            deleted_items: exec.deleted_items,
+                            skipped_items: exec.skipped_items,
+                            bytes_transferred: exec.bytes_transferred,
+                            conflict_count: plan.conflict_count,
+                            errors,
+                            timestamp_ms: ts_ms,
+                        })
+                    })();
+
+                    let payload = match run_res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Ok(mut until) = worker_suppress.lock() {
+                                *until = Instant::now() + Duration::from_millis(600);
+                            }
+                            RealtimeSyncEventPayload {
+                                watch_id: worker_id.clone(),
+                                left_root: worker_left_disp.clone(),
+                                right_root: worker_right_disp.clone(),
+                                status: "error".to_string(),
+                                copied_files: 0,
+                                deleted_items: 0,
+                                skipped_items: 0,
+                                bytes_transferred: 0,
+                                conflict_count: 0,
+                                errors: vec![e],
+                                timestamp_ms: ts_ms,
+                            }
+                        }
+                    };
+
+                    if !worker_stop.load(Ordering::Relaxed) {
+                        let _ = worker_app.emit(REALTIME_SYNC_EVENT, &payload);
+                    }
+                }
+            })
+            .map_err(|e| format!("无法启动实时同步工作线程 / Failed to spawn realtime sync worker: {e}"))?;
+
+        let mut map = watchers
+            .lock()
+            .map_err(|_| "实时同步状态锁异常 / Realtime watch state lock unavailable".to_string())?;
+        map.insert(
+            clean_id,
+            RealtimeSyncWatchHandle {
+                _watcher: fs_watcher,
+                stop_flag,
+            },
+        );
+        Ok((left_disp, right_disp))
+    })
+    .await
+    .map_err(map_err)??;
+
+    state.record_audit(
+        "realtime_sync_start",
+        "ok",
+        vec![left_disp, right_disp],
+        format!("preset={preset:?}, stateful={stateful}"),
+    );
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn stop_realtime_sync_watch_cmd(
+    watch_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let clean_id = watch_id.trim().to_string();
+    let watchers = Arc::clone(&state.realtime_watchers);
+    let stopped = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let mut map = watchers
+            .lock()
+            .map_err(|_| "实时同步状态锁异常 / Realtime watch state lock unavailable".to_string())?;
+        if let Some(handle) = map.remove(&clean_id) {
+            handle.stop();
+            drop(handle);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(map_err)??;
+    Ok(stopped)
+}
+
+#[tauri::command]
+pub async fn generate_checksum_manifest_cmd(
+    root: String,
+    algorithm: String,
+    max_files: Option<usize>,
+) -> Result<ChecksumManifestResult, String> {
+    if is_remote_uri(&root) {
+        return Err(
+            "校验和清单生成仅支持本地目录 / Checksum manifest generation supports local folders only"
+                .into(),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        generate_checksum_manifest(&root, &algorithm, max_files.unwrap_or(0))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn verify_checksum_manifest_cmd(
+    root: String,
+    manifest_text: String,
+) -> Result<ChecksumVerifyReport, String> {
+    if is_remote_uri(&root) {
+        return Err(
+            "校验和清单验证仅支持本地目录 / Checksum manifest verification supports local folders only"
+                .into(),
+        );
+    }
+    tokio::task::spawn_blocking(move || verify_checksum_manifest(&root, &manifest_text))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_win11_modern_menu_cmd(
+    state: State<'_, AppState>,
+    target_dir: String,
+) -> Result<Vec<String>, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 版本不支持导出 Windows 11 右键菜单包 / Windows 11 context menu export is unavailable in the Mac App Store edition"
+                .into(),
+        );
+    }
+    let out_audit = target_dir.clone();
+    let files = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let dir = resolve_user_path(&target_dir).map_err(map_err)?;
+        let paths = crate::shell_integration::export_win11_modern_menu_package_files(
+            &dir,
+            env!("CARGO_PKG_VERSION"),
+        )?;
+        Ok(paths.into_iter().map(|p| clean_display_path(&p)).collect())
+    })
+    .await
+    .map_err(map_err)??;
+    state.record_audit(
+        "export_win11_modern_menu",
+        "ok",
+        vec![out_audit],
+        format!("files={}", files.len()),
+    );
+    Ok(files)
+}
+
+#[tauri::command]
+pub async fn compare_sqlite_schemas_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+) -> Result<SqliteSchemaDiffResult, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<SqliteSchemaDiffResult, String> {
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, false)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, false)?;
+        let mut res = compare_sqlite_schemas(
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+        )
+        .map_err(map_err)?;
+        if is_virtual_or_remote_path(&left_path) {
+            res.left_path = left_path;
+        }
+        if is_virtual_or_remote_path(&right_path) {
+            res.right_path = right_path;
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn evaluate_table_filter_cmd(
+    expr: String,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> Result<Vec<usize>, String> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<usize>, String> {
+        let compiled = compile_table_filter_expr(&expr)?;
+        let mut matched = Vec::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if compiled.evaluate(&headers, row)? {
+                matched.push(idx);
+            }
+        }
+        Ok(matched)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn compute_table_group_by_cmd(
+    result: TableCompareResult,
+    group_col: usize,
+    value_col: Option<usize>,
+) -> Result<TableGroupByResult, String> {
+    tokio::task::spawn_blocking(move || compute_table_group_by(&result, group_col, value_col))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn compose_three_way_image_merge_cmd(
+    state: State<'_, AppState>,
+    base_path: String,
+    left_path: String,
+    right_path: String,
+    default_source: String,
+    regions: Vec<ImageCompositeRegion>,
+    output_path: String,
+) -> Result<ImageMetaDto, String> {
+    if is_remote_uri(&output_path) || is_readonly_virtual_path(&output_path) {
+        return Err(
+            "无法将三向合成图片写入只读虚拟路径或远程路径 / Cannot write 3-way composite image to read-only virtual or remote path"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&output_path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let out_audit = output_path.clone();
+    let region_count = regions.len();
+    let meta = tokio::task::spawn_blocking(move || -> Result<ImageMetaDto, String> {
+        let b = materialize_side_path_to_temp(&base_path, &dir, portable, &policy, None, false)?;
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, false)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, false)?;
+        let out_resolved = resolve_user_path(&output_path).map_err(map_err)?;
+        compose_three_way_image_merge(
+            &clean_display_path(b.as_path()),
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            &default_source,
+            &regions,
+            &clean_display_path(&out_resolved),
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+    if let Ok(p) = resolve_user_path(&out_audit) {
+        state.watcher.mark_self_write(&p);
+    }
+    state.record_audit(
+        "compose_three_way_image_merge",
+        "ok",
+        vec![out_audit],
+        format!("width={}, height={}, regions={region_count}", meta.width, meta.height),
+    );
+    Ok(meta)
+}
+
+#[tauri::command]
+pub async fn compare_audio_waveforms_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    num_bins: Option<usize>,
+) -> Result<AudioWaveformCompareResult, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<AudioWaveformCompareResult, String> {
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, false)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, false)?;
+        let mut res = compare_audio_waveforms(
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            num_bins.unwrap_or(0),
+        )
+        .map_err(map_err)?;
+        if is_virtual_or_remote_path(&left_path) {
+            res.left.path = left_path;
+        }
+        if is_virtual_or_remote_path(&right_path) {
+            res.right.path = right_path;
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn read_hex_three_way_page_cmd(
+    state: State<'_, AppState>,
+    base_path: String,
+    left_path: String,
+    right_path: String,
+    offset: u64,
+    page_size: Option<usize>,
+) -> Result<HexThreeWayPage, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexThreeWayPage, String> {
+        let b = materialize_side_path_to_temp(&base_path, &dir, portable, &policy, None, true)?;
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, true)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, true)?;
+        read_hex_three_way_page(
+            &clean_display_path(b.as_path()),
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            offset,
+            page_size.unwrap_or(DEFAULT_HEX_PAGE_BYTES),
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn merge_hex_three_way_cmd(
+    state: State<'_, AppState>,
+    base_path: String,
+    left_path: String,
+    right_path: String,
+    output_path: String,
+    conflict_policy: String,
+    manual_overrides: Vec<HexBytePatch>,
+) -> Result<HexThreeWayMergeReport, String> {
+    if is_remote_uri(&output_path) || is_readonly_virtual_path(&output_path) {
+        return Err(
+            "无法将三向二进制合并结果写入只读虚拟路径或远程路径 / Cannot write 3-way binary merge output to read-only virtual or remote path"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&output_path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let out_audit = output_path.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<HexThreeWayMergeReport, String> {
+        let b = materialize_side_path_to_temp(&base_path, &dir, portable, &policy, None, true)?;
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, true)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, true)?;
+        let out_resolved = resolve_user_path(&output_path).map_err(map_err)?;
+        merge_hex_three_way_file(
+            &clean_display_path(b.as_path()),
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+            &clean_display_path(&out_resolved),
+            &conflict_policy,
+            &manual_overrides,
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+    if let Ok(p) = resolve_user_path(&out_audit) {
+        state.watcher.mark_self_write(&p);
+    }
+    state.record_audit(
+        "merge_hex_three_way",
+        "ok",
+        vec![out_audit],
+        format!(
+            "output_size={}, conflicts={}, sha256={}",
+            report.output_size, report.conflict_bytes, report.sha256
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn export_binary_patch_cmd(
+    state: State<'_, AppState>,
+    source_path: String,
+    target_path: String,
+    patch_path: String,
+    format: String,
+) -> Result<BinaryPatchReport, String> {
+    if is_remote_uri(&patch_path) || is_readonly_virtual_path(&patch_path) {
+        return Err(
+            "无法将二进制补丁写入只读虚拟路径或远程路径 / Cannot write binary patch to read-only virtual or remote path"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&patch_path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let out_audit = patch_path.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<BinaryPatchReport, String> {
+        let s = materialize_side_path_to_temp(&source_path, &dir, portable, &policy, None, false)?;
+        let t = materialize_side_path_to_temp(&target_path, &dir, portable, &policy, None, false)?;
+        let patch_resolved = resolve_user_path(&patch_path).map_err(map_err)?;
+        export_binary_patch(
+            &clean_display_path(s.as_path()),
+            &clean_display_path(t.as_path()),
+            &clean_display_path(&patch_resolved),
+            &format,
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+    if let Ok(p) = resolve_user_path(&out_audit) {
+        state.watcher.mark_self_write(&p);
+    }
+    state.record_audit(
+        "export_binary_patch",
+        "ok",
+        vec![out_audit],
+        format!(
+            "format={}, hunks={}, patch_size={}",
+            report.format, report.hunk_count, report.patch_size
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn apply_binary_patch_cmd(
+    state: State<'_, AppState>,
+    source_path: String,
+    patch_path: String,
+    output_path: String,
+) -> Result<BinaryPatchApplyReport, String> {
+    if is_remote_uri(&output_path) || is_readonly_virtual_path(&output_path) {
+        return Err(
+            "无法将补丁结果写入只读虚拟路径或远程路径 / Cannot write patched binary output to read-only virtual or remote path"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&output_path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let out_audit = output_path.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<BinaryPatchApplyReport, String> {
+        let s = materialize_side_path_to_temp(&source_path, &dir, portable, &policy, None, false)?;
+        let p = materialize_side_path_to_temp(&patch_path, &dir, portable, &policy, None, false)?;
+        let out_resolved = resolve_user_path(&output_path).map_err(map_err)?;
+        apply_binary_patch(
+            &clean_display_path(s.as_path()),
+            &clean_display_path(p.as_path()),
+            &clean_display_path(&out_resolved),
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+    if let Ok(p) = resolve_user_path(&out_audit) {
+        state.watcher.mark_self_write(&p);
+    }
+    state.record_audit(
+        "apply_binary_patch",
+        "ok",
+        vec![out_audit],
+        format!(
+            "format={}, output_size={}, crc_verified={}",
+            report.format, report.output_size, report.crc_verified
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn parse_binary_custom_template_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    template_json: String,
+) -> Result<BinaryStructureReport, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<BinaryStructureReport, String> {
+        let m = materialize_side_path_to_temp(&path, &dir, portable, &policy, None, false)?;
+        parse_binary_with_custom_template(&clean_display_path(m.as_path()), &template_json)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn disassemble_hex_slice_cmd(
+    bytes: Vec<u8>,
+    arch: String,
+    base_offset: u64,
+    max_insns: Option<usize>,
+) -> Result<Vec<DisasmInstruction>, String> {
+    const MAX_DISASM_SLICE_BYTES: usize = 256 * 1024;
+    if bytes.len() > MAX_DISASM_SLICE_BYTES {
+        return Err(format!(
+            "反汇编字节切片超过上限 ({MAX_DISASM_SLICE_BYTES} B) / Disassembly slice exceeds 256 KiB limit"
+        ));
+    }
+    let limit = max_insns.unwrap_or(256).min(4096);
+    tokio::task::spawn_blocking(move || disassemble_hex_slice(&bytes, &arch, base_offset, limit))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_commit_amend_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    message: Option<String>,
+    no_edit: bool,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_commit_amend(&r, message.as_deref(), no_edit)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_commit_amend",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        format!("no_edit={no_edit}, summary={}", res.summary),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_list_reflog_cmd(
+    repo_path: String,
+    limit: Option<usize>,
+) -> Result<Vec<GitReflogEntry>, String> {
+    ensure_git_allowed()?;
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_list_reflog(&r, limit.unwrap_or(50))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_list_worktrees_cmd(repo_path: String) -> Result<Vec<GitWorktreeEntry>, String> {
+    ensure_git_allowed()?;
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_list_worktrees(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_rebase_todo_preview_cmd(
+    repo_path: String,
+    onto_ref: String,
+) -> Result<Vec<GitRebaseStep>, String> {
+    ensure_git_allowed()?;
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_rebase_todo_preview(&r, &onto_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_run_interactive_rebase_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    onto_ref: String,
+    steps: Vec<GitRebaseStep>,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_path.clone();
+    let step_count = steps.len();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_run_interactive_rebase(&r, &onto_ref, &steps)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_interactive_rebase",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        format!(
+            "steps={step_count}, has_conflicts={}, summary={}",
+            res.has_conflicts, res.summary
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_abort_rebase_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_abort_rebase(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_abort_rebase",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        res.summary.clone(),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_continue_rebase_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_continue_rebase(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_continue_rebase",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        res.summary.clone(),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn fetch_pr_diff_patch_cmd(
+    state: State<'_, AppState>,
+    url: String,
+    auth_token: Option<String>,
+) -> Result<PrDiffPatchResult, String> {
+    let url_audit = url.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        fetch_pr_diff_patch(&url, auth_token.as_deref())
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "fetch_pr_diff_patch",
+        "ok",
+        vec![url_audit],
+        format!(
+            "provider={}, files={}, bytes={}",
+            res.target.provider, res.file_count, res.byte_len
+        ),
+    );
+    Ok(res)
+}
+
+fn ensure_svn_allowed() -> Result<(), String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持调用外部 SVN 命令 / External SVN CLI is unavailable in the Mac App Store sandboxed edition"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn svn_log_cmd(
+    target: String,
+    limit: Option<usize>,
+) -> Result<Vec<SvnLogEntry>, String> {
+    ensure_svn_allowed()?;
+    tokio::task::spawn_blocking(move || svn_log(&target, limit.unwrap_or(50)))
+        .await
+        .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn svn_diff_cmd(
+    target: String,
+    rev_from: String,
+    rev_to: String,
+) -> Result<String, String> {
+    ensure_svn_allowed()?;
+    tokio::task::spawn_blocking(move || svn_diff(&target, &rev_from, &rev_to))
+        .await
+        .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn svn_blame_cmd(
+    target: String,
+    rev: Option<String>,
+) -> Result<Vec<SvnBlameLine>, String> {
+    ensure_svn_allowed()?;
+    tokio::task::spawn_blocking(move || svn_blame(&target, rev.as_deref()))
+        .await
+        .map_err(map_err)?
+}
+
+const MAX_DETACHED_SESSION_JSON_BYTES: usize = 64 * 1024;
+const MAX_PENDING_DETACHED_SESSIONS: usize = 32;
+const DETACHED_SESSION_TTL_SECS: u64 = 300;
+
+fn validate_detached_session_payload(session_json: &str) -> Result<(), String> {
+    let trimmed = session_json.trim();
+    if trimmed.is_empty() {
+        return Err("分离窗口会话内容不能为空 / Detached session payload cannot be empty".into());
+    }
+    if session_json.len() > MAX_DETACHED_SESSION_JSON_BYTES {
+        return Err(format!(
+            "分离窗口会话数据超过 64 KiB 上限 ({} B) / Detached session payload exceeds 64 KiB limit",
+            session_json.len()
+        ));
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed).map_err(|e| {
+        format!("分离窗口会话 JSON 格式无效 / Invalid detached session JSON: {e}")
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_detached_session_window_cmd(
+    session_json: String,
+    title: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+    validate_detached_session_payload(&session_json)?;
+
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let label = format!("detached-{}", &token[..12]);
+    let win_title = match title.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => {
+            let safe: String = t.chars().filter(|c| !c.is_control()).take(120).collect();
+            if safe.is_empty() {
+                "ClearDiff".to_string()
+            } else if safe.contains("ClearDiff") || safe.contains("明镜比对") {
+                safe
+            } else {
+                format!("ClearDiff — {safe}")
+            }
+        }
+        _ => "ClearDiff".to_string(),
+    };
+
+    {
+        let mut map = state
+            .detached_sessions
+            .lock()
+            .map_err(|_| "分离窗口会话缓存不可用 / Detached session store unavailable".to_string())?;
+        let now = std::time::Instant::now();
+        map.retain(|_, (_, created)| {
+            now.saturating_duration_since(*created).as_secs() < DETACHED_SESSION_TTL_SECS
+        });
+        while map.len() >= MAX_PENDING_DETACHED_SESSIONS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, created))| *created)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        map.insert(token.clone(), (session_json, now));
+    }
+
+    let url_path = format!("index.html#detached={token}");
+    let build_res = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url_path.into()))
+        .title(&win_title)
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(900.0, 620.0)
+        .resizable(true)
+        .decorations(true)
+        .center()
+        .visible(true)
+        .build();
+
+    if let Err(err) = build_res {
+        if let Ok(mut map) = state.detached_sessions.lock() {
+            map.remove(&token);
+        }
+        return Err(format!("无法创建独立对比窗口 / Failed to open detached window: {err}"));
+    }
+
+    Ok(label)
+}
+
+#[tauri::command]
+pub async fn consume_detached_session_cmd(
+    token: String,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let clean = token.trim();
+    if clean.is_empty()
+        || clean.len() > 64
+        || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Ok(None);
+    }
+    let mut map = state
+        .detached_sessions
+        .lock()
+        .map_err(|_| "分离窗口会话缓存不可用 / Detached session store unavailable".to_string())?;
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, created)| {
+        now.saturating_duration_since(*created).as_secs() < DETACHED_SESSION_TTL_SECS
+    });
+    Ok(map.remove(clean).map(|(payload, _)| payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -8209,5 +9787,35 @@ mod tests {
         let plain: TextFileDto = TextFileDto::from(dto.document);
         let plain_json = serde_json::to_value(&plain).unwrap();
         assert!(plain_json.get("convertedByRule").is_none());
+    }
+
+    #[test]
+    fn converts_text_diff_to_docx_redline_paragraphs_and_validates_detached_payload() {
+        let opts = cleardiff_diff::TextDiffOptions {
+            compute_inline: true,
+            ..Default::default()
+        };
+        let diff = cleardiff_diff::diff_texts(
+            "same line\nold value here\nremoved line",
+            "same line\nnew value here\nadded line",
+            &opts,
+        );
+        let paras = super::diff_result_to_docx_redline_paragraphs(&diff);
+        assert!(paras.len() >= 3);
+        assert_eq!(paras[0].runs[0].kind, "equal");
+        assert_eq!(paras[0].runs[0].text, "same line");
+        let has_del = paras
+            .iter()
+            .any(|p| p.runs.iter().any(|r| r.kind == "delete" && r.text.contains("old")));
+        let has_ins = paras
+            .iter()
+            .any(|p| p.runs.iter().any(|r| r.kind == "insert" && r.text.contains("new")));
+        assert!(has_del && has_ins, "expected inline delete/insert runs: {paras:?}");
+
+        assert!(super::validate_detached_session_payload(r#"{"kind":"textCompare"}"#).is_ok());
+        assert!(super::validate_detached_session_payload("").is_err());
+        assert!(super::validate_detached_session_payload("{not-json").is_err());
+        let oversized = format!(r#"{{"blob":"{}"}}"#, "x".repeat(65 * 1024));
+        assert!(super::validate_detached_session_payload(&oversized).is_err());
     }
 }

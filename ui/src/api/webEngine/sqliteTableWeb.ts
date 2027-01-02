@@ -4,7 +4,7 @@
  * summary statistics, and 3-way cell-level table merge engine for ClearDiff.
  */
 
-import type { TableAlignedRow, TableColumnInfo } from '../types';
+import type { TableAlignedRow, TableColumnInfo, TableCompareResult } from '../types';
 
 // ============================================================================
 // 1. Pure-TS SQLite 3 Binary File Parser
@@ -30,11 +30,44 @@ export interface SqliteTableDataWeb {
   rows: string[][];
 }
 
+export interface SqliteSchemaObjectWeb {
+  objType: string;
+  name: string;
+  tblName: string;
+  sql: string;
+}
+
+export type SqliteSchemaDiffKindWeb = 'equal' | 'modified' | 'leftOnly' | 'rightOnly';
+
+export interface SqliteSchemaDiffItemWeb {
+  objType: string;
+  name: string;
+  tblName: string;
+  status: SqliteSchemaDiffKindWeb;
+  leftSql: string | null;
+  rightSql: string | null;
+  addedColumns: string[];
+  removedColumns: string[];
+}
+
+export interface SqliteSchemaDiffResultWeb {
+  leftPath: string;
+  rightPath: string;
+  equalCount: number;
+  modifiedCount: number;
+  leftOnlyCount: number;
+  rightOnlyCount: number;
+  items: SqliteSchemaDiffItemWeb[];
+  migrationSqlLr: string;
+  migrationSqlRl: string;
+}
+
 export interface ParsedSqliteDatabaseWeb {
   pageSize: number;
   encoding: SqliteTextEncodingWeb;
   tableNames: string[];
   tables: SqliteTableDataWeb[];
+  schemaObjects: SqliteSchemaObjectWeb[];
 }
 
 export interface ParsedTableSheetWeb {
@@ -620,19 +653,35 @@ export function parseSqlite3TablesWeb(bytes: Uint8Array): ParsedSqliteDatabaseWe
   // Read sqlite_master on page 1: (type, name, tbl_name, rootpage, sql)
   const masterRows = readTableBTree(1, -1);
   const tables: SqliteTableDataWeb[] = [];
+  const schemaObjects: SqliteSchemaObjectWeb[] = [];
   const seenTableNames = new Set<string>();
 
   for (const mRow of masterRows) {
     const objType = (mRow[0] ?? '').toLowerCase();
-    const tblName = mRow[1] ?? '';
+    const objName = mRow[1] ?? '';
+    const tblRefName = mRow[2] ?? '';
     const rootPage = Number.parseInt(mRow[3] ?? '', 10);
     const createSql = mRow[4] ?? '';
 
+    const isUserObj =
+      (objType === 'table' || objType === 'view' || objType === 'index' || objType === 'trigger') &&
+      objName !== '' &&
+      !objName.toLowerCase().startsWith('sqlite_') &&
+      !tblRefName.toLowerCase().startsWith('sqlite_');
+    if (isUserObj && (objType === 'table' || createSql.trim() !== '')) {
+      schemaObjects.push({
+        objType,
+        name: objName,
+        tblName: tblRefName,
+        sql: createSql,
+      });
+    }
+
     if (objType !== 'table') continue;
-    if (!tblName || tblName.toLowerCase().startsWith('sqlite_')) continue;
+    if (!objName || objName.toLowerCase().startsWith('sqlite_')) continue;
     if (!Number.isFinite(rootPage) || rootPage < 1 || rootPage > totalPages) continue;
-    if (seenTableNames.has(tblName)) continue;
-    seenTableNames.add(tblName);
+    if (seenTableNames.has(objName)) continue;
+    seenTableNames.add(objName);
 
     const parsedCols = parseCreateTableColumnsWeb(createSql);
     const rawRows = readTableBTree(rootPage, parsedCols.rowidAliasCol);
@@ -654,7 +703,7 @@ export function parseSqlite3TablesWeb(bytes: Uint8Array): ParsedSqliteDatabaseWe
     });
 
     tables.push({
-      name: tblName,
+      name: objName,
       rootPage,
       sql: createSql,
       headers,
@@ -667,6 +716,7 @@ export function parseSqlite3TablesWeb(bytes: Uint8Array): ParsedSqliteDatabaseWe
     encoding,
     tableNames: tables.map((t) => t.name),
     tables,
+    schemaObjects,
   };
 }
 
@@ -801,8 +851,8 @@ function splitMarkdownPipeRow(line: string): string[] {
   let cur = '';
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
-      cur += '|';
+    if (ch === '\\' && i + 1 < s.length && (s[i + 1] === '|' || s[i + 1] === '\\')) {
+      cur += s[i + 1];
       i++;
     } else if (ch === '|') {
       cells.push(cur.trim());
@@ -1538,4 +1588,1798 @@ export function mergeTablesThreeWayWeb(
     rows: mergedRows,
     summary,
   };
+}
+
+// ============================================================================
+// 5. SQLite Schema DDL Diff & Bidirectional Migration SQL Generator
+// ============================================================================
+
+function schemaObjTypeOrderWeb(objType: string): number {
+  if (objType === 'table') return 0;
+  if (objType === 'view') return 1;
+  if (objType === 'index') return 2;
+  if (objType === 'trigger') return 3;
+  return 4;
+}
+
+function normalizeDdlForCompareWeb(sql: string): string {
+  const trimmed = sql.trim().replace(/;+$/, '').trim();
+  const len = trimmed.length;
+  let i = 0;
+  let out = '';
+  let pendingSpace = false;
+
+  const pushSpace = () => {
+    if (pendingSpace && out.length > 0 && !out.endsWith('(')) out += ' ';
+    pendingSpace = false;
+  };
+
+  while (i < len) {
+    const ch = trimmed[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      pendingSpace = true;
+      i++;
+      continue;
+    }
+    if (ch === '-' && trimmed[i + 1] === '-') {
+      pendingSpace = true;
+      i += 2;
+      while (i < len && trimmed[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && trimmed[i + 1] === '*') {
+      pendingSpace = true;
+      i += 2;
+      while (i + 1 < len && !(trimmed[i] === '*' && trimmed[i + 1] === '/')) i++;
+      i = Math.min(len, i + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      pushSpace();
+      const q = ch;
+      out += q;
+      i++;
+      while (i < len) {
+        if (trimmed[i] === q) {
+          out += q;
+          if (trimmed[i + 1] === q) {
+            out += q;
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        out += trimmed[i++];
+      }
+      continue;
+    }
+    if (ch === '[') {
+      pushSpace();
+      out += '[';
+      i++;
+      while (i < len) {
+        const c = trimmed[i++];
+        out += c;
+        if (c === ']') break;
+      }
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      pendingSpace = false;
+      out += ch;
+      i++;
+    } else if (ch === ',') {
+      out += ',';
+      pendingSpace = true;
+      i++;
+    } else {
+      pushSpace();
+      out += ch;
+      i++;
+    }
+  }
+  return out.trimEnd();
+}
+
+function parseCreateTableColumnDefsWeb(sql: string): Array<[string, string]> {
+  const len = sql.length;
+  let i = 0;
+  let openIdx = -1;
+  while (i < len) {
+    const ch = sql[i];
+    if (ch === '-' && sql[i + 1] === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i = Math.min(len, i + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      while (i < len) {
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      i++;
+      while (i < len && sql[i] !== ']') i++;
+      i = Math.min(len, i + 1);
+      continue;
+    }
+    if (ch === '(') {
+      openIdx = i;
+      break;
+    }
+    i++;
+  }
+  if (openIdx < 0) return [];
+
+  let depth = 0;
+  let curStart = openIdx + 1;
+  const rawItems: string[] = [];
+  let j = openIdx;
+  while (j < len) {
+    const ch = sql[j];
+    if (ch === '-' && sql[j + 1] === '-') {
+      j += 2;
+      while (j < len && sql[j] !== '\n') j++;
+      continue;
+    }
+    if (ch === '/' && sql[j + 1] === '*') {
+      j += 2;
+      while (j + 1 < len && !(sql[j] === '*' && sql[j + 1] === '/')) j++;
+      j = Math.min(len, j + 2);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      j++;
+      while (j < len) {
+        if (sql[j] === q) {
+          if (sql[j + 1] === q) { j += 2; continue; }
+          j++;
+          break;
+        }
+        j++;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      j++;
+      while (j < len && sql[j] !== ']') j++;
+      j = Math.min(len, j + 1);
+      continue;
+    }
+    if (ch === '(') { depth++; j++; continue; }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) {
+        rawItems.push(sql.slice(curStart, j));
+        break;
+      }
+      j++;
+      continue;
+    }
+    if (ch === ',' && depth === 1) {
+      rawItems.push(sql.slice(curStart, j));
+      curStart = j + 1;
+      j++;
+      continue;
+    }
+    j++;
+  }
+
+  const defs: Array<[string, string]> = [];
+  for (const raw of rawItems) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let colName = '';
+    const first = trimmed[0];
+    if (first === '"' || first === '`') {
+      let p = 1;
+      while (p < trimmed.length) {
+        if (trimmed[p] === first) {
+          if (trimmed[p + 1] === first) { colName += first; p += 2; continue; }
+          break;
+        }
+        colName += trimmed[p++];
+      }
+    } else if (first === '[') {
+      const endB = trimmed.indexOf(']', 1);
+      if (endB > 1) colName = trimmed.slice(1, endB);
+    } else {
+      const m = /^([A-Za-z_][A-Za-z0-9_$]*)/.exec(trimmed);
+      if (!m) continue;
+      if (SQL_TABLE_CONSTRAINT_KEYWORDS.has(m[1].toUpperCase())) continue;
+      colName = m[1];
+    }
+    if (colName) defs.push([colName, trimmed]);
+  }
+  return defs;
+}
+
+const SQL_RESERVED_IDENTS = new Set([
+  'TABLE', 'INDEX', 'VIEW', 'TRIGGER', 'SELECT', 'FROM', 'WHERE',
+  'ORDER', 'GROUP', 'VALUES', 'CREATE', 'DROP', 'ALTER', 'PRIMARY', 'KEY',
+]);
+
+function quoteSqlIdentWeb(name: string): string {
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !SQL_RESERVED_IDENTS.has(name.toUpperCase())) {
+    return name;
+  }
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+function ensureTrailingSemicolonWeb(sql: string): string {
+  const trimmed = sql.trim();
+  return trimmed.endsWith(';') ? trimmed : `${trimmed};`;
+}
+
+function generateSqliteMigrationSqlWeb(
+  items: SqliteSchemaDiffItemWeb[],
+  leftToRight: boolean,
+): string {
+  const directionLabel = leftToRight ? 'Left -> Right' : 'Right -> Left';
+  const addedKind: SqliteSchemaDiffKindWeb = leftToRight ? 'rightOnly' : 'leftOnly';
+  const removedKind: SqliteSchemaDiffKindWeb = leftToRight ? 'leftOnly' : 'rightOnly';
+  const getSrcDst = (item: SqliteSchemaDiffItemWeb): [string | null, string | null] =>
+    leftToRight ? [item.leftSql, item.rightSql] : [item.rightSql, item.leftSql];
+
+  const lines: string[] = [];
+  let hasChanges = false;
+
+  // 1. Newly added tables
+  for (const item of items) {
+    if (item.objType !== 'table' || item.status !== addedKind) continue;
+    const [, dstSql] = getSrcDst(item);
+    if (dstSql && dstSql.trim()) {
+      hasChanges = true;
+      lines.push(ensureTrailingSemicolonWeb(dstSql));
+    }
+  }
+
+  // 2. Modified tables
+  for (const item of items) {
+    if (item.objType !== 'table' || item.status !== 'modified') continue;
+    const [srcSql, dstSql] = getSrcDst(item);
+    const srcDefs = srcSql ? parseCreateTableColumnDefsWeb(srcSql) : [];
+    const dstDefs = dstSql ? parseCreateTableColumnDefsWeb(dstSql) : [];
+    const srcNames = new Set(srcDefs.map(([n]) => n.toLowerCase()));
+    const dstNames = new Set(dstDefs.map(([n]) => n.toLowerCase()));
+    const tblIdent = quoteSqlIdentWeb(item.name);
+    let emitted = false;
+
+    for (const [colName, colDef] of dstDefs) {
+      if (!srcNames.has(colName.toLowerCase())) {
+        hasChanges = true;
+        emitted = true;
+        lines.push(`ALTER TABLE ${tblIdent} ADD COLUMN ${colDef};`);
+      }
+    }
+    for (const [colName] of srcDefs) {
+      if (!dstNames.has(colName.toLowerCase())) {
+        hasChanges = true;
+        emitted = true;
+        lines.push(
+          `-- ALTER TABLE ${tblIdent} DROP COLUMN ${quoteSqlIdentWeb(colName)}; -- Commented for safety; review before executing`,
+        );
+      }
+    }
+    if (!emitted) {
+      hasChanges = true;
+      lines.push(
+        `-- Table ${tblIdent} DDL modified (column type/constraint change); review manual rebuild:`,
+      );
+      if (dstSql && dstSql.trim()) {
+        lines.push(`-- ${ensureTrailingSemicolonWeb(dstSql)}`);
+      }
+    }
+  }
+
+  // 3. Added & modified views, indexes, triggers
+  for (const objType of ['view', 'index', 'trigger'] as const) {
+    const kw = objType.toUpperCase();
+    for (const item of items) {
+      if (item.objType !== objType) continue;
+      const [, dstSql] = getSrcDst(item);
+      if (item.status === addedKind && dstSql && dstSql.trim()) {
+        hasChanges = true;
+        lines.push(ensureTrailingSemicolonWeb(dstSql));
+      } else if (item.status === 'modified' && dstSql && dstSql.trim()) {
+        hasChanges = true;
+        lines.push(
+          `-- DROP ${kw} IF EXISTS ${quoteSqlIdentWeb(item.name)}; -- Commented for safety; uncomment to replace existing ${objType}`,
+        );
+        lines.push(ensureTrailingSemicolonWeb(dstSql));
+      }
+    }
+  }
+
+  // 4. Commented DROP statements for removed objects (reverse dependency order)
+  for (const objType of ['trigger', 'index', 'view', 'table'] as const) {
+    const kw = objType.toUpperCase();
+    for (const item of items) {
+      if (item.objType !== objType || item.status !== removedKind) continue;
+      hasChanges = true;
+      lines.push(
+        `-- DROP ${kw} IF EXISTS ${quoteSqlIdentWeb(item.name)}; -- Commented for safety; review before executing`,
+      );
+    }
+  }
+
+  let out = `-- SQLite Schema Migration (${directionLabel})\n`;
+  if (!hasChanges) {
+    out += '-- No schema changes required.\n';
+  } else {
+    out += `${lines.join('\n')}\n`;
+  }
+  return out;
+}
+
+/**
+ * Compares all user schema objects (`table`, `view`, `index`, `trigger`) across two SQLite 3
+ * database byte buffers and generates structured DDL diffs plus bidirectional migration SQL.
+ */
+export function compareSqliteSchemasWeb(
+  leftBytes: Uint8Array,
+  rightBytes: Uint8Array,
+  leftPath = 'left.sqlite',
+  rightPath = 'right.sqlite',
+): SqliteSchemaDiffResultWeb {
+  const leftDb = parseSqlite3TablesWeb(leftBytes);
+  const rightDb = parseSqlite3TablesWeb(rightBytes);
+
+  const makeKey = (obj: SqliteSchemaObjectWeb): string =>
+    `${schemaObjTypeOrderWeb(obj.objType)}\u0000${obj.objType}\u0000${obj.name.toLowerCase()}`;
+
+  const leftMap = new Map<string, SqliteSchemaObjectWeb>();
+  for (const obj of leftDb.schemaObjects) leftMap.set(makeKey(obj), obj);
+  const rightMap = new Map<string, SqliteSchemaObjectWeb>();
+  for (const obj of rightDb.schemaObjects) rightMap.set(makeKey(obj), obj);
+
+  const allKeys = Array.from(new Set([...leftMap.keys(), ...rightMap.keys()])).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+
+  const items: SqliteSchemaDiffItemWeb[] = [];
+  let equalCount = 0;
+  let modifiedCount = 0;
+  let leftOnlyCount = 0;
+  let rightOnlyCount = 0;
+
+  for (const key of allKeys) {
+    const l = leftMap.get(key) ?? null;
+    const r = rightMap.get(key) ?? null;
+    if (l && r) {
+      const lNorm = normalizeDdlForCompareWeb(l.sql);
+      const rNorm = normalizeDdlForCompareWeb(r.sql);
+      if (lNorm === rNorm) {
+        equalCount++;
+        items.push({
+          objType: l.objType,
+          name: l.name,
+          tblName: l.tblName,
+          status: 'equal',
+          leftSql: l.sql,
+          rightSql: r.sql,
+          addedColumns: [],
+          removedColumns: [],
+        });
+      } else {
+        modifiedCount++;
+        let addedColumns: string[] = [];
+        let removedColumns: string[] = [];
+        if (l.objType === 'table') {
+          const lCols = parseCreateTableColumnsWeb(l.sql).columns;
+          const rCols = parseCreateTableColumnsWeb(r.sql).columns;
+          const lSet = new Set(lCols.map((c) => c.toLowerCase()));
+          const rSet = new Set(rCols.map((c) => c.toLowerCase()));
+          addedColumns = rCols.filter((c) => !lSet.has(c.toLowerCase()));
+          removedColumns = lCols.filter((c) => !rSet.has(c.toLowerCase()));
+        }
+        items.push({
+          objType: l.objType,
+          name: l.name,
+          tblName: l.tblName,
+          status: 'modified',
+          leftSql: l.sql,
+          rightSql: r.sql,
+          addedColumns,
+          removedColumns,
+        });
+      }
+    } else if (l) {
+      leftOnlyCount++;
+      items.push({
+        objType: l.objType,
+        name: l.name,
+        tblName: l.tblName,
+        status: 'leftOnly',
+        leftSql: l.sql,
+        rightSql: null,
+        addedColumns: [],
+        removedColumns: [],
+      });
+    } else if (r) {
+      rightOnlyCount++;
+      items.push({
+        objType: r.objType,
+        name: r.name,
+        tblName: r.tblName,
+        status: 'rightOnly',
+        leftSql: null,
+        rightSql: r.sql,
+        addedColumns: [],
+        removedColumns: [],
+      });
+    }
+  }
+
+  return {
+    leftPath,
+    rightPath,
+    equalCount,
+    modifiedCount,
+    leftOnlyCount,
+    rightOnlyCount,
+    items,
+    migrationSqlLr: generateSqliteMigrationSqlWeb(items, true),
+    migrationSqlRl: generateSqliteMigrationSqlWeb(items, false),
+  };
+}
+
+// ============================================================================
+// 6. SQL Dump Loader (`CREATE TABLE` + `INSERT INTO ... VALUES (...)`)
+// ============================================================================
+
+export interface ParsedSqlTableWeb {
+  name: string;
+  headers: string[];
+  rows: string[][];
+}
+
+export function isSqlDumpPathWeb(path: string): boolean {
+  return /\.sql$/i.test((path || '').trim());
+}
+
+const MAX_SQL_DUMP_TABLES_WEB = 1_024;
+const MAX_SQL_DUMP_COLS_WEB = 4_096;
+const MAX_SQL_DUMP_CELLS_WEB = 5_000_000;
+
+type SqlDumpTokWeb =
+  | { kind: 'ident'; text: string; quoted: boolean }
+  | { kind: 'str'; text: string }
+  | { kind: 'hex'; text: string }
+  | { kind: 'other'; text: string }
+  | { kind: 'lparen' }
+  | { kind: 'rparen' }
+  | { kind: 'comma' }
+  | { kind: 'dot' }
+  | { kind: 'semi' };
+
+function tokenizeSqlDumpWeb(text: string): SqlDumpTokWeb[] {
+  const src = (text || '').replace(/^\uFEFF/, '');
+  const len = src.length;
+  const tokens: SqlDumpTokWeb[] = [];
+  let i = 0;
+
+  while (i < len) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    // Line comment `--` or `#`
+    if ((ch === '-' && src[i + 1] === '-') || ch === '#') {
+      i += ch === '#' ? 1 : 2;
+      while (i < len && src[i] !== '\n') i++;
+      continue;
+    }
+    // Block comment `/* ... */`
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i = Math.min(len, i + 2);
+      continue;
+    }
+    // Hex blob literal `X'...'` / `x'...'`
+    if ((ch === 'X' || ch === 'x') && src[i + 1] === "'") {
+      i += 2;
+      let buf = '';
+      while (i < len && src[i] !== "'") {
+        buf += src[i++];
+      }
+      if (i < len) i++;
+      if (/^[0-9a-fA-F]*$/.test(buf)) tokens.push({ kind: 'hex', text: `0x${buf}` });
+      else tokens.push({ kind: 'str', text: buf });
+      continue;
+    }
+    // Single-quoted string literal
+    if (ch === "'") {
+      i++;
+      let buf = '';
+      while (i < len) {
+        const c = src[i];
+        if (c === "'") {
+          if (src[i + 1] === "'") {
+            buf += "'";
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        if (c === '\\' && i + 1 < len) {
+          const next = src[i + 1];
+          if (next === "'") {
+            const after = src[i + 2];
+            const looksClosing =
+              after === undefined ||
+              after === ',' ||
+              after === ')' ||
+              after === ';' ||
+              after === ' ' ||
+              after === '\t' ||
+              after === '\r' ||
+              after === '\n';
+            if (!looksClosing) {
+              buf += "'";
+              i += 2;
+              continue;
+            }
+          } else if (next === '\\') {
+            buf += '\\';
+            i += 2;
+            continue;
+          }
+        }
+        buf += src[i++];
+      }
+      tokens.push({ kind: 'str', text: buf });
+      continue;
+    }
+    // Quoted identifier `"..."` or `` `...` ``
+    if (ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      let buf = '';
+      while (i < len) {
+        if (src[i] === q) {
+          if (src[i + 1] === q) {
+            buf += q;
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        buf += src[i++];
+      }
+      tokens.push({ kind: 'ident', text: buf, quoted: true });
+      continue;
+    }
+    // Bracket-quoted identifier `[...]`
+    if (ch === '[') {
+      i++;
+      const start = i;
+      while (i < len && src[i] !== ']') i++;
+      tokens.push({ kind: 'ident', text: src.slice(start, i), quoted: true });
+      if (i < len) i++;
+      continue;
+    }
+    if (ch === '(') { tokens.push({ kind: 'lparen' }); i++; continue; }
+    if (ch === ')') { tokens.push({ kind: 'rparen' }); i++; continue; }
+    if (ch === ',') { tokens.push({ kind: 'comma' }); i++; continue; }
+    if (ch === '.') { tokens.push({ kind: 'dot' }); i++; continue; }
+    if (ch === ';') { tokens.push({ kind: 'semi' }); i++; continue; }
+
+    // Signed number or bare numeric token
+    if (
+      ((ch === '+' || ch === '-') && i + 1 < len && /[0-9.]/.test(src[i + 1])) ||
+      /[0-9]/.test(ch)
+    ) {
+      const start = i;
+      if (ch === '+' || ch === '-') i++;
+      while (
+        i < len &&
+        (/[A-Za-z0-9.]/.test(src[i]) ||
+          ((src[i] === '+' || src[i] === '-') && i > start && (src[i - 1] === 'e' || src[i - 1] === 'E')))
+      ) {
+        i++;
+      }
+      tokens.push({ kind: 'other', text: src.slice(start, i) });
+      continue;
+    }
+
+    // Bare identifier / keyword
+    if (/[A-Za-z_\p{L}]/u.test(ch)) {
+      const start = i;
+      i++;
+      while (i < len && /[A-Za-z0-9_$\p{L}\p{N}]/u.test(src[i])) i++;
+      tokens.push({ kind: 'ident', text: src.slice(start, i), quoted: false });
+      continue;
+    }
+
+    tokens.push({ kind: 'other', text: ch });
+    i++;
+  }
+  return tokens;
+}
+
+function sqlTokIsKw(tok: SqlDumpTokWeb | undefined, kw: string): boolean {
+  return Boolean(tok && tok.kind === 'ident' && !tok.quoted && tok.text.toUpperCase() === kw);
+}
+
+function parseSqlQualifiedTableName(
+  stmt: SqlDumpTokWeb[],
+  state: { p: number },
+): string | null {
+  const first = stmt[state.p];
+  if (!first || first.kind !== 'ident') return null;
+  let name = first.text;
+  state.p++;
+  while (stmt[state.p]?.kind === 'dot') {
+    state.p++;
+    const next = stmt[state.p];
+    if (next && next.kind === 'ident') {
+      name = next.text;
+      state.p++;
+    } else {
+      break;
+    }
+  }
+  return name;
+}
+
+const SQL_DUMP_CONSTRAINT_KWS = new Set([
+  'CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN', 'KEY', 'INDEX', 'FULLTEXT', 'SPATIAL',
+]);
+
+function extractSqlDumpCreateCols(stmt: SqlDumpTokWeb[], openParen: number): string[] {
+  let depth = 0;
+  let closeParen = -1;
+  for (let idx = openParen; idx < stmt.length; idx++) {
+    if (stmt[idx].kind === 'lparen') depth++;
+    else if (stmt[idx].kind === 'rparen') {
+      depth--;
+      if (depth === 0) {
+        closeParen = idx;
+        break;
+      }
+    }
+  }
+  if (closeParen < 0) return [];
+  const inner = stmt.slice(openParen + 1, closeParen);
+  const cols: string[] = [];
+  let itemStart = 0;
+  let d = 0;
+  const pickCol = (slice: SqlDumpTokWeb[]) => {
+    const first = slice[0];
+    if (!first || first.kind !== 'ident') return;
+    if (!first.quoted && SQL_DUMP_CONSTRAINT_KWS.has(first.text.toUpperCase())) return;
+    cols.push(first.text);
+  };
+  for (let idx = 0; idx < inner.length; idx++) {
+    if (inner[idx].kind === 'lparen') d++;
+    else if (inner[idx].kind === 'rparen') d = Math.max(0, d - 1);
+    else if (inner[idx].kind === 'comma' && d === 0) {
+      pickCol(inner.slice(itemStart, idx));
+      itemStart = idx + 1;
+    }
+  }
+  if (itemStart < inner.length) pickCol(inner.slice(itemStart));
+  return cols;
+}
+
+function formatSqlDumpValueTokens(slice: SqlDumpTokWeb[]): string {
+  if (slice.length === 0) return '';
+  if (slice.length === 1) {
+    const t = slice[0];
+    if (t.kind === 'str') return t.text;
+    if (t.kind === 'hex') return t.text;
+    if (t.kind === 'ident' && !t.quoted) {
+      const up = t.text.toUpperCase();
+      if (up === 'NULL') return '';
+      if (up === 'TRUE') return 'true';
+      if (up === 'FALSE') return 'false';
+      return t.text;
+    }
+    if (t.kind === 'ident' || t.kind === 'other') return t.text;
+    if (t.kind === 'lparen') return '(';
+    if (t.kind === 'rparen') return ')';
+    if (t.kind === 'comma') return ',';
+    if (t.kind === 'dot') return '.';
+    return ';';
+  }
+  if (
+    slice.length === 2 &&
+    slice[0].kind === 'other' &&
+    (slice[0].text === '-' || slice[0].text === '+') &&
+    slice[1].kind === 'other' &&
+    /^[0-9]/.test(slice[1].text)
+  ) {
+    return `${slice[0].text}${slice[1].text}`;
+  }
+  let out = '';
+  for (let i = 0; i < slice.length; i++) {
+    const t = slice[i];
+    const s =
+      t.kind === 'str'
+        ? `'${t.text.replace(/'/g, "''")}'`
+        : t.kind === 'hex' || t.kind === 'ident' || t.kind === 'other'
+          ? t.text
+          : t.kind === 'lparen'
+            ? '('
+            : t.kind === 'rparen'
+              ? ')'
+              : t.kind === 'comma'
+                ? ','
+                : t.kind === 'dot'
+                  ? '.'
+                  : ';';
+    if (
+      i > 0 &&
+      t.kind !== 'lparen' &&
+      t.kind !== 'rparen' &&
+      t.kind !== 'comma' &&
+      t.kind !== 'dot' &&
+      slice[i - 1].kind !== 'lparen' &&
+      slice[i - 1].kind !== 'dot'
+    ) {
+      out += ' ';
+    }
+    out += s;
+  }
+  return out.trim();
+}
+
+/**
+ * Parses a standard SQL dump (`.sql`), extracting `CREATE TABLE` column lists and all
+ * `INSERT INTO ... VALUES (...), (...);` rows into multi-table sheets.
+ */
+export function parseSqlDumpTablesWeb(text: string): ParsedSqlTableWeb[] {
+  const tokens = tokenizeSqlDumpWeb(text);
+  const tables: ParsedSqlTableWeb[] = [];
+  const tableIdxCi = new Map<string, number>();
+  let totalCells = 0;
+
+  const getOrCreate = (name: string): number => {
+    const key = name.toLowerCase();
+    const existing = tableIdxCi.get(key);
+    if (existing !== undefined) return existing;
+    if (tables.length >= MAX_SQL_DUMP_TABLES_WEB) {
+      throw new Error(`SQL 转储数据表数量超过上限 ${MAX_SQL_DUMP_TABLES_WEB}`);
+    }
+    const idx = tables.length;
+    tables.push({ name, headers: [], rows: [] });
+    tableIdxCi.set(key, idx);
+    return idx;
+  };
+
+  let stmtStart = 0;
+  while (stmtStart < tokens.length) {
+    let stmtEnd = stmtStart;
+    while (stmtEnd < tokens.length && tokens[stmtEnd].kind !== 'semi') stmtEnd++;
+    const stmt = tokens.slice(stmtStart, stmtEnd);
+    stmtStart = stmtEnd + 1;
+    if (stmt.length === 0) continue;
+
+    // 1. CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] [schema.]tbl (...)
+    if (sqlTokIsKw(stmt[0], 'CREATE')) {
+      const st = { p: 1 };
+      if (sqlTokIsKw(stmt[st.p], 'TEMP') || sqlTokIsKw(stmt[st.p], 'TEMPORARY')) st.p++;
+      if (sqlTokIsKw(stmt[st.p], 'TABLE')) {
+        st.p++;
+        if (
+          sqlTokIsKw(stmt[st.p], 'IF') &&
+          sqlTokIsKw(stmt[st.p + 1], 'NOT') &&
+          sqlTokIsKw(stmt[st.p + 2], 'EXISTS')
+        ) {
+          st.p += 3;
+        }
+        const tblName = parseSqlQualifiedTableName(stmt, st);
+        if (tblName) {
+          const openIdx = stmt.findIndex((t, idx) => idx >= st.p && t.kind === 'lparen');
+          if (openIdx >= 0) {
+            const cols = extractSqlDumpCreateCols(stmt, openIdx);
+            if (cols.length > MAX_SQL_DUMP_COLS_WEB) {
+              throw new Error(`SQL 表 ${tblName} 列数超过上限 ${MAX_SQL_DUMP_COLS_WEB}`);
+            }
+            const tidx = getOrCreate(tblName);
+            if (tables[tidx].headers.length === 0 && cols.length > 0) {
+              tables[tidx].headers = cols;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    // 2. INSERT / REPLACE INTO [schema.]tbl [(cols)] VALUES (...), (...)
+    const isInsert = sqlTokIsKw(stmt[0], 'INSERT');
+    const isReplace = sqlTokIsKw(stmt[0], 'REPLACE');
+    if (!isInsert && !isReplace) continue;
+
+    const st = { p: 1 };
+    if (isInsert) {
+      if (sqlTokIsKw(stmt[st.p], 'OR')) st.p += 2;
+      else if (sqlTokIsKw(stmt[st.p], 'IGNORE')) st.p += 1;
+    }
+    if (sqlTokIsKw(stmt[st.p], 'INTO')) st.p++;
+    const tblName = parseSqlQualifiedTableName(stmt, st);
+    if (!tblName) continue;
+
+    let explicitCols: string[] | null = null;
+    if (stmt[st.p]?.kind === 'lparen') {
+      st.p++;
+      const cols: string[] = [];
+      while (st.p < stmt.length && stmt[st.p].kind !== 'rparen') {
+        const cur = stmt[st.p];
+        if (cur.kind === 'ident') cols.push(cur.text);
+        st.p++;
+      }
+      if (stmt[st.p]?.kind === 'rparen') st.p++;
+      if (cols.length > MAX_SQL_DUMP_COLS_WEB) {
+        throw new Error(`SQL 表 ${tblName} 列数超过上限 ${MAX_SQL_DUMP_COLS_WEB}`);
+      }
+      explicitCols = cols;
+    }
+
+    if (!sqlTokIsKw(stmt[st.p], 'VALUES') && !sqlTokIsKw(stmt[st.p], 'VALUE')) continue;
+    st.p++;
+
+    const tidx = getOrCreate(tblName);
+    const tbl = tables[tidx];
+
+    let colMap: number[] | null = null;
+    if (explicitCols) {
+      colMap = [];
+      for (const c of explicitCols) {
+        const existingPos = tbl.headers.findIndex((h) => h.toLowerCase() === c.toLowerCase());
+        if (existingPos >= 0) {
+          colMap.push(existingPos);
+        } else {
+          if (tbl.headers.length >= MAX_SQL_DUMP_COLS_WEB) {
+            throw new Error(`SQL 表 ${tblName} 列数超过上限 ${MAX_SQL_DUMP_COLS_WEB}`);
+          }
+          colMap.push(tbl.headers.length);
+          tbl.headers.push(c);
+        }
+      }
+    }
+
+    while (st.p < stmt.length) {
+      if (stmt[st.p].kind !== 'lparen') break;
+      st.p++;
+      const values: string[] = [];
+      let valStart = st.p;
+      let depth = 1;
+      while (st.p < stmt.length && depth > 0) {
+        const k = stmt[st.p].kind;
+        if (k === 'lparen') {
+          depth++;
+          st.p++;
+        } else if (k === 'rparen') {
+          depth--;
+          if (depth === 0) {
+            values.push(formatSqlDumpValueTokens(stmt.slice(valStart, st.p)));
+            st.p++;
+            break;
+          }
+          st.p++;
+        } else if (k === 'comma' && depth === 1) {
+          values.push(formatSqlDumpValueTokens(stmt.slice(valStart, st.p)));
+          st.p++;
+          valStart = st.p;
+        } else {
+          st.p++;
+        }
+      }
+
+      if (tbl.rows.length >= MAX_SQLITE_ROWS_PER_TABLE) {
+        throw new Error(`SQL 表 ${tbl.name} 行数超过上限 ${MAX_SQLITE_ROWS_PER_TABLE}`);
+      }
+
+      let row: string[];
+      if (colMap) {
+        row = new Array<string>(tbl.headers.length).fill('');
+        for (let vi = 0; vi < values.length; vi++) {
+          const ci = colMap[vi];
+          if (ci !== undefined && ci < row.length) row[ci] = values[vi];
+        }
+      } else {
+        if (values.length > MAX_SQL_DUMP_COLS_WEB) {
+          throw new Error(`SQL 表 ${tbl.name} 列数超过上限 ${MAX_SQL_DUMP_COLS_WEB}`);
+        }
+        while (tbl.headers.length < values.length) {
+          tbl.headers.push(`Col ${tbl.headers.length + 1}`);
+        }
+        row = values.slice();
+        while (row.length < tbl.headers.length) row.push('');
+      }
+
+      totalCells += Math.max(1, row.length);
+      if (totalCells > MAX_SQL_DUMP_CELLS_WEB) {
+        throw new Error(`SQL 转储单元格总数超过上限 ${MAX_SQL_DUMP_CELLS_WEB}`);
+      }
+      tbl.rows.push(row);
+
+      if (stmt[st.p]?.kind === 'comma') st.p++;
+      else break;
+    }
+  }
+
+  for (const tbl of tables) {
+    const w = tbl.headers.length;
+    for (const r of tbl.rows) {
+      while (r.length < w) r.push('');
+    }
+  }
+
+  return tables;
+}
+
+export function parseSqlDumpSheetWeb(
+  text: string,
+  requestedTable?: string | null,
+): ParsedTableSheetWeb {
+  const tables = parseSqlDumpTablesWeb(text);
+  if (tables.length === 0) {
+    return { headers: [], rows: [], sheetNames: [], activeSheet: null };
+  }
+  const wanted = (requestedTable ?? '').trim();
+  const chosen =
+    (wanted ? tables.find((t) => t.name === wanted) : undefined) ??
+    (wanted ? tables.find((t) => t.name.toLowerCase() === wanted.toLowerCase()) : undefined) ??
+    tables[0];
+  return {
+    headers: chosen.headers,
+    rows: chosen.rows,
+    sheetNames: tables.map((t) => t.name),
+    activeSheet: chosen.name,
+  };
+}
+
+// ============================================================================
+// 7. Flexible Numeric & Date Normalization Helpers
+// ============================================================================
+
+const CURRENCY_CHAR_RE = /^[¥￥$€£₹₩₽]/;
+const TRAILING_CURRENCY_RE = /[¥￥$€£₹₩₽]$/;
+
+/**
+ * Parses numeric values ignoring optional leading/trailing currency symbols (`$`/`¥`/`￥`/`€`/`£`/`₹`),
+ * trailing `%`, signs before/after currency, and valid thousands commas (`1,234,567.89`).
+ */
+export function parseFlexibleNumberWeb(raw: string | null | undefined): number | null {
+  if (raw == null) return null;
+  let s = raw.trim();
+  if (!s) return null;
+  if (STRICT_NUMBER_RE.test(s)) {
+    const v = Number(s);
+    if (Number.isFinite(v)) return Object.is(v, -0) ? 0 : v;
+  }
+
+  let neg = false;
+  if (s.startsWith('-')) {
+    neg = true;
+    s = s.slice(1).trimStart();
+  } else if (s.startsWith('+')) {
+    s = s.slice(1).trimStart();
+  }
+
+  if (CURRENCY_CHAR_RE.test(s)) {
+    s = s.slice(1).trimStart();
+    if (!neg && s.startsWith('-')) {
+      neg = true;
+      s = s.slice(1).trimStart();
+    } else if (s.startsWith('+')) {
+      s = s.slice(1).trimStart();
+    }
+  }
+
+  s = s.trimEnd();
+  if (s.endsWith('%')) {
+    s = s.slice(0, -1).trimEnd();
+  } else if (TRAILING_CURRENCY_RE.test(s)) {
+    s = s.slice(0, -1).trimEnd();
+  }
+
+  if (!s || s.length > 64) return null;
+  if (s.includes(',')) {
+    const intPart = s.split(/[.eE]/)[0];
+    if (s.slice(intPart.length).includes(',')) return null;
+    if (!/^\d{1,3}(?:,\d{3})+$/.test(intPart)) return null;
+    s = s.replace(/,/g, '');
+  }
+  s = s.replace(/_/g, '');
+  if (!STRICT_NUMBER_RE.test(s)) return null;
+  const parsed = Number(s);
+  if (!Number.isFinite(parsed)) return null;
+  const val = neg ? -parsed : parsed;
+  return Object.is(val, -0) ? 0 : val;
+}
+
+function parseDatePartsWeb(datePart: string): [number, number, number] | null {
+  if (datePart.length < 8 || !/^\d/.test(datePart)) return null;
+  const sep = datePart.includes('-')
+    ? '-'
+    : datePart.includes('/')
+      ? '/'
+      : datePart.includes('.')
+        ? '.'
+        : null;
+  if (!sep) return null;
+  const segs = datePart.split(sep);
+  if (segs.length !== 3) return null;
+  if (!segs.every((s) => s.length > 0 && /^\d+$/.test(s))) return null;
+  const p0 = Number.parseInt(segs[0], 10);
+  const p1 = Number.parseInt(segs[1], 10);
+  const p2 = Number.parseInt(segs[2], 10);
+  if (segs[0].length === 4 && p1 >= 1 && p1 <= 12 && p2 >= 1 && p2 <= 31) {
+    return [p0, p1, p2];
+  }
+  if (segs[2].length === 4 && p0 >= 1 && p0 <= 12 && p1 >= 1 && p1 <= 31) {
+    return [p2, p0, p1];
+  }
+  return null;
+}
+
+export function parseCanonicalDateWeb(s: string): [number, number, number] | null {
+  const t = (s || '').trim();
+  if (t.length < 8 || !/^\d/.test(t)) return null;
+  const splitIdx = t.search(/[T ]/);
+  const datePart = splitIdx >= 0 ? t.slice(0, splitIdx) : t;
+  return parseDatePartsWeb(datePart);
+}
+
+/**
+ * Canonicalizes common date strings (`2026/1/2`, `2026-01-02`, `2026.01.02`, `01/02/2026`)
+ * to `YYYY-MM-DD` (preserving optional time suffix after `T` or space).
+ */
+export function canonicalizeDateStringWeb(s: string): string | null {
+  const t = (s || '').trim();
+  if (t.length < 8 || !/^\d/.test(t)) return null;
+  const splitIdx = t.search(/[T ]/);
+  const datePart = splitIdx >= 0 ? t.slice(0, splitIdx) : t;
+  const timePart = splitIdx >= 0 ? t.slice(splitIdx + 1).trim() : '';
+  const parts = parseDatePartsWeb(datePart);
+  if (!parts) return null;
+  const [y, m, d] = parts;
+  const ymd = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  return timePart ? `${ymd} ${timePart}` : ymd;
+}
+
+// ============================================================================
+// 8. Safe Zero-Eval Table Filter Expression Evaluator & Group-By Pivot
+// ============================================================================
+
+const MAX_FILTER_EXPR_CHARS = 16 * 1024;
+const MAX_FILTER_EXPR_DEPTH = 64;
+export const MAX_GROUP_BY_GROUPS_WEB = 10_000;
+
+type FilterTokenWeb =
+  | { kind: 'and' | 'or' | 'not' | 'lparen' | 'rparen' | 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'contains' | 'startswith' | 'endswith' }
+  | { kind: 'colIndex'; index: number }
+  | { kind: 'ident'; name: string }
+  | { kind: 'singleQuoted'; value: string }
+  | { kind: 'doubleQuoted'; value: string }
+  | { kind: 'number'; value: number; raw: string };
+
+type FilterCmpOpWeb = 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'contains' | 'startswith' | 'endswith';
+
+type FilterOperandWeb =
+  | { kind: 'colIndex'; index: number }
+  | { kind: 'ident'; name: string }
+  | { kind: 'singleQuoted'; value: string }
+  | { kind: 'doubleQuoted'; value: string }
+  | { kind: 'number'; value: number; raw: string };
+
+type FilterAstNodeWeb =
+  | { kind: 'or'; lhs: FilterAstNodeWeb; rhs: FilterAstNodeWeb }
+  | { kind: 'and'; lhs: FilterAstNodeWeb; rhs: FilterAstNodeWeb }
+  | { kind: 'not'; inner: FilterAstNodeWeb }
+  | { kind: 'compare'; lhs: FilterOperandWeb; op: FilterCmpOpWeb; rhs: FilterOperandWeb }
+  | { kind: 'boolLit'; value: boolean };
+
+function lexFilterNumberWeb(expr: string, start: number): { value: number; raw: string; next: number } {
+  const len = expr.length;
+  let i = start;
+  if (i < len && (expr[i] === '+' || expr[i] === '-')) i++;
+  let sawDigit = false;
+  while (i < len && expr[i] >= '0' && expr[i] <= '9') {
+    sawDigit = true;
+    i++;
+  }
+  if (i < len && expr[i] === '.') {
+    i++;
+    while (i < len && expr[i] >= '0' && expr[i] <= '9') {
+      sawDigit = true;
+      i++;
+    }
+  }
+  if (!sawDigit) throw new Error(`Invalid numeric literal at position ${start}`);
+  if (i < len && (expr[i] === 'e' || expr[i] === 'E')) {
+    i++;
+    if (i < len && (expr[i] === '+' || expr[i] === '-')) i++;
+    const expStart = i;
+    while (i < len && expr[i] >= '0' && expr[i] <= '9') i++;
+    if (i === expStart) throw new Error(`Invalid exponent in numeric literal at position ${start}`);
+  }
+  if (i < len && (/[A-Za-z_.\p{L}]/u.test(expr[i]))) {
+    throw new Error(`Invalid numeric literal '${expr.slice(start, i + 1)}' at position ${start}`);
+  }
+  const raw = expr.slice(start, i);
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new Error(`Invalid numeric literal '${raw}' at position ${start}`);
+  return { value, raw, next: i };
+}
+
+function tokenizeFilterExprWeb(expr: string): FilterTokenWeb[] {
+  if (expr.length > MAX_FILTER_EXPR_CHARS) {
+    throw new Error(`Filter expression exceeds maximum length of ${MAX_FILTER_EXPR_CHARS} chars`);
+  }
+  const tokens: FilterTokenWeb[] = [];
+  const len = expr.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = expr[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '(') { tokens.push({ kind: 'lparen' }); i++; continue; }
+    if (ch === ')') { tokens.push({ kind: 'rparen' }); i++; continue; }
+    if (ch === '&') {
+      if (expr[i + 1] === '&') { tokens.push({ kind: 'and' }); i += 2; continue; }
+      throw new Error(`Unexpected '&' at position ${i} (use '&&' or 'AND')`);
+    }
+    if (ch === '|') {
+      if (expr[i + 1] === '|') { tokens.push({ kind: 'or' }); i += 2; continue; }
+      throw new Error(`Unexpected '|' at position ${i} (use '||' or 'OR')`);
+    }
+    if (ch === '=') {
+      if (expr[i + 1] === '=') {
+        if (expr[i + 2] === '=') throw new Error(`Unsupported operator '===' at position ${i} (use '==')`);
+        tokens.push({ kind: 'eq' });
+        i += 2;
+        continue;
+      }
+      throw new Error(`Unexpected '=' at position ${i} (use '==' for equality)`);
+    }
+    if (ch === '!') {
+      if (expr[i + 1] === '=') {
+        if (expr[i + 2] === '=') throw new Error(`Unsupported operator '!==' at position ${i} (use '!=')`);
+        tokens.push({ kind: 'ne' });
+        i += 2;
+        continue;
+      }
+      tokens.push({ kind: 'not' });
+      i++;
+      continue;
+    }
+    if (ch === '>') {
+      if (expr[i + 1] === '=') { tokens.push({ kind: 'ge' }); i += 2; }
+      else { tokens.push({ kind: 'gt' }); i++; }
+      continue;
+    }
+    if (ch === '<') {
+      if (expr[i + 1] === '=') { tokens.push({ kind: 'le' }); i += 2; }
+      else { tokens.push({ kind: 'lt' }); i++; }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      const start = i++;
+      let buf = '';
+      let closed = false;
+      while (i < len) {
+        const cur = expr[i];
+        if (cur === '\\' && i + 1 < len) {
+          const next = expr[i + 1];
+          if (next === 'n') buf += '\n';
+          else if (next === 'r') buf += '\r';
+          else if (next === 't') buf += '\t';
+          else if (next === '\\') buf += '\\';
+          else if (next === "'") buf += "'";
+          else if (next === '"') buf += '"';
+          else buf += `\\${next}`;
+          i += 2;
+          continue;
+        }
+        if (cur === q) {
+          if (q === "'" && expr[i + 1] === "'") {
+            buf += "'";
+            i += 2;
+            continue;
+          }
+          i++;
+          closed = true;
+          break;
+        }
+        buf += expr[i++];
+      }
+      if (!closed) throw new Error(`Unterminated string literal starting at position ${start}`);
+      tokens.push(q === "'" ? { kind: 'singleQuoted', value: buf } : { kind: 'doubleQuoted', value: buf });
+      continue;
+    }
+    if (ch === '$') {
+      const start = i++;
+      const dStart = i;
+      while (i < len && expr[i] >= '0' && expr[i] <= '9') i++;
+      if (i === dStart) throw new Error(`Expected 1-based column index after '$' at position ${start}`);
+      const idx = Number.parseInt(expr.slice(dStart, i), 10);
+      if (!Number.isSafeInteger(idx) || idx <= 0) {
+        throw new Error(`Column index '$${idx}' at position ${start} is invalid (columns are 1-based)`);
+      }
+      tokens.push({ kind: 'colIndex', index: idx });
+      continue;
+    }
+    if (
+      (ch >= '0' && ch <= '9') ||
+      ((ch === '+' || ch === '-') &&
+        i + 1 < len &&
+        ((expr[i + 1] >= '0' && expr[i + 1] <= '9') ||
+          (expr[i + 1] === '.' && i + 2 < len && expr[i + 2] >= '0' && expr[i + 2] <= '9'))) ||
+      (ch === '.' && i + 1 < len && expr[i + 1] >= '0' && expr[i + 1] <= '9')
+    ) {
+      const num = lexFilterNumberWeb(expr, i);
+      tokens.push({ kind: 'number', value: num.value, raw: num.raw });
+      i = num.next;
+      continue;
+    }
+    if (ch === '_' || /\p{L}/u.test(ch)) {
+      const start = i++;
+      while (i < len && (expr[i] === '_' || /[\p{L}\p{N}]/u.test(expr[i]))) i++;
+      const word = expr.slice(start, i);
+      const low = word.toLowerCase();
+      if (low === 'and') tokens.push({ kind: 'and' });
+      else if (low === 'or') tokens.push({ kind: 'or' });
+      else if (low === 'not') tokens.push({ kind: 'not' });
+      else if (low === 'contains') tokens.push({ kind: 'contains' });
+      else if (low === 'startswith') tokens.push({ kind: 'startswith' });
+      else if (low === 'endswith') tokens.push({ kind: 'endswith' });
+      else tokens.push({ kind: 'ident', name: word });
+      continue;
+    }
+    throw new Error(`Unexpected character '${ch}' at position ${i}`);
+  }
+  return tokens;
+}
+
+function findHeaderIndexWeb(headers: string[], name: string): number {
+  const exact = headers.indexOf(name);
+  if (exact >= 0) return exact;
+  const low = name.toLowerCase();
+  for (let i = 0; i < headers.length; i++) {
+    if (headers[i].toLowerCase() === low) return i;
+  }
+  return -1;
+}
+
+function resolveFilterOperand(
+  op: FilterOperandWeb,
+  headers: string[],
+  row: string[],
+  isRhs: boolean,
+): { text: string; num: number | null } {
+  if (op.kind === 'colIndex') {
+    const val = row[op.index - 1] ?? '';
+    return { text: val, num: parseFlexibleNumberWeb(val) };
+  }
+  if (op.kind === 'singleQuoted') {
+    return { text: op.value, num: parseFlexibleNumberWeb(op.value) };
+  }
+  if (op.kind === 'number') {
+    return { text: op.raw, num: op.value };
+  }
+  if (op.kind === 'doubleQuoted') {
+    const colIdx = findHeaderIndexWeb(headers, op.value);
+    const val = colIdx >= 0 ? (row[colIdx] ?? '') : op.value;
+    return { text: val, num: parseFlexibleNumberWeb(val) };
+  }
+  const colIdx = findHeaderIndexWeb(headers, op.name);
+  if (colIdx >= 0) {
+    const val = row[colIdx] ?? '';
+    return { text: val, num: parseFlexibleNumberWeb(val) };
+  }
+  const low = op.name.toLowerCase();
+  if (isRhs && (low === 'true' || low === 'false')) {
+    return { text: low, num: null };
+  }
+  throw new Error(`Unknown column '${op.name}' in filter expression`);
+}
+
+function evalFilterAstWeb(node: FilterAstNodeWeb, headers: string[], row: string[]): boolean {
+  if (node.kind === 'boolLit') return node.value;
+  if (node.kind === 'not') return !evalFilterAstWeb(node.inner, headers, row);
+  if (node.kind === 'and') {
+    return evalFilterAstWeb(node.lhs, headers, row) && evalFilterAstWeb(node.rhs, headers, row);
+  }
+  if (node.kind === 'or') {
+    return evalFilterAstWeb(node.lhs, headers, row) || evalFilterAstWeb(node.rhs, headers, row);
+  }
+  const lv = resolveFilterOperand(node.lhs, headers, row, false);
+  const rv = resolveFilterOperand(node.rhs, headers, row, true);
+  if (node.op === 'contains') return lv.text.toLowerCase().includes(rv.text.toLowerCase());
+  if (node.op === 'startswith') return lv.text.toLowerCase().startsWith(rv.text.toLowerCase());
+  if (node.op === 'endswith') return lv.text.toLowerCase().endsWith(rv.text.toLowerCase());
+
+  let cmp: number;
+  if (lv.num !== null && rv.num !== null) {
+    const a = Object.is(lv.num, -0) ? 0 : lv.num;
+    const b = Object.is(rv.num, -0) ? 0 : rv.num;
+    cmp = a < b ? -1 : a > b ? 1 : 0;
+  } else {
+    const a = lv.text.toLowerCase();
+    const b = rv.text.toLowerCase();
+    cmp = a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (node.op === 'eq') return cmp === 0;
+  if (node.op === 'ne') return cmp !== 0;
+  if (node.op === 'gt') return cmp > 0;
+  if (node.op === 'ge') return cmp >= 0;
+  if (node.op === 'lt') return cmp < 0;
+  return cmp <= 0;
+}
+
+export interface CompiledTableFilterWeb {
+  evaluate(headers: string[], row: string[]): boolean;
+}
+
+/**
+ * Compiles a safe zero-eval table filter expression into a reusable AST evaluator.
+ */
+export function compileTableFilterExprWeb(expr: string): CompiledTableFilterWeb {
+  if (!expr || !expr.trim()) throw new Error('Filter expression is empty');
+  const tokens = tokenizeFilterExprWeb(expr);
+  if (tokens.length === 0) throw new Error('Filter expression is empty');
+  let pos = 0;
+
+  const peek = (): FilterTokenWeb | undefined => tokens[pos];
+  const next = (): FilterTokenWeb | undefined => (pos < tokens.length ? tokens[pos++] : undefined);
+
+  const parseOperand = (): FilterOperandWeb => {
+    const tok = next();
+    if (!tok) throw new Error('Unexpected end of filter expression');
+    if (
+      tok.kind === 'colIndex' ||
+      tok.kind === 'ident' ||
+      tok.kind === 'singleQuoted' ||
+      tok.kind === 'doubleQuoted' ||
+      tok.kind === 'number'
+    ) {
+      return tok;
+    }
+    throw new Error(`Expected column reference or literal, found '${tok.kind}'`);
+  };
+
+  const tryCmpOp = (): FilterCmpOpWeb | null => {
+    const tok = peek();
+    if (!tok) return null;
+    if (
+      tok.kind === 'eq' ||
+      tok.kind === 'ne' ||
+      tok.kind === 'gt' ||
+      tok.kind === 'ge' ||
+      tok.kind === 'lt' ||
+      tok.kind === 'le' ||
+      tok.kind === 'contains' ||
+      tok.kind === 'startswith' ||
+      tok.kind === 'endswith'
+    ) {
+      next();
+      return tok.kind;
+    }
+    return null;
+  };
+
+  const parsePrimary = (depth: number): FilterAstNodeWeb => {
+    if (depth > MAX_FILTER_EXPR_DEPTH) throw new Error('Filter expression exceeds maximum nesting depth');
+    if (peek()?.kind === 'lparen') {
+      next();
+      if (peek()?.kind === 'rparen') throw new Error("Empty parentheses '()' in filter expression");
+      const inner = parseOr(depth + 1);
+      if (next()?.kind !== 'rparen') throw new Error("Missing closing ')' in filter expression");
+      return inner;
+    }
+    const lhs = parseOperand();
+    const op = tryCmpOp();
+    if (op) {
+      const rhs = parseOperand();
+      return { kind: 'compare', lhs, op, rhs };
+    }
+    if (lhs.kind === 'ident') {
+      const low = lhs.name.toLowerCase();
+      if (low === 'true') return { kind: 'boolLit', value: true };
+      if (low === 'false') return { kind: 'boolLit', value: false };
+    }
+    throw new Error(
+      'Expected comparison operator (==, !=, >, >=, <, <=, contains, startswith, endswith)',
+    );
+  };
+
+  const parseNot = (depth: number): FilterAstNodeWeb => {
+    if (depth > MAX_FILTER_EXPR_DEPTH) throw new Error('Filter expression exceeds maximum nesting depth');
+    if (peek()?.kind === 'not') {
+      next();
+      return { kind: 'not', inner: parseNot(depth + 1) };
+    }
+    return parsePrimary(depth + 1);
+  };
+
+  const parseAnd = (depth: number): FilterAstNodeWeb => {
+    if (depth > MAX_FILTER_EXPR_DEPTH) throw new Error('Filter expression exceeds maximum nesting depth');
+    let lhs = parseNot(depth + 1);
+    while (peek()?.kind === 'and') {
+      next();
+      lhs = { kind: 'and', lhs, rhs: parseNot(depth + 1) };
+    }
+    return lhs;
+  };
+
+  const parseOr = (depth: number): FilterAstNodeWeb => {
+    if (depth > MAX_FILTER_EXPR_DEPTH) throw new Error('Filter expression exceeds maximum nesting depth');
+    let lhs = parseAnd(depth + 1);
+    while (peek()?.kind === 'or') {
+      next();
+      lhs = { kind: 'or', lhs, rhs: parseAnd(depth + 1) };
+    }
+    return lhs;
+  };
+
+  const root = parseOr(0);
+  if (pos < tokens.length) {
+    throw new Error(`Unexpected trailing token '${tokens[pos].kind}'`);
+  }
+  return {
+    evaluate(headers: string[], row: string[]): boolean {
+      return evalFilterAstWeb(root, headers, row);
+    },
+  };
+}
+
+/**
+ * Evaluates a safe zero-eval filter expression against one table row.
+ */
+export function evaluateTableFilterExprWeb(
+  expr: string,
+  headers: string[],
+  row: string[],
+): boolean {
+  return compileTableFilterExprWeb(expr).evaluate(headers, row);
+}
+
+export interface TableGroupByEntryWeb {
+  key: string;
+  leftCount: number;
+  rightCount: number;
+  countDelta: number;
+  leftSum: number | null;
+  rightSum: number | null;
+  sumDelta: number | null;
+  leftAvg: number | null;
+  rightAvg: number | null;
+}
+
+export interface TableGroupByResultWeb {
+  groupCol: number;
+  groupColName: string;
+  valueCol: number | null;
+  valueColName: string | null;
+  totalGroups: number;
+  truncated: boolean;
+  groups: TableGroupByEntryWeb[];
+}
+
+/**
+ * Computes a Group-By pivot summary across left and right sides of a `TableCompareResult`,
+ * sorted by group key and capped at `MAX_GROUP_BY_GROUPS_WEB` (10,000) distinct groups.
+ */
+export function computeTableGroupByWeb(
+  result: TableCompareResult,
+  groupCol: number,
+  valueCol?: number | null,
+): TableGroupByResultWeb {
+  const colCount = result.headers.length;
+  if (!Number.isInteger(groupCol) || groupCol < 0 || groupCol >= colCount) {
+    throw new Error(
+      `分组列索引 ${groupCol} 超出表格列数 ${colCount} / Group column index ${groupCol} out of range (columns: ${colCount})`,
+    );
+  }
+  const vc = valueCol != null ? valueCol : null;
+  if (vc !== null && (!Number.isInteger(vc) || vc < 0 || vc >= colCount)) {
+    throw new Error(
+      `数值列索引 ${vc} 超出表格列数 ${colCount} / Value column index ${vc} out of range (columns: ${colCount})`,
+    );
+  }
+
+  interface GroupAccum {
+    leftCount: number;
+    rightCount: number;
+    leftNumCount: number;
+    rightNumCount: number;
+    leftSum: number;
+    rightSum: number;
+  }
+
+  const map = new Map<string, GroupAccum>();
+  let truncated = false;
+
+  const getAccum = (key: string): GroupAccum | null => {
+    const existing = map.get(key);
+    if (existing) return existing;
+    if (map.size >= MAX_GROUP_BY_GROUPS_WEB) {
+      truncated = true;
+      return null;
+    }
+    const created: GroupAccum = {
+      leftCount: 0,
+      rightCount: 0,
+      leftNumCount: 0,
+      rightNumCount: 0,
+      leftSum: 0,
+      rightSum: 0,
+    };
+    map.set(key, created);
+    return created;
+  };
+
+  for (const row of result.rows) {
+    if (row.leftRowNo != null) {
+      const key = (row.cells[groupCol]?.left ?? '').trim();
+      const acc = getAccum(key);
+      if (acc) {
+        acc.leftCount++;
+        if (vc !== null) {
+          const num = parseFlexibleNumberWeb(row.cells[vc]?.left);
+          if (num !== null) {
+            acc.leftSum += num;
+            acc.leftNumCount++;
+          }
+        }
+      }
+    }
+    if (row.rightRowNo != null) {
+      const key = (row.cells[groupCol]?.right ?? '').trim();
+      const acc = getAccum(key);
+      if (acc) {
+        acc.rightCount++;
+        if (vc !== null) {
+          const num = parseFlexibleNumberWeb(row.cells[vc]?.right);
+          if (num !== null) {
+            acc.rightSum += num;
+            acc.rightNumCount++;
+          }
+        }
+      }
+    }
+  }
+
+  const sortedKeys = Array.from(map.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const groups: TableGroupByEntryWeb[] = sortedKeys.map((key) => {
+    const acc = map.get(key)!;
+    const leftSum = acc.leftNumCount > 0 && Number.isFinite(acc.leftSum) ? acc.leftSum : null;
+    const rightSum = acc.rightNumCount > 0 && Number.isFinite(acc.rightSum) ? acc.rightSum : null;
+    const sumDelta =
+      leftSum !== null && rightSum !== null && Number.isFinite(rightSum - leftSum)
+        ? Object.is(rightSum - leftSum, -0)
+          ? 0
+          : rightSum - leftSum
+        : null;
+    return {
+      key,
+      leftCount: acc.leftCount,
+      rightCount: acc.rightCount,
+      countDelta: acc.rightCount - acc.leftCount,
+      leftSum,
+      rightSum,
+      sumDelta,
+      leftAvg: leftSum !== null ? leftSum / acc.leftNumCount : null,
+      rightAvg: rightSum !== null ? rightSum / acc.rightNumCount : null,
+    };
+  });
+
+  return {
+    groupCol,
+    groupColName: result.headers[groupCol] ?? '',
+    valueCol: vc,
+    valueColName: vc !== null ? (result.headers[vc] ?? '') : null,
+    totalGroups: groups.length,
+    truncated,
+    groups,
+  };
+}
+
+// ============================================================================
+// 9. Editable JSONL & In-Place Markdown Pipe Table Serialization
+// ============================================================================
+
+function isPlainJsonlNumberWeb(s: string): boolean {
+  if (!s || s.length > 32) return false;
+  if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) return false;
+  const n = Number(s);
+  return Number.isFinite(n) && String(n) === s;
+}
+
+/**
+ * Serializes `(headers, rows)` as newline-delimited JSON objects preserving exact column order.
+ * Leading-zero codes (e.g. `"007"`) remain strings so `parseJsonlTableWeb` round-trips losslessly.
+ */
+export function serializeJsonlTableWeb(headers: string[], rows: string[][]): string {
+  if (!rows || rows.length === 0) return '';
+  const safeHeaders = headers.map((h, idx) => (h && h.trim() ? h : `Col ${idx + 1}`));
+  const lines: string[] = [];
+
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    let line = '{';
+    for (let c = 0; c < safeHeaders.length; c++) {
+      if (c > 0) line += ',';
+      const raw = row[c] ?? '';
+      let valJson: string;
+      if (raw === 'true' || raw === 'false') {
+        valJson = raw;
+      } else if (isPlainJsonlNumberWeb(raw)) {
+        valJson = raw;
+      } else {
+        valJson = JSON.stringify(raw);
+      }
+      line += `${JSON.stringify(safeHeaders[c])}:${valJson}`;
+    }
+    line += '}';
+    lines.push(line);
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+function escapeMarkdownPipeCellWeb(s: string): string {
+  const singleLine = (s ?? '').replace(/\r\n/g, '<br>').replace(/[\r\n]/g, '<br>');
+  return singleLine.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
+}
+
+interface LocatedMarkdownTableWeb {
+  startLine: number;
+  endLineExcl: number;
+  indent: string;
+  alignments: string[];
+}
+
+function locateMarkdownTablesWeb(lines: string[]): LocatedMarkdownTableWeb[] {
+  const tables: LocatedMarkdownTableWeb[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    const fenceMatch = /^(```+|~~~+)/.exec(trimmed);
+    if (fenceMatch) {
+      if (!inFence) {
+        inFence = true;
+        fenceChar = fenceMatch[1][0];
+      } else if (trimmed.startsWith(fenceChar.repeat(3))) {
+        inFence = false;
+        fenceChar = '';
+      }
+      i++;
+      continue;
+    }
+    if (inFence) {
+      i++;
+      continue;
+    }
+
+    if (
+      i + 1 < lines.length &&
+      lines[i].includes('|') &&
+      isMarkdownSeparatorLine(lines[i + 1])
+    ) {
+      const headerCells = splitMarkdownPipeRow(lines[i]);
+      const sepCells = splitMarkdownPipeRow(lines[i + 1]);
+      if (headerCells.length > 0 && sepCells.length > 0) {
+        const indentMatch = /^([ \t]*)/.exec(lines[i]);
+        const indent = indentMatch ? indentMatch[1] : '';
+        let j = i + 2;
+        while (j < lines.length) {
+          const rowLine = lines[j].trim();
+          if (!rowLine || !rowLine.includes('|') || /^(```+|~~~+|#{1,6}\s)/.test(rowLine)) {
+            break;
+          }
+          if (isMarkdownSeparatorLine(rowLine)) break;
+          j++;
+        }
+        tables.push({
+          startLine: i,
+          endLineExcl: j,
+          indent,
+          alignments: sepCells.map((c) => c.replace(/\s+/g, '')),
+        });
+        i = j;
+        continue;
+      }
+    }
+    i++;
+  }
+  return tables;
+}
+
+/**
+ * Replaces the `tableIndex`-th (0-based) GFM pipe table inside `origText` in place with
+ * updated `(headers, rows)`, preserving surrounding prose, code fences, other tables,
+ * indentation, column alignment markers, line ending style, and trailing newline.
+ */
+export function spliceMarkdownTableWeb(
+  origText: string,
+  tableIndex: number,
+  headers: string[],
+  rows: string[][],
+): string {
+  const hasCrlf = origText.includes('\r\n');
+  const eol = hasCrlf ? '\r\n' : '\n';
+  const hasTrailingNewline = origText.endsWith('\n');
+  const body = origText.endsWith('\r\n')
+    ? origText.slice(0, -2)
+    : origText.endsWith('\n')
+      ? origText.slice(0, -1)
+      : origText;
+  const lines = body === '' ? [] : body.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+
+  const located = locateMarkdownTablesWeb(lines);
+  if (!Number.isInteger(tableIndex) || tableIndex < 0 || tableIndex >= located.length) {
+    throw new Error(
+      `Markdown 表格索引 ${tableIndex} 超出范围（共找到 ${located.length} 个表格）/ Markdown table index ${tableIndex} out of range (found ${located.length})`,
+    );
+  }
+  const target = located[tableIndex];
+
+  let colCount = headers.length;
+  for (const r of rows) if (r.length > colCount) colCount = r.length;
+
+  const rendered: string[] = [];
+  if (colCount > 0) {
+    const formatRow = (cells: string[]): string => {
+      let line = `${target.indent}|`;
+      for (let c = 0; c < colCount; c++) {
+        line += ` ${escapeMarkdownPipeCellWeb(cells[c] ?? '')} |`;
+      }
+      return line;
+    };
+    const hdrRow = Array.from({ length: colCount }, (_, c) => headers[c] ?? `Col ${c + 1}`);
+    rendered.push(formatRow(hdrRow));
+
+    let sepLine = `${target.indent}|`;
+    for (let c = 0; c < colCount; c++) {
+      const align = target.alignments[c];
+      const tok = align && /^:?-{1,}:?$/.test(align) ? align : '---';
+      sepLine += ` ${tok} |`;
+    }
+    rendered.push(sepLine);
+
+    for (const r of rows) {
+      rendered.push(formatRow(r));
+    }
+  }
+
+  const rebuilt = [
+    ...lines.slice(0, target.startLine),
+    ...rendered,
+    ...lines.slice(target.endLineExcl),
+  ];
+  const joined = rebuilt.join(eol);
+  return hasTrailingNewline && joined.length > 0 ? `${joined}${eol}` : joined;
 }

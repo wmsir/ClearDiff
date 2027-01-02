@@ -21,8 +21,233 @@ use crate::types::{
 use crate::webdav::percent_encode_segment;
 
 const MAX_S3_XML_BYTES: u64 = 8 * 1024 * 1024;
-const S3_MULTIPART_THRESHOLD_BYTES: usize = 5 * 1024 * 1024;
-const S3_MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
+/// Payload threshold above which `S3Client::write_bytes` automatically streams via S3 Multipart Upload.
+pub const S3_MULTIPART_THRESHOLD_BYTES: usize = 5 * 1024 * 1024;
+/// Default chunk size (5 MiB — the minimum S3 multipart part size) for streaming uploads.
+pub const S3_MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum number of parts permitted by the S3 Multipart Upload specification.
+pub const S3_MAX_MULTIPART_PARTS: usize = 10_000;
+
+/// Alias for [`S3Client`] for callers referencing the S3 backend by role name.
+pub type S3Backend = S3Client;
+
+/// Metadata for one uploaded part in an S3 Multipart Upload session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3MultipartPart {
+    pub part_number: usize,
+    pub etag: String,
+    pub size: usize,
+}
+
+/// Parsed fields from an S3 `<CompleteMultipartUploadResult>` XML response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3MultipartCompleteInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+}
+
+/// Summary returned by [`S3Client::write_bytes_multipart`] and [`S3Client::write_reader_multipart`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3MultipartUploadResult {
+    pub key: String,
+    pub upload_id: String,
+    pub total_bytes: u64,
+    pub part_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+}
+
+/// Plans `(byte_offset, byte_len)` slices for splitting `total_bytes` into S3 multipart chunks,
+/// enforcing the 10,000-part S3 protocol limit.
+pub fn plan_s3_multipart_chunks(
+    total_bytes: usize,
+    part_size: usize,
+) -> Result<Vec<(usize, usize)>, String> {
+    if part_size == 0 {
+        return Err("S3 分片大小必须大于 0 / S3 multipart part_size must be positive".into());
+    }
+    if total_bytes == 0 {
+        return Ok(vec![(0, 0)]);
+    }
+    let count = total_bytes.div_ceil(part_size);
+    if count > S3_MAX_MULTIPART_PARTS {
+        return Err(format!(
+            "S3 分片数量 ({count}) 超过协议上限 ({S3_MAX_MULTIPART_PARTS}) / S3 multipart count exceeds {S3_MAX_MULTIPART_PARTS} parts"
+        ));
+    }
+    let mut chunks = Vec::with_capacity(count);
+    let mut offset = 0usize;
+    while offset < total_bytes {
+        let len = (total_bytes - offset).min(part_size);
+        chunks.push((offset, len));
+        offset += len;
+    }
+    Ok(chunks)
+}
+
+fn xml_escape_s3(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds the canonical S3 `CompleteMultipartUpload` XML payload, sorting parts by ascending
+/// `part_number` and XML-escaping every `ETag`.
+pub fn build_s3_complete_multipart_xml(parts: &[S3MultipartPart]) -> String {
+    let mut sorted = parts.to_vec();
+    sorted.sort_by_key(|p| p.part_number);
+    let mut body =
+        String::from(r#"<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#);
+    for part in &sorted {
+        body.push_str(&format!(
+            "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+            part.part_number,
+            xml_escape_s3(&part.etag)
+        ));
+    }
+    body.push_str("</CompleteMultipartUpload>");
+    body
+}
+
+/// Parses an S3 `InitiateMultipartUploadResult` XML payload and returns the `UploadId`.
+/// Detects S3 `<Error>` payloads cleanly.
+pub fn parse_s3_initiate_multipart_xml(xml: &str) -> Result<String, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut cur_tag = String::new();
+    let mut in_error = false;
+    let mut upload_id = String::new();
+    let mut err_code = String::new();
+    let mut err_msg = String::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw).to_string();
+                if name == "Error" {
+                    in_error = true;
+                }
+                cur_tag = name;
+            }
+            Ok(Event::Text(ref e)) => {
+                let txt = e.unescape().unwrap_or_default().trim().to_string();
+                if in_error {
+                    match cur_tag.as_str() {
+                        "Code" => err_code.push_str(&txt),
+                        "Message" => err_msg.push_str(&txt),
+                        _ => {}
+                    }
+                } else if cur_tag == "UploadId" {
+                    upload_id.push_str(&txt);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw);
+                if cur_tag == name {
+                    cur_tag.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("解析 S3 分片初始化 XML 失败: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if in_error {
+        return Err(format!(
+            "S3 初始化分片上传返回错误 ({err_code}): {err_msg}"
+        ));
+    }
+    if upload_id.is_empty() {
+        return Err("S3 初始化分片上传未返回 UploadId / Missing UploadId in S3 XML response".into());
+    }
+    Ok(upload_id)
+}
+
+/// Parses an S3 `CompleteMultipartUploadResult` XML payload, also detecting inline HTTP 200
+/// `<Error>` responses defined by the S3 Multipart Upload protocol.
+pub fn parse_s3_complete_multipart_xml(xml: &str) -> Result<S3MultipartCompleteInfo, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut cur_tag = String::new();
+    let mut in_error = false;
+    let mut err_code = String::new();
+    let mut err_msg = String::new();
+    let mut info = S3MultipartCompleteInfo::default();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw).to_string();
+                if name == "Error" {
+                    in_error = true;
+                }
+                cur_tag = name;
+            }
+            Ok(Event::Text(ref e)) => {
+                let txt = e.unescape().unwrap_or_default().trim().to_string();
+                if txt.is_empty() {
+                    continue;
+                }
+                if in_error {
+                    match cur_tag.as_str() {
+                        "Code" => err_code.push_str(&txt),
+                        "Message" => err_msg.push_str(&txt),
+                        _ => {}
+                    }
+                } else {
+                    match cur_tag.as_str() {
+                        "Location" => info.location = Some(txt),
+                        "Bucket" => info.bucket = Some(txt),
+                        "Key" => info.key = Some(txt),
+                        "ETag" => info.etag = Some(txt),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw);
+                if cur_tag == name {
+                    cur_tag.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("解析 S3 分片合并 XML 失败: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if in_error {
+        return Err(format!("S3 合并分片返回错误 ({err_code}): {err_msg}"));
+    }
+    Ok(info)
+}
 
 fn reject_ctl(val: &str, label: &str) -> Result<(), String> {
     if val.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
@@ -308,8 +533,7 @@ impl S3Client {
         parse_s3_list_xml(&xml)
     }
 
-    fn upload_multipart(&self, key: &str, data: &[u8]) -> Result<(), String> {
-        // 1. Initiate multipart upload
+    fn initiate_multipart(&self, key: &str) -> Result<String, String> {
         let init_req = self.signed_request("POST", Some(key), &[("uploads", "")], b"")?;
         let init_resp = init_req
             .call()
@@ -320,61 +544,206 @@ impl S3Client {
             .take(1024 * 1024)
             .read_to_end(&mut init_xml)
             .map_err(|e| format!("读取 S3 分片初始化响应失败: {e}"))?;
-        let upload_id = parse_s3_upload_id(&String::from_utf8_lossy(&init_xml))
-            .ok_or_else(|| "S3 初始化分片上传未返回 UploadId".to_string())?;
+        parse_s3_initiate_multipart_xml(&String::from_utf8_lossy(&init_xml))
+    }
 
-        // 2. Upload 5 MiB parts; abort multipart upload on any failure to avoid leaked parts.
-        let mut completed_parts: Vec<(usize, String)> = Vec::new();
-        for (idx, chunk) in data.chunks(S3_MULTIPART_PART_BYTES).enumerate() {
-            let part_num = idx + 1;
-            let part_s = part_num.to_string();
-            let part_req = match self.signed_request(
+    fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: usize,
+        chunk: &[u8],
+    ) -> Result<S3MultipartPart, String> {
+        let part_s = part_number.to_string();
+        let part_req = self
+            .signed_request(
                 "PUT",
                 Some(key),
-                &[("partNumber", &part_s), ("uploadId", &upload_id)],
+                &[("partNumber", &part_s), ("uploadId", upload_id)],
                 chunk,
-            ) {
-                Ok(r) => r.set("Content-Type", "application/octet-stream"),
-                Err(e) => {
-                    self.abort_multipart(key, &upload_id);
-                    return Err(e);
-                }
-            };
-            match part_req.send_bytes(chunk) {
-                Ok(resp) => {
-                    let etag = resp.header("etag").unwrap_or("").trim().to_string();
-                    completed_parts.push((part_num, etag));
-                }
-                Err(e) => {
-                    self.abort_multipart(key, &upload_id);
-                    return Err(format!("S3 分片 #{part_num} 上传失败 ({key}): {e}"));
-                }
-            }
-        }
-
-        // 3. Complete multipart upload
-        let mut body = String::from("<CompleteMultipartUpload>");
-        for (part_num, etag) in &completed_parts {
-            let clean_etag = etag.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-            body.push_str(&format!(
-                "<Part><PartNumber>{part_num}</PartNumber><ETag>{clean_etag}</ETag></Part>"
+            )?
+            .set("Content-Type", "application/octet-stream");
+        let resp = part_req
+            .send_bytes(chunk)
+            .map_err(|e| format!("S3 分片 #{part_number} 上传失败 ({key}): {e}"))?;
+        let etag = resp
+            .header("etag")
+            .or_else(|| resp.header("ETag"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if etag.is_empty() {
+            return Err(format!(
+                "S3 分片 #{part_number} 上传成功但缺少 ETag 响应头 ({key})"
             ));
         }
-        body.push_str("</CompleteMultipartUpload>");
+        Ok(S3MultipartPart {
+            part_number,
+            etag,
+            size: chunk.len(),
+        })
+    }
+
+    fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[S3MultipartPart],
+    ) -> Result<S3MultipartCompleteInfo, String> {
+        let body = build_s3_complete_multipart_xml(parts);
         let complete_req = self
-            .signed_request("POST", Some(key), &[("uploadId", &upload_id)], body.as_bytes())?
+            .signed_request("POST", Some(key), &[("uploadId", upload_id)], body.as_bytes())?
             .set("Content-Type", "application/xml");
-        if let Err(e) = complete_req.send_bytes(body.as_bytes()) {
-            self.abort_multipart(key, &upload_id);
-            return Err(format!("S3 合并分片失败 ({key}): {e}"));
+        let resp = complete_req
+            .send_bytes(body.as_bytes())
+            .map_err(|e| format!("S3 合并分片失败 ({key}): {e}"))?;
+        let mut resp_xml = Vec::new();
+        resp.into_reader()
+            .take(1024 * 1024)
+            .read_to_end(&mut resp_xml)
+            .map_err(|e| format!("读取 S3 合并分片响应失败: {e}"))?;
+        if resp_xml.is_empty() {
+            return Ok(S3MultipartCompleteInfo::default());
         }
-        Ok(())
+        parse_s3_complete_multipart_xml(&String::from_utf8_lossy(&resp_xml))
     }
 
     fn abort_multipart(&self, key: &str, upload_id: &str) {
         if let Ok(req) = self.signed_request("DELETE", Some(key), &[("uploadId", upload_id)], b"") {
             let _ = req.call();
         }
+    }
+
+    /// Streams `data` to S3 using real Multipart Upload (`POST ?uploads` -> `PUT ?partNumber=N&uploadId=...`
+    /// -> `POST ?uploadId=...`), chunked in 5 MiB parts, automatically aborting (`DELETE ?uploadId=...`)
+    /// on any part or completion failure so no orphaned parts leak.
+    pub fn write_bytes_multipart(
+        &self,
+        full_rel_path: &str,
+        data: &[u8],
+    ) -> Result<S3MultipartUploadResult, String> {
+        self.write_bytes_multipart_with_part_size(full_rel_path, data, S3_MULTIPART_PART_BYTES)
+    }
+
+    /// Internal/configurable-chunk-size variant of [`Self::write_bytes_multipart`].
+    pub fn write_bytes_multipart_with_part_size(
+        &self,
+        full_rel_path: &str,
+        data: &[u8],
+        part_size: usize,
+    ) -> Result<S3MultipartUploadResult, String> {
+        let key = join_remote_paths(&self.base_prefix, full_rel_path);
+        if key.is_empty() {
+            return Err("S3 对象键不能为空 / S3 object key cannot be empty".into());
+        }
+        let plan = plan_s3_multipart_chunks(data.len(), part_size)?;
+        let upload_id = self.initiate_multipart(&key)?;
+
+        let mut completed_parts = Vec::with_capacity(plan.len());
+        for (idx, &(offset, len)) in plan.iter().enumerate() {
+            let part_number = idx + 1;
+            let chunk = &data[offset..offset + len];
+            match self.upload_part(&key, &upload_id, part_number, chunk) {
+                Ok(part) => completed_parts.push(part),
+                Err(err) => {
+                    self.abort_multipart(&key, &upload_id);
+                    return Err(err);
+                }
+            }
+        }
+
+        let complete_info = match self.complete_multipart(&key, &upload_id, &completed_parts) {
+            Ok(info) => info,
+            Err(err) => {
+                self.abort_multipart(&key, &upload_id);
+                return Err(err);
+            }
+        };
+
+        Ok(S3MultipartUploadResult {
+            key,
+            upload_id,
+            total_bytes: data.len() as u64,
+            part_count: completed_parts.len(),
+            etag: complete_info.etag,
+        })
+    }
+
+    /// Streams an arbitrary [`Read`] source to S3 in bounded `part_size` chunks (defaulting to
+    /// 5 MiB when `part_size == 0`) without buffering the full payload in memory, aborting the
+    /// multipart upload on any read, part-upload, or completion error.
+    pub fn write_reader_multipart<R: Read>(
+        &self,
+        full_rel_path: &str,
+        mut reader: R,
+        part_size: usize,
+    ) -> Result<S3MultipartUploadResult, String> {
+        let key = join_remote_paths(&self.base_prefix, full_rel_path);
+        if key.is_empty() {
+            return Err("S3 对象键不能为空 / S3 object key cannot be empty".into());
+        }
+        let eff_part_size = if part_size == 0 {
+            S3_MULTIPART_PART_BYTES
+        } else {
+            part_size
+        };
+        let upload_id = self.initiate_multipart(&key)?;
+        let mut completed_parts: Vec<S3MultipartPart> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut part_buf = vec![0u8; eff_part_size];
+
+        loop {
+            let mut filled = 0usize;
+            while filled < eff_part_size {
+                match reader.read(&mut part_buf[filled..eff_part_size]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) => {
+                        self.abort_multipart(&key, &upload_id);
+                        return Err(format!("读取待上传分片数据失败 ({key}): {e}"));
+                    }
+                }
+            }
+            if filled == 0 && !completed_parts.is_empty() {
+                break;
+            }
+            let part_number = completed_parts.len() + 1;
+            if part_number > S3_MAX_MULTIPART_PARTS {
+                self.abort_multipart(&key, &upload_id);
+                return Err(format!(
+                    "S3 分片数量超过协议上限 ({S3_MAX_MULTIPART_PARTS}) / S3 multipart count exceeded"
+                ));
+            }
+            match self.upload_part(&key, &upload_id, part_number, &part_buf[..filled]) {
+                Ok(part) => {
+                    total_bytes = total_bytes.saturating_add(filled as u64);
+                    completed_parts.push(part);
+                }
+                Err(err) => {
+                    self.abort_multipart(&key, &upload_id);
+                    return Err(err);
+                }
+            }
+            if filled < eff_part_size {
+                break;
+            }
+        }
+
+        let complete_info = match self.complete_multipart(&key, &upload_id, &completed_parts) {
+            Ok(info) => info,
+            Err(err) => {
+                self.abort_multipart(&key, &upload_id);
+                return Err(err);
+            }
+        };
+
+        Ok(S3MultipartUploadResult {
+            key,
+            upload_id,
+            total_bytes,
+            part_count: completed_parts.len(),
+            etag: complete_info.etag,
+        })
     }
 }
 
@@ -492,10 +861,11 @@ impl RemoteBackend for S3Client {
     }
 
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
-        let key = join_remote_paths(&self.base_prefix, full_rel_path);
         if data.len() > S3_MULTIPART_THRESHOLD_BYTES {
-            return self.upload_multipart(&key, data);
+            self.write_bytes_multipart(full_rel_path, data)?;
+            return Ok(());
         }
+        let key = join_remote_paths(&self.base_prefix, full_rel_path);
         let req = self
             .signed_request("PUT", Some(&key), &[], data)?
             .set("Content-Type", "application/octet-stream");
@@ -926,45 +1296,6 @@ fn parse_s3_list_xml(xml: &str) -> Result<S3ListPage, String> {
     Ok((items, token))
 }
 
-fn parse_s3_upload_id(xml: &str) -> Option<String> {
-    let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
-    let mut in_upload_id = false;
-    let mut out = String::new();
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                let name = raw.rsplit(':').next().unwrap_or(&raw);
-                if name == "UploadId" {
-                    in_upload_id = true;
-                }
-            }
-            Ok(Event::Text(ref e)) if in_upload_id => {
-                if let Ok(txt) = e.unescape() {
-                    out.push_str(txt.trim());
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                let name = raw.rsplit(':').next().unwrap_or(&raw);
-                if name == "UploadId" {
-                    break;
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,5 +1646,246 @@ mod tests {
         let c6 = client.read_range("small.bin", 0, 0).unwrap();
         assert!(c6.bytes.is_empty());
         assert!(!c6.eof);
+    }
+
+    #[test]
+    fn s3_multipart_chunk_planner_and_xml_parsers_handle_success_and_errors() {
+        assert_eq!(
+            plan_s3_multipart_chunks(0, S3_MULTIPART_PART_BYTES).unwrap(),
+            vec![(0, 0)]
+        );
+        assert_eq!(
+            plan_s3_multipart_chunks(S3_MULTIPART_PART_BYTES, S3_MULTIPART_PART_BYTES).unwrap(),
+            vec![(0, S3_MULTIPART_PART_BYTES)]
+        );
+        let twelve_half = 12 * 1024 * 1024 + 512 * 1024;
+        assert_eq!(
+            plan_s3_multipart_chunks(twelve_half, S3_MULTIPART_PART_BYTES).unwrap(),
+            vec![
+                (0, 5 * 1024 * 1024),
+                (5 * 1024 * 1024, 5 * 1024 * 1024),
+                (10 * 1024 * 1024, 2 * 1024 * 1024 + 512 * 1024),
+            ]
+        );
+        assert!(plan_s3_multipart_chunks(1024, 0).is_err());
+        assert!(plan_s3_multipart_chunks(S3_MAX_MULTIPART_PARTS + 1, 1).is_err());
+
+        let init_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Bucket>my-bucket</Bucket>
+  <Key>releases/big.bin</Key>
+  <UploadId>UPID-ABC-123</UploadId>
+</InitiateMultipartUploadResult>"#;
+        assert_eq!(
+            parse_s3_initiate_multipart_xml(init_xml).unwrap(),
+            "UPID-ABC-123"
+        );
+        assert!(parse_s3_initiate_multipart_xml(
+            "<Error><Code>AccessDenied</Code><Message>Denied</Message></Error>"
+        )
+        .is_err());
+        assert!(parse_s3_initiate_multipart_xml("<InitiateMultipartUploadResult/>").is_err());
+
+        // Complete XML builder sorts by part_number and escapes ETag
+        let complete_req_xml = build_s3_complete_multipart_xml(&[
+            S3MultipartPart {
+                part_number: 2,
+                etag: "\"etag-2&<>\"".into(),
+                size: 100,
+            },
+            S3MultipartPart {
+                part_number: 1,
+                etag: "\"etag-1\"".into(),
+                size: 5 * 1024 * 1024,
+            },
+        ]);
+        let pos1 = complete_req_xml.find("<PartNumber>1</PartNumber>").unwrap();
+        let pos2 = complete_req_xml.find("<PartNumber>2</PartNumber>").unwrap();
+        assert!(pos1 < pos2);
+        assert!(complete_req_xml.contains("&quot;etag-2&amp;&lt;&gt;&quot;"));
+
+        let complete_resp_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Location>https://my-bucket.s3.amazonaws.com/releases/big.bin</Location>
+  <Bucket>my-bucket</Bucket>
+  <Key>releases/big.bin</Key>
+  <ETag>"final-multipart-etag-2"</ETag>
+</CompleteMultipartUploadResult>"#;
+        let parsed = parse_s3_complete_multipart_xml(complete_resp_xml).unwrap();
+        assert_eq!(parsed.bucket.as_deref(), Some("my-bucket"));
+        assert_eq!(parsed.key.as_deref(), Some("releases/big.bin"));
+        assert_eq!(parsed.etag.as_deref(), Some("\"final-multipart-etag-2\""));
+        assert!(parse_s3_complete_multipart_xml(
+            "<Error><Code>InvalidPart</Code><Message>Part missing</Message></Error>"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn s3_write_bytes_streams_multipart_over_5mib_and_aborts_on_part_error() {
+        let uploaded_parts: Arc<Mutex<BTreeMap<usize, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let completed_body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let aborted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let parts_srv = Arc::clone(&uploaded_parts);
+        let complete_srv = Arc::clone(&completed_body);
+        let abort_srv = Arc::clone(&aborted_ids);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(13).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let req_parts: Vec<&str> = first.split_whitespace().collect();
+                if req_parts.len() < 2 {
+                    continue;
+                }
+                let method = req_parts[0];
+                let target = req_parts[1];
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut sock = stream;
+
+                if method == "POST" && target.contains("uploads") {
+                    let uid = if target.contains("fail-part.bin") {
+                        "UPLOAD-FAIL-99"
+                    } else if target.contains("stream.bin") {
+                        "UPLOAD-STREAM-02"
+                    } else {
+                        "UPLOAD-BIG-01"
+                    };
+                    let xml = format!(
+                        "<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "PUT" && target.contains("partNumber=") {
+                    let part_num: usize = target
+                        .split("partNumber=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if target.contains("fail-part.bin") && part_num == 2 {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    if target.contains("big-over-5mib.bin") {
+                        parts_srv.lock().unwrap().insert(part_num, body);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"etag-part-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "POST" && target.contains("uploadId=") {
+                    *complete_srv.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
+                    let xml = "<CompleteMultipartUploadResult><Bucket>mp-bucket</Bucket><Key>ok</Key><ETag>\"merged-etag\"</ETag></CompleteMultipartUploadResult>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "DELETE" && target.contains("uploadId=") {
+                    let uid = target
+                        .split("uploadId=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .unwrap_or("")
+                        .to_string();
+                    abort_srv.lock().unwrap().push(uid);
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "s3mp".into(),
+            name: "Mock S3 Multipart".into(),
+            protocol: RemoteProtocol::S3,
+            host: format!("http://{addr}"),
+            port: addr.port(),
+            username: "AKIDMP".into(),
+            bucket: "mp-bucket".into(),
+            region: "us-east-1".into(),
+            use_tls: false,
+            path_style: true,
+            ..Default::default()
+        };
+        let secret = RemoteSecret {
+            password: "SECRETKEYMP".into(),
+            ..Default::default()
+        };
+        let client = S3Backend::new(&profile, &secret).unwrap();
+
+        // 1. write_bytes with 5 MiB + 1024 bytes automatically triggers 2-part S3 Multipart Upload
+        let payload_len = S3_MULTIPART_THRESHOLD_BYTES + 1024;
+        let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        client.write_bytes("big-over-5mib.bin", &payload).unwrap();
+
+        {
+            let parts = uploaded_parts.lock().unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[&1].len(), S3_MULTIPART_PART_BYTES);
+            assert_eq!(parts[&2].len(), 1024);
+            let mut reassembled = Vec::with_capacity(payload_len);
+            reassembled.extend_from_slice(&parts[&1]);
+            reassembled.extend_from_slice(&parts[&2]);
+            assert_eq!(reassembled, payload);
+        }
+        let xml_sent = completed_body.lock().unwrap().clone();
+        assert!(xml_sent.contains("<PartNumber>1</PartNumber>"));
+        assert!(xml_sent.contains("<PartNumber>2</PartNumber>"));
+        assert!(xml_sent.contains("etag-part-1"));
+        assert!(xml_sent.contains("etag-part-2"));
+
+        // 2. Streaming write_reader_multipart chunks a reader into 3 parts cleanly
+        let stream_data = vec![0xABu8; 250];
+        let stream_res = client
+            .write_reader_multipart("stream.bin", std::io::Cursor::new(&stream_data), 100)
+            .unwrap();
+        assert_eq!(stream_res.upload_id, "UPLOAD-STREAM-02");
+        assert_eq!(stream_res.part_count, 3);
+        assert_eq!(stream_res.total_bytes, 250);
+        assert_eq!(stream_res.etag.as_deref(), Some("\"merged-etag\""));
+
+        // 3. Failure on part #2 triggers DELETE ?uploadId=UPLOAD-FAIL-99 abort
+        let fail_data = vec![0xCDu8; 250];
+        let err = client
+            .write_bytes_multipart_with_part_size("fail-part.bin", &fail_data, 100)
+            .unwrap_err();
+        assert!(err.contains("分片 #2") || err.contains("500"));
+        assert_eq!(
+            aborted_ids.lock().unwrap().as_slice(),
+            &["UPLOAD-FAIL-99".to_string()]
+        );
     }
 }

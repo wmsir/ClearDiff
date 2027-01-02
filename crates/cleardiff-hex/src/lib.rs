@@ -1,4 +1,8 @@
 pub mod analysis;
+pub mod binary_patch;
+pub mod disasm;
+pub mod templates_ext;
+pub mod three_way;
 
 pub use analysis::{
     compute_hex_checksums, compute_hex_entropy_profile, extract_and_compare_strings,
@@ -6,6 +10,15 @@ pub use analysis::{
     HexStringsCompareResult, DEFAULT_HEX_ENTROPY_BINS, DEFAULT_HEX_STRINGS_MAX_ITEMS,
     HARD_MAX_HEX_STRINGS_ITEMS, MAX_HEX_ENTROPY_BINS, MAX_HEX_ENTROPY_SCAN_BYTES,
     MAX_HEX_STRINGS_SCAN_BYTES, MAX_HEX_STRING_LEN_PARAM, MIN_HEX_ENTROPY_BINS, MIN_HEX_STRING_LEN,
+};
+pub use binary_patch::{
+    apply_binary_patch, export_binary_patch, BinaryPatchApplyReport, BinaryPatchReport,
+};
+pub use disasm::{disassemble_hex_slice, DisasmInstruction};
+pub use templates_ext::{parse_binary_with_custom_template, MAX_CUSTOM_TEMPLATE_FIELDS};
+pub use three_way::{
+    merge_hex_three_way_file, read_hex_three_way_page, HexThreeWayByteStatus,
+    HexThreeWayMergeReport, HexThreeWayPage,
 };
 
 use std::fs::{File, OpenOptions};
@@ -176,7 +189,7 @@ pub struct BinaryStructureReport {
 }
 
 /// Reads until `buf` is full or EOF is reached (handles OS short reads cleanly).
-fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match file.read(&mut buf[filled..]) {
@@ -368,7 +381,7 @@ pub fn read_hex_dual_slice(
     })
 }
 
-fn read_slice_at(path: &Path, offset: u64, len: usize) -> CoreResult<(u64, Vec<u8>)> {
+pub(crate) fn read_slice_at(path: &Path, offset: u64, len: usize) -> CoreResult<(u64, Vec<u8>)> {
     if !path.is_file() {
         return Ok((0, Vec::new()));
     }
@@ -1121,22 +1134,22 @@ pub fn read_hex_diff_only_page(
 // Binary Structure Templates Parser (PE / ELF / Mach-O / PNG / ZIP / PDF / Protobuf)
 // ---------------------------------------------------------------------------
 
-fn read_u16_le(d: &[u8], off: usize) -> Option<u16> {
+pub(crate) fn read_u16_le(d: &[u8], off: usize) -> Option<u16> {
     let b: [u8; 2] = d.get(off..off + 2)?.try_into().ok()?;
     Some(u16::from_le_bytes(b))
 }
 
-fn read_u16_be(d: &[u8], off: usize) -> Option<u16> {
+pub(crate) fn read_u16_be(d: &[u8], off: usize) -> Option<u16> {
     let b: [u8; 2] = d.get(off..off + 2)?.try_into().ok()?;
     Some(u16::from_be_bytes(b))
 }
 
-fn read_u32_le(d: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn read_u32_le(d: &[u8], off: usize) -> Option<u32> {
     let b: [u8; 4] = d.get(off..off + 4)?.try_into().ok()?;
     Some(u32::from_le_bytes(b))
 }
 
-fn read_u32_be(d: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn read_u32_be(d: &[u8], off: usize) -> Option<u32> {
     let b: [u8; 4] = d.get(off..off + 4)?.try_into().ok()?;
     Some(u32::from_be_bytes(b))
 }
@@ -1146,12 +1159,12 @@ fn read_u64_le(d: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b))
 }
 
-fn read_u64_be(d: &[u8], off: usize) -> Option<u64> {
+pub(crate) fn read_u64_be(d: &[u8], off: usize) -> Option<u64> {
     let b: [u8; 8] = d.get(off..off + 8)?.try_into().ok()?;
     Some(u64::from_be_bytes(b))
 }
 
-fn read_u16_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u16> {
+pub(crate) fn read_u16_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u16> {
     if big_endian {
         read_u16_be(d, off)
     } else {
@@ -1159,7 +1172,7 @@ fn read_u16_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u16> {
     }
 }
 
-fn read_u32_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u32> {
+pub(crate) fn read_u32_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u32> {
     if big_endian {
         read_u32_be(d, off)
     } else {
@@ -1175,7 +1188,7 @@ fn read_u64_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u64> {
     }
 }
 
-fn field_node(
+pub(crate) fn field_node(
     name: impl Into<String>,
     offset: u64,
     length: u64,
@@ -1193,7 +1206,7 @@ fn field_node(
     }
 }
 
-fn format_hex_preview(bytes: &[u8], max_bytes: usize) -> String {
+pub(crate) fn format_hex_preview(bytes: &[u8], max_bytes: usize) -> String {
     use std::fmt::Write as _;
     let shown = bytes.len().min(max_bytes);
     let mut out = String::with_capacity(shown * 3 + 4);
@@ -2483,6 +2496,7 @@ fn inspect_binary_structure_with_tail(
         .or_else(|| parse_png_structure(head))
         .or_else(|| parse_zip_structure(head, tail, tail_offset))
         .or_else(|| parse_pdf_structure(head, tail, tail_offset))
+        .or_else(|| templates_ext::inspect_extended_binary_structure(head))
     {
         return BinaryStructureReport {
             format_name: fmt.to_string(),

@@ -2,11 +2,14 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
+import SqliteSchemaModal from './table/SqliteSchemaModal.vue';
 import { htmlLangTag, t, tr } from '../i18n';
 import {
   applyTableStructuralEdits,
   compareTableFiles,
   compareWorkbookSheets,
+  computeTableGroupBy,
+  evaluateTableFilterSync,
   exportMergedTable,
   exportTableAsXlsx,
   exportTableDiffHtml as exportTableDiffHtmlIpc,
@@ -26,9 +29,11 @@ import type {
   TableColumnType,
   TableCompareOptions,
   TableCompareResult,
+  TableGroupByResult,
   TableMergeResult,
   TableMergeRow,
   TableMergeRowKind,
+  TableSortSpec,
   TableStructuralEdit,
 } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
@@ -118,6 +123,7 @@ const TABLE_FILE_EXTENSIONS = [
   'db',
   'sqlite',
   'sqlite3',
+  'sql',
 ];
 
 type TableViewMode = 'compare' | 'merge3';
@@ -153,9 +159,34 @@ const fixedWidthsInput = ref<string>(pick('fixedWidthsInput', ''));
 const onlyDiffCols = ref(pick('onlyDiffCols', false));
 const compareFormulas = ref(pick('compareFormulas', false));
 const sortBeforeCompare = ref(pick('sortBeforeCompare', false));
+const normalizeDates = ref(pick('normalizeDates', false));
+const normalizeCurrency = ref(pick('normalizeCurrency', false));
+const sortSpecs = ref<TableSortSpec[]>([]);
+const addSortSelect = ref<string>('');
+const filterExpr = ref<string>('');
+const showSqliteSchemaModal = ref(false);
+const showGroupByPanel = ref(false);
+const groupByCol = ref<number>(0);
+const groupByValCol = ref<string>('');
+const groupByLoading = ref(false);
+const groupByError = ref<string | null>(null);
+const groupByResult = shallowRef<TableGroupByResult | null>(null);
+let groupBySeq = 0;
 const leftSheet = ref<string>('');
 const rightSheet = ref<string>('');
 const addKeySelect = ref<string>('');
+
+function isSqlitePath(p: string): boolean {
+  return /\.(?:db|sqlite|sqlite3|db3|s3db)$/i.test((p || '').trim());
+}
+
+const showSqliteSchemaBtn = computed<boolean>(
+  () =>
+    isSqlitePath(leftPathIn.value) ||
+    isSqlitePath(rightPathIn.value) ||
+    isSqlitePath(loadedLeftPath.value) ||
+    isSqlitePath(loadedRightPath.value),
+);
 
 const parsedFixedWidths = computed<number[]>(() => {
   const raw = fixedWidthsInput.value.trim();
@@ -210,6 +241,8 @@ watch(
     onlyDiffCols,
     compareFormulas,
     sortBeforeCompare,
+    normalizeDates,
+    normalizeCurrency,
   ],
   () => {
     emit('update-default-options', {
@@ -224,6 +257,8 @@ watch(
       onlyDiffCols: onlyDiffCols.value,
       compareFormulas: compareFormulas.value,
       sortBeforeCompare: sortBeforeCompare.value,
+      normalizeDates: normalizeDates.value,
+      normalizeCurrency: normalizeCurrency.value,
     });
   },
 );
@@ -332,6 +367,16 @@ async function runCompare(skipConfirm = false) {
       columnOrder: columnOrder.value,
       compareFormulas: compareFormulas.value,
       sortBeforeCompare: sortBeforeCompare.value,
+      ...(normalizeDates.value ? { normalizeDates: true } : {}),
+      ...(normalizeCurrency.value ? { normalizeCurrency: true } : {}),
+      ...(sortSpecs.value.length > 0
+        ? {
+            sortSpecs: sortSpecs.value.map((s) => ({
+              colIndex: s.colIndex,
+              descending: Boolean(s.descending),
+            })),
+          }
+        : {}),
       ...(parsedFixedWidths.value.length > 0 ? { fixedWidths: parsedFixedWidths.value } : {}),
     };
     const res = (await compareTableFiles(l, r, opts)) as TableCompareResultV3;
@@ -356,7 +401,16 @@ async function runCompare(skipConfirm = false) {
     const colCount = res.headers.length;
     keyCols.value = keyCols.value.filter((c) => c < colCount);
     ignoredCols.value = ignoredCols.value.filter((c) => c < colCount);
-    if (sortCol.value !== null && sortCol.value >= colCount) sortCol.value = null;
+    sortSpecs.value = sortSpecs.value.filter((s) => s.colIndex < colCount);
+    if (groupByCol.value >= colCount) groupByCol.value = 0;
+    if (groupByValCol.value !== '' && Number(groupByValCol.value) >= colCount) {
+      groupByValCol.value = '';
+    }
+    if (showGroupByPanel.value) {
+      void runGroupByPivot();
+    } else {
+      groupByResult.value = null;
+    }
     if (selectedColIdx.value >= colCount) selectedColIdx.value = -1;
     if (selectedRowIdx.value >= res.rows.length) selectedRowIdx.value = -1;
     selectedRowIndices.value = new Set();
@@ -819,6 +873,16 @@ async function runThreeWayMerge() {
       ignoredColumns: ignoredCols.value,
       compareFormulas: compareFormulas.value,
       sortBeforeCompare: sortBeforeCompare.value,
+      ...(normalizeDates.value ? { normalizeDates: true } : {}),
+      ...(normalizeCurrency.value ? { normalizeCurrency: true } : {}),
+      ...(sortSpecs.value.length > 0
+        ? {
+            sortSpecs: sortSpecs.value.map((s) => ({
+              colIndex: s.colIndex,
+              descending: Boolean(s.descending),
+            })),
+          }
+        : {}),
       ...(parsedFixedWidths.value.length > 0 ? { fixedWidths: parsedFixedWidths.value } : {}),
     };
     const res = await mergeTablesThreeWay(b, l, r, opts);
@@ -970,24 +1034,133 @@ async function onAlignToggle() {
 }
 
 // ---------------------------------------------------------------------------
-// Column sorting & rows/columns visible after filters
+// Multi-column priority sorting, expression filter & Group-By Pivot
 // ---------------------------------------------------------------------------
-const sortCol = ref<number | null>(null);
-const sortDir = ref<'asc' | 'desc'>('asc');
+function sortSpecIndexOf(colIdx: number): number {
+  return sortSpecs.value.findIndex((s) => s.colIndex === colIdx);
+}
 
-function toggleSort(colIdx: number) {
-  if (sortCol.value !== colIdx) {
-    sortCol.value = colIdx;
-    sortDir.value = 'asc';
-  } else if (sortDir.value === 'asc') {
-    sortDir.value = 'desc';
-  } else {
-    sortCol.value = null;
+function sortSpecFor(colIdx: number): TableSortSpec | undefined {
+  return sortSpecs.value.find((s) => s.colIndex === colIdx);
+}
+
+function applySortSpecsUpdate(nextSpecs: TableSortSpec[]) {
+  sortSpecs.value = nextSpecs;
+  if (tableMode.value === 'compare' && pendingCount.value === 0 && result.value) {
+    void runCompare(true);
   }
 }
 
+function toggleSort(colIdx: number, ev?: MouseEvent) {
+  const cur = [...sortSpecs.value];
+  const existingIdx = cur.findIndex((s) => s.colIndex === colIdx);
+  if (ev?.shiftKey) {
+    if (existingIdx < 0) {
+      cur.push({ colIndex: colIdx, descending: false });
+    } else if (!cur[existingIdx].descending) {
+      cur[existingIdx] = { colIndex: colIdx, descending: true };
+    } else {
+      cur.splice(existingIdx, 1);
+    }
+    applySortSpecsUpdate(cur);
+    return;
+  }
+  if (cur.length === 1 && existingIdx === 0) {
+    if (!cur[0].descending) {
+      applySortSpecsUpdate([{ colIndex: colIdx, descending: true }]);
+    } else {
+      applySortSpecsUpdate([]);
+    }
+  } else {
+    applySortSpecsUpdate([{ colIndex: colIdx, descending: false }]);
+  }
+}
+
+function addSortSpecFromSelect() {
+  const v = Number(addSortSelect.value);
+  addSortSelect.value = '';
+  if (Number.isNaN(v) || sortSpecs.value.some((s) => s.colIndex === v)) return;
+  applySortSpecsUpdate([...sortSpecs.value, { colIndex: v, descending: false }]);
+}
+
+function toggleSortSpecDir(idx: number) {
+  const next = sortSpecs.value.map((s, i) =>
+    i === idx ? { colIndex: s.colIndex, descending: !s.descending } : s,
+  );
+  applySortSpecsUpdate(next);
+}
+
+function moveSortSpec(idx: number, dir: -1 | 1) {
+  const j = idx + dir;
+  if (j < 0 || j >= sortSpecs.value.length) return;
+  const next = [...sortSpecs.value];
+  [next[idx], next[j]] = [next[j], next[idx]];
+  applySortSpecsUpdate(next);
+}
+
+function removeSortSpec(colIdx: number) {
+  applySortSpecsUpdate(sortSpecs.value.filter((s) => s.colIndex !== colIdx));
+}
+
 function clearSort() {
-  sortCol.value = null;
+  if (sortSpecs.value.length === 0) return;
+  applySortSpecsUpdate([]);
+}
+
+function formatIntDelta(delta: number): string {
+  if (delta === 0) return '0';
+  return delta > 0 ? `+${delta}` : String(delta);
+}
+
+async function runGroupByPivot() {
+  const res = result.value;
+  if (!res || res.headers.length === 0) {
+    groupByResult.value = null;
+    groupByError.value = null;
+    return;
+  }
+  const gc = Math.max(0, Math.min(res.headers.length - 1, groupByCol.value));
+  const rawVc = groupByValCol.value.trim();
+  const parsedVc = rawVc === '' ? null : Number(rawVc);
+  const vc =
+    parsedVc !== null && Number.isInteger(parsedVc) && parsedVc >= 0 && parsedVc < res.headers.length
+      ? parsedVc
+      : null;
+  const seq = ++groupBySeq;
+  groupByLoading.value = true;
+  groupByError.value = null;
+  try {
+    const pivot = await computeTableGroupBy(res, gc, vc);
+    if (seq !== groupBySeq) return;
+    groupByResult.value = pivot;
+  } catch (err) {
+    if (seq !== groupBySeq) return;
+    groupByResult.value = null;
+    groupByError.value = String(err);
+  } finally {
+    if (seq === groupBySeq) groupByLoading.value = false;
+  }
+}
+
+function toggleGroupByPanel() {
+  const nextOpen = !showGroupByPanel.value;
+  showGroupByPanel.value = nextOpen;
+  if (nextOpen && result.value) {
+    if (groupByCol.value >= result.value.headers.length) groupByCol.value = 0;
+    if (groupByValCol.value === '' && numericColumnSummaries.value.length > 0) {
+      const firstNum = numericColumnSummaries.value.find((s) => s.colIndex !== groupByCol.value);
+      if (firstNum) {
+        groupByValCol.value = String(firstNum.colIndex);
+      }
+    }
+    void runGroupByPivot();
+  }
+}
+
+function onGroupByOptionChange() {
+  if (showGroupByPanel.value && result.value) {
+    void runGroupByPivot();
+  }
 }
 
 const tableCellCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -1045,25 +1218,92 @@ function resetColumnRules() {
   void runCompare(true);
 }
 
-const visibleRows = computed<TableAlignedRow[]>(() => {
-  if (!result.value) return [];
-  let rows: TableAlignedRow[];
-  if (filterMode.value === 'all') rows = result.value.rows;
-  else if (filterMode.value === 'diffs') rows = result.value.rows.filter((r) => r.status !== 'same');
-  else if (filterMode.value === 'leftOnly') rows = result.value.rows.filter((r) => r.status === 'leftOnly');
-  else if (filterMode.value === 'rightOnly') rows = result.value.rows.filter((r) => r.status === 'rightOnly');
-  else rows = result.value.rows.filter((r) => r.status === 'same');
+const exprFilterState = computed<{
+  rows: TableAlignedRow[];
+  error: string | null;
+  active: boolean;
+  matchedCount: number;
+  totalCount: number;
+}>(() => {
+  if (!result.value) {
+    return { rows: [], error: null, active: false, matchedCount: 0, totalCount: 0 };
+  }
+  let baseRows: TableAlignedRow[];
+  if (filterMode.value === 'all') baseRows = result.value.rows;
+  else if (filterMode.value === 'diffs') baseRows = result.value.rows.filter((r) => r.status !== 'same');
+  else if (filterMode.value === 'leftOnly') baseRows = result.value.rows.filter((r) => r.status === 'leftOnly');
+  else if (filterMode.value === 'rightOnly') baseRows = result.value.rows.filter((r) => r.status === 'rightOnly');
+  else baseRows = result.value.rows.filter((r) => r.status === 'same');
 
-  const sc = sortCol.value;
-  if (sc === null) return rows;
-  const dir = sortDir.value;
+  const rawExpr = filterExpr.value.trim();
+  if (!rawExpr) {
+    return {
+      rows: baseRows,
+      error: null,
+      active: false,
+      matchedCount: baseRows.length,
+      totalCount: baseRows.length,
+    };
+  }
+
+  const colNames = columns.value.map((c) => c.name);
+  try {
+    if (baseRows.length === 0) {
+      evaluateTableFilterSync(rawExpr, colNames, colNames.map(() => ''));
+      return { rows: [], error: null, active: true, matchedCount: 0, totalCount: 0 };
+    }
+    const matched: TableAlignedRow[] = [];
+    for (let i = 0; i < baseRows.length; i++) {
+      const row = baseRows[i];
+      if (row.status === 'rightOnly') {
+        const rightVals = colNames.map((_, ci) => cellView(row, ci).r);
+        if (evaluateTableFilterSync(rawExpr, colNames, rightVals)) matched.push(row);
+      } else if (row.status === 'leftOnly' || row.status === 'same') {
+        const leftVals = colNames.map((_, ci) => cellView(row, ci).l);
+        if (evaluateTableFilterSync(rawExpr, colNames, leftVals)) matched.push(row);
+      } else {
+        const leftVals = colNames.map((_, ci) => cellView(row, ci).l);
+        if (evaluateTableFilterSync(rawExpr, colNames, leftVals)) {
+          matched.push(row);
+        } else {
+          const rightVals = colNames.map((_, ci) => cellView(row, ci).r);
+          if (evaluateTableFilterSync(rawExpr, colNames, rightVals)) matched.push(row);
+        }
+      }
+    }
+    return {
+      rows: matched,
+      error: null,
+      active: true,
+      matchedCount: matched.length,
+      totalCount: baseRows.length,
+    };
+  } catch (err) {
+    return {
+      rows: baseRows,
+      error: err instanceof Error ? err.message : String(err),
+      active: true,
+      matchedCount: 0,
+      totalCount: baseRows.length,
+    };
+  }
+});
+
+const visibleRows = computed<TableAlignedRow[]>(() => {
+  const rows = exprFilterState.value.rows;
+  const specs = sortSpecs.value;
+  if (specs.length === 0) return rows;
   return [...rows].sort((ra, rb) => {
-    const ca = ra.cells[sc];
-    const cb = rb.cells[sc];
-    const va = (ca?.left ?? ca?.right ?? '');
-    const vb = (cb?.left ?? cb?.right ?? '');
-    const c = compareTableCellValues(va, vb, dir);
-    return c !== 0 ? c : ra.rowIndex - rb.rowIndex;
+    for (let i = 0; i < specs.length; i++) {
+      const sp = specs[i];
+      const ca = ra.cells[sp.colIndex];
+      const cb = rb.cells[sp.colIndex];
+      const va = ca?.left ?? ca?.right ?? '';
+      const vb = cb?.left ?? cb?.right ?? '';
+      const c = compareTableCellValues(va, vb, sp.descending ? 'desc' : 'asc');
+      if (c !== 0) return c;
+    }
+    return ra.rowIndex - rb.rowIndex;
   });
 });
 
@@ -1402,7 +1642,9 @@ function isEditablePath(p: string): boolean {
   const trimmed = p.trim();
   if (!trimmed) return false;
   if (trimmed.includes('!/') || trimmed.startsWith('git::')) return false;
-  return ['csv', 'tsv', 'txt', 'xlsx', 'xlsm', 'ods', 'json'].includes(extOf(trimmed));
+  return ['csv', 'tsv', 'txt', 'xlsx', 'xlsm', 'ods', 'json', 'jsonl', 'ndjson', 'md', 'markdown'].includes(
+    extOf(trimmed),
+  );
 }
 const leftEditable = computed(() => isEditablePath(loadedLeftPath.value));
 const rightEditable = computed(() => isEditablePath(loadedRightPath.value));
@@ -1623,7 +1865,7 @@ function openEditor(rowIdx: number, ci: number) {
   if (!hasLeft && !hasRight) {
     emit(
       'notify',
-      tr('当前格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Current format is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      tr('当前格式为只读，支持 CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown 原地编辑保存', 'Current format is read-only; CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown support in-place editing'),
       'info',
     );
     return;
@@ -1687,7 +1929,7 @@ function copyRowAcross(row: TableAlignedRow, direction: 'lr' | 'rl') {
   if (direction === 'lr' && (!rightEditable.value || row.rightRowNo == null)) {
     emit(
       'notify',
-      tr('右侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Right side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      tr('右侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown 原地编辑保存', 'Right side is read-only; CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown support in-place editing'),
       'info',
     );
     return;
@@ -1695,7 +1937,7 @@ function copyRowAcross(row: TableAlignedRow, direction: 'lr' | 'rl') {
   if (direction === 'rl' && (!leftEditable.value || row.leftRowNo == null)) {
     emit(
       'notify',
-      tr('左侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Left side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      tr('左侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown 原地编辑保存', 'Left side is read-only; CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown support in-place editing'),
       'info',
     );
     return;
@@ -1773,7 +2015,7 @@ function copySelectedRowsAcross(direction: 'lr' | 'rl') {
   if (direction === 'lr' && !rightEditable.value) {
     emit(
       'notify',
-      tr('右侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Right side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      tr('右侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown 原地编辑保存', 'Right side is read-only; CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown support in-place editing'),
       'info',
     );
     return;
@@ -1781,7 +2023,7 @@ function copySelectedRowsAcross(direction: 'lr' | 'rl') {
   if (direction === 'rl' && !leftEditable.value) {
     emit(
       'notify',
-      tr('左侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Left side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      tr('左侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown 原地编辑保存', 'Left side is read-only; CSV / TSV / XLSX / ODS / JSON / JSONL / Markdown support in-place editing'),
       'info',
     );
     return;
@@ -2056,7 +2298,7 @@ const diffRowIndices = computed<number[]>(() => {
   return out;
 });
 
-watch([result, filterMode], () => {
+watch([result, filterMode, filterExpr], () => {
   activeDiffRowIdx.value = -1;
   selectedRowIndices.value = new Set();
 });
@@ -2413,6 +2655,29 @@ onUnmounted(() => {
         >
           Σ {{ tr('数值列汇总', 'Column Summary') }} ({{ numericColumnSummaries.length }})
         </button>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showGroupByPanel }"
+          :disabled="!result"
+          data-testid="btn-table-group-by"
+          :title="tr('按指定列分组统计左右计数与数值汇总差值', 'Group rows by a column and compare Left/Right counts & sums')"
+          @click="toggleGroupByPanel"
+        >
+          ⊞ {{ tr('分组汇总', 'Group-By Pivot') }}
+        </button>
+        <button
+          v-if="showSqliteSchemaBtn"
+          type="button"
+          class="btn sm"
+          :class="{ active: showSqliteSchemaModal }"
+          :disabled="!leftPathIn.trim() || !rightPathIn.trim()"
+          data-testid="btn-table-sqlite-schema"
+          :title="tr('对比左右 SQLite 数据库表/视图/索引/触发器 DDL 并生成迁移 SQL', 'Compare SQLite table/view/index/trigger DDL and generate migration SQL')"
+          @click="showSqliteSchemaModal = true"
+        >
+          {{ tr('库结构 DDL 对比', 'Schema DDL Diff') }}
+        </button>
       </template>
 
       <template v-else>
@@ -2476,6 +2741,30 @@ onUnmounted(() => {
       </label>
       <label class="tbl-opt"><input v-model="ignoreCase" type="checkbox" @change="onOptionChanged" /> {{ t('ignoreCase') }}</label>
       <label class="tbl-opt"><input v-model="ignoreWhitespace" type="checkbox" @change="onOptionChanged" /> {{ tr('忽略首尾空格', 'Trim whitespace') }}</label>
+      <label
+        class="tbl-opt"
+        :title="tr('将常见日期格式（如 2026/1/2 与 2026-01-02）标准化后比对', 'Normalize common date formats (e.g. 2026/1/2 vs 2026-01-02) before comparing')"
+      >
+        <input
+          v-model="normalizeDates"
+          type="checkbox"
+          data-testid="chk-table-norm-dates"
+          @change="onOptionChanged"
+        />
+        {{ tr('日期格式标准化', 'Normalize Dates') }}
+      </label>
+      <label
+        class="tbl-opt"
+        :title="tr('忽略货币符号与千分位逗号按数值比对', 'Ignore currency symbols and thousand separators when comparing numeric values')"
+      >
+        <input
+          v-model="normalizeCurrency"
+          type="checkbox"
+          data-testid="chk-table-norm-currency"
+          @change="onOptionChanged"
+        />
+        {{ tr('货币/千分位标准化', 'Normalize Currency') }}
+      </label>
       <label class="tbl-opt">
         {{ t('numericTol') }}:
         <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="onOptionChanged" />
@@ -2665,7 +2954,7 @@ onUnmounted(() => {
     <div v-if="tableMode === 'compare'" class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...', 'Left CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...')" @keydown.enter="runCompare()" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...', 'Left CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.leftSheets.length > 0" v-model="leftSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.leftSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -2682,7 +2971,7 @@ onUnmounted(() => {
       </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...', 'Right CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / Markdown / HTML...')" @keydown.enter="runCompare()" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...', 'Right CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.rightSheets.length > 0" v-model="rightSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.rightSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -2799,6 +3088,46 @@ onUnmounted(() => {
       <span class="stat-pill purple">{{ tr('仅左侧', 'Left only') }}: {{ result.stats.leftOnlyRows }}</span>
       <span class="stat-pill blue">{{ tr('仅右侧', 'Right only') }}: {{ result.stats.rightOnlyRows }}</span>
       <span v-if="result.alignedByHeader" class="stat-pill">{{ tr('已按表头对齐', 'Aligned by header') }}</span>
+      <div class="tbl-expr-box">
+        <span class="tbl-expr-lbl">{{ tr('表达式筛选', 'Filter Expr') }}:</span>
+        <input
+          v-model="filterExpr"
+          type="text"
+          class="input mono tbl-expr-input"
+          :class="{ 'is-invalid': Boolean(exprFilterState.error) }"
+          data-testid="input-table-filter-expr"
+          :placeholder="tr('$2 > 100 && status != \'OK\'', '$2 > 100 && status != \'OK\'')"
+          :title="tr('支持 $1/$2 列号或列名，运算符 == != > >= < <= contains startswith endswith && || !', 'Supports $1/$2 column refs or header names, operators == != > >= < <= contains startswith endswith && || !')"
+          @keydown.esc.stop="filterExpr = ''"
+        />
+        <button
+          v-if="filterExpr"
+          type="button"
+          class="btn xs ghost"
+          data-testid="btn-table-filter-expr-clear"
+          :title="tr('清空筛选表达式', 'Clear filter expression')"
+          :aria-label="tr('清空筛选表达式', 'Clear filter expression')"
+          @click="filterExpr = ''"
+        >
+          ×
+        </button>
+        <span
+          v-if="exprFilterState.error"
+          class="tbl-expr-err"
+          data-testid="table-filter-expr-error"
+          role="alert"
+          :title="exprFilterState.error"
+        >
+          ⚠ {{ exprFilterState.error }}
+        </span>
+        <span
+          v-else-if="exprFilterState.active"
+          class="stat-pill blue"
+          data-testid="table-filter-expr-count"
+        >
+          {{ tr('匹配', 'Matched') }}: {{ exprFilterState.matchedCount }} / {{ exprFilterState.totalCount }}
+        </span>
+      </div>
       <div v-if="searchOpen" class="tbl-search-bar">
         <Icon name="search" :size="12" />
         <input
@@ -2853,13 +3182,63 @@ onUnmounted(() => {
         {{ colLabel(c) }}
         <button class="chip-btn" :title="tr('恢复比较', 'Compare again')" :aria-label="tr('恢复比较', 'Compare again')" @click="toggleIgnored(c)">×</button>
       </span>
-      <template v-if="sortCol !== null">
-        <span class="kb-sep" />
-        <span class="chip sort">
-          {{ tr('排序', 'Sort') }}: {{ colLabel(sortCol) }} {{ sortDir === 'asc' ? '▲' : '▼' }}
-          <button class="chip-btn" :title="tr('清除排序', 'Clear sort')" :aria-label="tr('清除排序', 'Clear sort')" @click="clearSort">×</button>
-        </span>
-      </template>
+      <span class="kb-sep" />
+      <span class="kb-label">{{ tr('多列排序', 'Multi-Sort') }}:</span>
+      <span v-if="sortSpecs.length === 0" class="kb-muted">{{ tr('无（点击列头或 Shift+单击添加）', 'none (click header or Shift+Click to add)') }}</span>
+      <span
+        v-for="(spec, idx) in sortSpecs"
+        :key="`sort-${spec.colIndex}`"
+        class="chip sort"
+        :data-testid="`badge-sort-spec-${idx}`"
+      >
+        <button
+          v-if="idx > 0"
+          type="button"
+          class="chip-btn"
+          :title="tr('提高排序优先级', 'Move sort priority up')"
+          :aria-label="tr('提高排序优先级', 'Move sort priority up')"
+          @click="moveSortSpec(idx, -1)"
+        >‹</button>
+        <button
+          type="button"
+          class="chip-sort-toggle"
+          :data-testid="`btn-sort-spec-toggle-${idx}`"
+          :title="tr('点击切换升序 / 降序', 'Click to toggle ascending / descending')"
+          @click="toggleSortSpecDir(idx)"
+        >
+          #{{ idx + 1 }} {{ colLabel(spec.colIndex) }} {{ spec.descending ? '▼' : '▲' }}
+        </button>
+        <button
+          v-if="idx < sortSpecs.length - 1"
+          type="button"
+          class="chip-btn"
+          :title="tr('降低排序优先级', 'Move sort priority down')"
+          :aria-label="tr('降低排序优先级', 'Move sort priority down')"
+          @click="moveSortSpec(idx, 1)"
+        >›</button>
+        <button
+          type="button"
+          class="chip-btn"
+          :title="tr('移除此排序列', 'Remove sort column')"
+          :aria-label="tr('移除此排序列', 'Remove sort column')"
+          @click="removeSortSpec(spec.colIndex)"
+        >×</button>
+      </span>
+      <select
+        v-model="addSortSelect"
+        class="select sm-select"
+        data-testid="select-add-sort-spec"
+        :title="tr('添加多列排序优先级字段', 'Add multi-column priority sort column')"
+        @change="addSortSpecFromSelect"
+      >
+        <option value="">+ {{ tr('添加排序列', 'Add sort col') }}</option>
+        <template v-for="(col, i) in columns" :key="`as${i}`">
+          <option v-if="!sortSpecs.some((s) => s.colIndex === i)" :value="String(i)">{{ col.name }}</option>
+        </template>
+      </select>
+      <button v-if="sortSpecs.length > 0" type="button" class="btn xs" @click="clearSort">
+        {{ tr('清除排序', 'Clear sort') }}
+      </button>
       <span v-if="selectedRowIndices.size > 1" class="stat-pill blue" data-testid="table-multi-select-pill">
         {{ tr('已多选行', 'Selected Rows') }}: {{ selectedRowIndices.size }}
         <button type="button" class="chip-btn" :aria-label="tr('清除行多选', 'Clear row selection')" @click="selectedRowIndices = new Set()">×</button>
@@ -2946,10 +3325,10 @@ onUnmounted(() => {
           >
             <span
               class="h-name h-sortable"
-              :title="tr('点击按该列排序（升序 / 降序 / 还原）', 'Click to sort by this column (asc / desc / default)')"
-              @click="toggleSort(ci)"
+              :title="tr('点击按该列排序（Shift+单击追加多列优先级排序）', 'Click to sort by this column (Shift+Click to add multi-column priority sort)')"
+              @click="toggleSort(ci, $event)"
             >
-              {{ keyCols.includes(ci) ? '🔑 ' : '' }}{{ columns[ci]?.name }}<span v-if="columns[ci]?.diffCells" class="h-diff-badge">{{ columns[ci]?.diffCells }}</span><span v-if="sortCol === ci" class="h-sort-ind">{{ sortDir === 'asc' ? ' ▲' : ' ▼' }}</span>
+              {{ keyCols.includes(ci) ? '🔑 ' : '' }}{{ columns[ci]?.name }}<span v-if="columns[ci]?.diffCells" class="h-diff-badge">{{ columns[ci]?.diffCells }}</span><span v-if="sortSpecFor(ci)" class="h-sort-ind"><template v-if="sortSpecs.length > 1"> #{{ sortSpecIndexOf(ci) + 1 }}</template>{{ sortSpecFor(ci)?.descending ? ' ▼' : ' ▲' }}</span>
             </span>
             <button
               class="h-btn"
@@ -3078,6 +3457,114 @@ onUnmounted(() => {
         </div>
       </div>
       <div v-if="visibleRows.length === 0" class="tbl-empty">{{ tr('没有符合筛选条件的行', 'No rows match the current filter') }}</div>
+    </div>
+
+    <!-- Toggleable Group-By Pivot Drawer -->
+    <div
+      v-if="result && showGroupByPanel"
+      class="tbl-pivot-drawer"
+      data-testid="table-group-by-panel"
+    >
+      <div class="tbl-pivot-head">
+        <strong>⊞ {{ tr('分组汇总对比 (Group-By Pivot)', 'Group-By Pivot Summary') }}</strong>
+        <label class="tbl-opt">
+          {{ tr('分组列', 'Group Column') }}:
+          <select
+            v-model.number="groupByCol"
+            class="select sm-select"
+            data-testid="select-group-by-col"
+            @change="onGroupByOptionChange"
+          >
+            <option v-for="(h, i) in result.headers" :key="`gbc-${i}`" :value="i">{{ h }}</option>
+          </select>
+        </label>
+        <label class="tbl-opt">
+          {{ tr('数值列', 'Value Column') }}:
+          <select
+            v-model="groupByValCol"
+            class="select sm-select"
+            data-testid="select-group-by-val-col"
+            @change="onGroupByOptionChange"
+          >
+            <option value="">{{ tr('（仅计数）', '(Count Only)') }}</option>
+            <option v-for="(h, i) in result.headers" :key="`gbv-${i}`" :value="String(i)">{{ h }}</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-group-by-compute"
+          :disabled="groupByLoading"
+          @click="runGroupByPivot"
+        >
+          <Icon name="refresh" :size="11" /> {{ tr('刷新汇总', 'Compute') }}
+        </button>
+        <span v-if="groupByResult" class="stat-pill blue">
+          {{ tr('分组数', 'Groups') }}: {{ groupByResult.totalGroups }}
+        </span>
+        <span v-if="groupByResult?.truncated" class="stat-pill amber">
+          {{ tr('已截断上限', 'Truncated') }}
+        </span>
+        <div style="flex: 1" />
+        <button
+          type="button"
+          class="btn xs ghost"
+          :aria-label="t('close')"
+          @click="showGroupByPanel = false"
+        >
+          ×
+        </button>
+      </div>
+      <div
+        class="tbl-pivot-body"
+        tabindex="0"
+        role="region"
+        :aria-label="tr('分组汇总结果表', 'Group-By Pivot Table')"
+      >
+        <div v-if="groupByLoading" class="tbl-pivot-msg">
+          {{ tr('正在计算分组汇总...', 'Computing group-by pivot...') }}
+        </div>
+        <div v-else-if="groupByError" class="tbl-pivot-msg tbl-pivot-err">
+          {{ groupByError }}
+        </div>
+        <table v-else-if="groupByResult && groupByResult.groups.length > 0" class="tbl-pivot-table">
+          <thead>
+            <tr>
+              <th>{{ groupByResult.groupColName || tr('分组键', 'Key') }}</th>
+              <th class="num">{{ tr('左计数', 'Left Count') }}</th>
+              <th class="num">{{ tr('右计数', 'Right Count') }}</th>
+              <th class="num">{{ tr('Δ 计数', 'Δ Count') }}</th>
+              <th class="num">{{ tr('左合计', 'Left Sum') }}</th>
+              <th class="num">{{ tr('右合计', 'Right Sum') }}</th>
+              <th class="num">{{ tr('Δ 合计', 'Δ Sum') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="g in groupByResult.groups"
+              :key="`grp-${g.key}`"
+              :class="{ 'pivot-row-diff': g.countDelta !== 0 || (g.sumDelta != null && Math.abs(g.sumDelta) > 1e-12) }"
+            >
+              <td class="mono pivot-key" :title="g.key">{{ g.key || tr('（空）', '(empty)') }}</td>
+              <td class="mono num">{{ g.leftCount }}</td>
+              <td class="mono num">{{ g.rightCount }}</td>
+              <td class="mono num" :class="summaryDeltaClass(g.countDelta)">{{ formatIntDelta(g.countDelta) }}</td>
+              <td class="mono num" :title="g.leftAvg != null ? `Avg: ${formatSummaryNumber(g.leftAvg)}` : ''">
+                {{ formatSummaryNumber(g.leftSum) }}
+              </td>
+              <td class="mono num" :title="g.rightAvg != null ? `Avg: ${formatSummaryNumber(g.rightAvg)}` : ''">
+                {{ formatSummaryNumber(g.rightSum) }}
+              </td>
+              <td class="mono num" :class="summaryDeltaClass(g.sumDelta)">
+                {{ formatSummaryDelta(g.sumDelta) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="tbl-pivot-msg">
+          {{ tr('无可分组汇总的行数据', 'No rows available for group-by pivot') }}
+        </div>
+      </div>
     </div>
 
     <!-- Collapsible Numeric Column Summary Footer Bar -->
@@ -3386,6 +3873,13 @@ onUnmounted(() => {
         </div>
       </div>
     </template>
+    <SqliteSchemaModal
+      :open="showSqliteSchemaModal"
+      :left-path="leftPathIn"
+      :right-path="rightPathIn"
+      @close="showSqliteSchemaModal = false"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
     <SessionContextMenu
       :menu="sessionCtxMenu"
       :left-path="leftPathIn"
@@ -4393,5 +4887,136 @@ onUnmounted(() => {
   padding: 14px;
   color: var(--text-muted);
   font-size: 12px;
+}
+
+/* Expression Filter Bar */
+.tbl-expr-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-inline-start: 4px;
+}
+.tbl-expr-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.tbl-expr-input {
+  width: 220px;
+  height: 22px;
+  font-size: 11.5px;
+  padding: 0 7px;
+}
+.tbl-expr-input.is-invalid {
+  border-color: var(--diff-red);
+  box-shadow: 0 0 0 1px var(--diff-red);
+}
+.tbl-expr-err {
+  font-size: 11px;
+  color: var(--diff-red);
+  font-weight: 600;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip-sort-toggle {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 3px;
+}
+.chip-sort-toggle:hover {
+  text-decoration: underline;
+}
+
+/* Group-By Pivot Drawer */
+.tbl-pivot-drawer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+}
+.tbl-pivot-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+.tbl-pivot-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-panel);
+  overscroll-behavior: contain;
+}
+.tbl-pivot-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.tbl-pivot-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  padding: 5px 10px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tbl-pivot-table td {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+.tbl-pivot-table th.num,
+.tbl-pivot-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+.tbl-pivot-table tr.pivot-row-diff {
+  background: var(--diff-amber-bg);
+}
+.tbl-pivot-table td.delta-pos {
+  color: var(--diff-green);
+  font-weight: 600;
+}
+.tbl-pivot-table td.delta-neg {
+  color: var(--diff-red);
+  font-weight: 600;
+}
+.tbl-pivot-table td.delta-zero {
+  color: var(--text-muted);
+}
+.pivot-key {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.tbl-pivot-msg {
+  padding: 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.tbl-pivot-err {
+  color: var(--diff-red);
 }
 </style>

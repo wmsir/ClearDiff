@@ -65,7 +65,13 @@ pub use resume::{
     TransferDirection, TransferEndpoint, CHECKPOINT_SCHEMA_VERSION, DEFAULT_CHECKPOINT_FILENAME,
     MAX_TRANSFER_RETRIES,
 };
-pub use s3::{load_aws_credentials_profile, parse_aws_credentials_profile, AwsProfileCredentials};
+pub use s3::{
+    build_s3_complete_multipart_xml, load_aws_credentials_profile, parse_aws_credentials_profile,
+    parse_s3_complete_multipart_xml, parse_s3_initiate_multipart_xml, plan_s3_multipart_chunks,
+    AwsProfileCredentials, S3Backend, S3Client, S3MultipartCompleteInfo, S3MultipartPart,
+    S3MultipartUploadResult, S3_MAX_MULTIPART_PARTS, S3_MULTIPART_PART_BYTES,
+    S3_MULTIPART_THRESHOLD_BYTES,
+};
 pub use sftp::{
     detect_ssh_agent_socket, import_system_known_hosts, parse_known_hosts_str,
     parse_proxy_jump_chain, parse_ssh_config_for_host, parse_ssh_config_str_for_host,
@@ -77,8 +83,10 @@ pub use smb::{
     resolve_smb_uri_to_unc, validate_smb_rel_path, SmbBackend, SmbTarget,
 };
 pub use svn::{
-    build_svn_target_url, parse_svn_info_xml, parse_svn_list_xml, validate_svn_url, SvnBackend,
-    SvnListEntry, SvnRepoInfo,
+    build_svn_target_url, parse_svn_blame_xml, parse_svn_info_xml, parse_svn_list_xml,
+    parse_svn_log_xml, svn_blame, svn_cat, svn_diff, svn_log, validate_svn_revision,
+    validate_svn_target, validate_svn_url, SvnBackend, SvnBlameLine, SvnListEntry, SvnLogEntry,
+    SvnRepoInfo,
 };
 pub use types::{
     build_remote_uri, is_remote_uri, join_remote_paths, normalize_remote_rel_path,
@@ -441,6 +449,7 @@ fn scan_local_side(
                     is_executable,
                     posix_mode,
                     symlink_target: None,
+                    win_attributes: None,
                 },
                 rel_for_fetch: rel,
             },
@@ -483,6 +492,7 @@ fn scan_remote_side(
                     is_executable: None,
                     posix_mode: None,
                     symlink_target: None,
+                    win_attributes: None,
                 },
                 rel_for_fetch: full_sub,
             },

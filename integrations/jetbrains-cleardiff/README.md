@@ -7,7 +7,7 @@ Official JetBrains IDE plugin for **ClearDiff** supporting IntelliJ IDEA, PyChar
 ## 功能特性 / Features
 
 - 在 Project 视图或编辑器右键菜单直接对比 2 个文件/文件夹。
-- 选中 3 个文件或文件夹时一键启动 ClearDiff 三向合并。
+- 选中 3 个文件或文件夹时一键启动 ClearDiff 三向合并，或在单个 Git 冲突文件上通过 `ClearDiff: 3-Way Merge`（`ClearDiff.MergeThreeWay`）自动提取 Base / Ours / Theirs 阶段并写回工作区文件。
 - 支持「设为左侧对比项（Select Left Side）」与「与左侧项对比（Compare with Selected Left）」跨目录两步对比。
 - 通过 `Settings -> Tools -> ClearDiff` 可配置自定义可执行路径，留空自动探测 Windows / macOS / Linux 安装目录。
 

@@ -1,9 +1,14 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use similar::{DiffOp, TextDiff};
 
 use crate::text::{diff_texts, DiffRowKind, TextDiffOptions};
+
+/// Upper bounds for intra-line word-level 3-way auto-merge so huge minified lines stay bounded.
+const MAX_WORD_MERGE_LINE_BYTES: usize = 16_384;
+const MAX_WORD_MERGE_TOKENS: usize = 4_096;
+const WORD_MERGE_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +45,8 @@ pub struct MergeHunk {
     pub left_lines: Vec<String>,
     pub right_lines: Vec<String>,
     pub merged_lines: Vec<String>,
+    #[serde(default)]
+    pub word_auto_merged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +76,8 @@ pub struct MergeOptions {
     pub ignore_case: bool,
     pub ignore_whitespace: bool,
     pub manual_anchors: Vec<ThreeWayAlignmentAnchor>,
+    #[serde(default)]
+    pub auto_resolve_word_level: bool,
 }
 
 /// Alias for `MergeOptions` matching 3-way merge configuration naming.
@@ -124,6 +133,287 @@ struct EditRange {
     base_start: usize,
     base_end: usize,
     side_end: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenEdit {
+    base_start: usize,
+    base_end: usize,
+    side_start: usize,
+    side_end: usize,
+}
+
+fn is_cjk_ideograph_or_kana(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+/// Tokenizes a single line into lossless slices of words/identifiers, numbers, whitespace runs,
+/// and individual punctuation/symbol/CJK tokens such that `tokens.concat() == line`.
+fn tokenize_merge_line(line: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        let start = i;
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            while i < len {
+                let Some(next) = line[i..].chars().next() else {
+                    break;
+                };
+                if next.is_whitespace() {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else if ch.is_ascii_digit() {
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+        } else if ch == '_' || (ch.is_alphabetic() && !is_cjk_ideograph_or_kana(ch)) {
+            i += ch.len_utf8();
+            while i < len {
+                let Some(next) = line[i..].chars().next() else {
+                    break;
+                };
+                if next == '_' || (next.is_alphanumeric() && !is_cjk_ideograph_or_kana(next)) {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            i += ch.len_utf8();
+        }
+        tokens.push(&line[start..i]);
+    }
+    tokens
+}
+
+fn diff_ops_to_token_edits(ops: &[DiffOp]) -> Vec<TokenEdit> {
+    let mut edits = Vec::new();
+    for op in ops {
+        match *op {
+            DiffOp::Equal { .. } => {}
+            DiffOp::Delete {
+                old_index,
+                old_len,
+                new_index,
+            } => edits.push(TokenEdit {
+                base_start: old_index,
+                base_end: old_index + old_len,
+                side_start: new_index,
+                side_end: new_index,
+            }),
+            DiffOp::Insert {
+                old_index,
+                new_index,
+                new_len,
+            } => edits.push(TokenEdit {
+                base_start: old_index,
+                base_end: old_index,
+                side_start: new_index,
+                side_end: new_index + new_len,
+            }),
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => edits.push(TokenEdit {
+                base_start: old_index,
+                base_end: old_index + old_len,
+                side_start: new_index,
+                side_end: new_index + new_len,
+            }),
+        }
+    }
+    edits
+}
+
+/// Attempts a lossless token-level 3-way merge of a single line `(base, left, right)`.
+///
+/// Tokenizes each line into words/identifiers, numeric literals, whitespace runs, and
+/// punctuation/symbol tokens, computes `(base -> left)` and `(base -> right)` token diffs,
+/// and combines both sides when no edited spans overlap or touch (or when identical edits
+/// apply to the exact same base token span). Returns `None` if edits conflict or exceed
+/// bounded complexity limits.
+pub fn try_merge_line_word_level(base: &str, left: &str, right: &str) -> Option<String> {
+    if left == right {
+        return Some(left.to_string());
+    }
+    if left == base {
+        return Some(right.to_string());
+    }
+    if right == base {
+        return Some(left.to_string());
+    }
+    if base.len() > MAX_WORD_MERGE_LINE_BYTES
+        || left.len() > MAX_WORD_MERGE_LINE_BYTES
+        || right.len() > MAX_WORD_MERGE_LINE_BYTES
+    {
+        return None;
+    }
+
+    let base_toks = tokenize_merge_line(base);
+    let left_toks = tokenize_merge_line(left);
+    let right_toks = tokenize_merge_line(right);
+    if base_toks.len() > MAX_WORD_MERGE_TOKENS
+        || left_toks.len() > MAX_WORD_MERGE_TOKENS
+        || right_toks.len() > MAX_WORD_MERGE_TOKENS
+    {
+        return None;
+    }
+
+    let started = Instant::now();
+    let left_diff = TextDiff::configure()
+        .timeout(WORD_MERGE_TIMEOUT)
+        .diff_slices(&base_toks, &left_toks);
+    if started.elapsed() >= WORD_MERGE_TIMEOUT {
+        return None;
+    }
+    let right_started = Instant::now();
+    let right_diff = TextDiff::configure()
+        .timeout(WORD_MERGE_TIMEOUT)
+        .diff_slices(&base_toks, &right_toks);
+    if right_started.elapsed() >= WORD_MERGE_TIMEOUT {
+        return None;
+    }
+
+    let left_edits = diff_ops_to_token_edits(left_diff.ops());
+    let right_edits = diff_ops_to_token_edits(right_diff.ops());
+
+    let mut out = String::with_capacity(left.len().max(right.len()) + 16);
+    let mut base_pos = 0usize;
+    let mut li = 0usize;
+    let mut ri = 0usize;
+
+    while li < left_edits.len() || ri < right_edits.len() {
+        match (left_edits.get(li), right_edits.get(ri)) {
+            (Some(l), None) => {
+                for tok in &base_toks[base_pos..l.base_start] {
+                    out.push_str(tok);
+                }
+                for tok in &left_toks[l.side_start..l.side_end] {
+                    out.push_str(tok);
+                }
+                base_pos = l.base_end;
+                li += 1;
+            }
+            (None, Some(r)) => {
+                for tok in &base_toks[base_pos..r.base_start] {
+                    out.push_str(tok);
+                }
+                for tok in &right_toks[r.side_start..r.side_end] {
+                    out.push_str(tok);
+                }
+                base_pos = r.base_end;
+                ri += 1;
+            }
+            (Some(l), Some(r)) => {
+                if l.base_end < r.base_start {
+                    for tok in &base_toks[base_pos..l.base_start] {
+                        out.push_str(tok);
+                    }
+                    for tok in &left_toks[l.side_start..l.side_end] {
+                        out.push_str(tok);
+                    }
+                    base_pos = l.base_end;
+                    li += 1;
+                } else if r.base_end < l.base_start {
+                    for tok in &base_toks[base_pos..r.base_start] {
+                        out.push_str(tok);
+                    }
+                    for tok in &right_toks[r.side_start..r.side_end] {
+                        out.push_str(tok);
+                    }
+                    base_pos = r.base_end;
+                    ri += 1;
+                } else if l.base_start == r.base_start
+                    && l.base_end == r.base_end
+                    && left_toks[l.side_start..l.side_end] == right_toks[r.side_start..r.side_end]
+                {
+                    // Identical edit on the exact same base token span.
+                    for tok in &base_toks[base_pos..l.base_start] {
+                        out.push_str(tok);
+                    }
+                    for tok in &left_toks[l.side_start..l.side_end] {
+                        out.push_str(tok);
+                    }
+                    base_pos = l.base_end;
+                    li += 1;
+                    ri += 1;
+                } else {
+                    // Overlapping or directly touching conflicting edits.
+                    return None;
+                }
+            }
+            (None, None) => break,
+        }
+    }
+
+    for tok in &base_toks[base_pos..] {
+        out.push_str(tok);
+    }
+
+    Some(out)
+}
+
+fn try_merge_hunk_lines_word_level(
+    base_lines: &[String],
+    left_lines: &[String],
+    right_lines: &[String],
+    opts: &MergeOptions,
+) -> Option<Vec<String>> {
+    if base_lines.is_empty()
+        || base_lines.len() != left_lines.len()
+        || left_lines.len() != right_lines.len()
+    {
+        return None;
+    }
+
+    let use_norm = opts.ignore_case || opts.ignore_whitespace;
+    let mut merged = Vec::with_capacity(base_lines.len());
+    for i in 0..base_lines.len() {
+        let b = &base_lines[i];
+        let l = &left_lines[i];
+        let r = &right_lines[i];
+        if use_norm {
+            let bn = normalize_merge_line(b, opts);
+            let ln = normalize_merge_line(l, opts);
+            let rn = normalize_merge_line(r, opts);
+            if ln == rn {
+                merged.push(l.clone());
+                continue;
+            }
+            if ln == bn {
+                merged.push(r.clone());
+                continue;
+            }
+            if rn == bn {
+                merged.push(l.clone());
+                continue;
+            }
+        }
+        let line_merged = try_merge_line_word_level(b, l, r)?;
+        merged.push(line_merged);
+    }
+    Some(merged)
 }
 
 fn normalize_merge_line(line: &str, opts: &MergeOptions) -> String {
@@ -388,6 +678,7 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
                 left_lines: left_lines[left_pos..l_end].to_vec(),
                 right_lines: right_lines[right_pos..r_end].to_vec(),
                 merged_lines: b_slice,
+                word_auto_merged: false,
             });
             base_pos = next_start;
             left_pos = l_end;
@@ -480,6 +771,7 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
             l_seg == r_seg
         };
 
+        let mut word_auto_merged = false;
         let (kind, resolution, merged_seg) = if has_left && !has_right {
             (
                 MergeHunkKind::LeftChanged,
@@ -498,6 +790,23 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
                 MergeResolution::AutoMerged,
                 l_seg.clone(),
             )
+        } else if opts.auto_resolve_word_level {
+            if let Some(word_merged) =
+                try_merge_hunk_lines_word_level(&b_seg, &l_seg, &r_seg, opts)
+            {
+                word_auto_merged = true;
+                (
+                    MergeHunkKind::BothSame,
+                    MergeResolution::AutoMerged,
+                    word_merged,
+                )
+            } else {
+                (
+                    MergeHunkKind::Conflict,
+                    MergeResolution::Unresolved,
+                    format_conflict_markers(&l_seg, &r_seg),
+                )
+            }
         } else {
             (
                 MergeHunkKind::Conflict,
@@ -517,6 +826,7 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
             left_lines: l_seg,
             right_lines: r_seg,
             merged_lines: merged_seg,
+            word_auto_merged,
         });
 
         base_pos = span_base_end;
@@ -548,6 +858,7 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
             left_lines: l_slice,
             right_lines: r_slice,
             merged_lines: b_slice,
+            word_auto_merged: false,
         });
     }
 
@@ -586,6 +897,7 @@ fn build_anchored_line_hunk(
     let r_eq_b = r_norm == b_norm;
     let l_eq_r = l_norm == r_norm;
 
+    let mut word_auto_merged = false;
     let (kind, resolution, merged_lines) = if l_eq_b && r_eq_b {
         (
             MergeHunkKind::Equal,
@@ -610,6 +922,21 @@ fn build_anchored_line_hunk(
             MergeResolution::AutoMerged,
             l_seg.clone(),
         )
+    } else if opts.auto_resolve_word_level {
+        if let Some(word_merged) = try_merge_hunk_lines_word_level(&b_seg, &l_seg, &r_seg, opts) {
+            word_auto_merged = true;
+            (
+                MergeHunkKind::BothSame,
+                MergeResolution::AutoMerged,
+                word_merged,
+            )
+        } else {
+            (
+                MergeHunkKind::Conflict,
+                MergeResolution::Unresolved,
+                format_conflict_markers(&l_seg, &r_seg),
+            )
+        }
     } else {
         (
             MergeHunkKind::Conflict,
@@ -629,6 +956,7 @@ fn build_anchored_line_hunk(
         left_lines: l_seg,
         right_lines: r_seg,
         merged_lines,
+        word_auto_merged,
     })
 }
 
@@ -1340,10 +1668,184 @@ mod tests {
         );
         assert_eq!(safe.conflict_count, 1);
 
-        // Serde backwards compatibility for MergeOptions without manualAnchors
+        // Serde backwards compatibility for MergeOptions without manualAnchors / autoResolveWordLevel
         let legacy: MergeOptions =
             serde_json::from_str(r#"{"ignoreCase":true}"#).expect("legacy MergeOptions JSON");
         assert!(legacy.ignore_case);
         assert!(legacy.manual_anchors.is_empty());
+        assert!(!legacy.auto_resolve_word_level);
+    }
+
+    #[test]
+    fn word_level_line_merge_combines_non_overlapping_edits_and_rejects_overlaps() {
+        // Non-overlapping identifier + number edits on the same line
+        assert_eq!(
+            try_merge_line_word_level(
+                "let timeout = 30; // default",
+                "let max_timeout = 30; // default",
+                "let timeout = 60; // default",
+            ),
+            Some("let max_timeout = 60; // default".to_string())
+        );
+
+        // Non-overlapping function signature parameter edits
+        assert_eq!(
+            try_merge_line_word_level(
+                "fn connect(host: &str, port: u16) -> Result<()>",
+                "fn connect(endpoint: &str, port: u16) -> Result<()>",
+                "fn connect(host: &str, port: u32) -> Result<()>",
+            ),
+            Some("fn connect(endpoint: &str, port: u32) -> Result<()>".to_string())
+        );
+
+        // Non-overlapping URL query/path segments separated by punctuation
+        assert_eq!(
+            try_merge_line_word_level(
+                r#"const url = "https://api.v1.example.com/users?limit=10";"#,
+                r#"const url = "https://api.v2.example.com/users?limit=10";"#,
+                r#"const url = "https://api.v1.example.com/users?limit=50";"#,
+            ),
+            Some(r#"const url = "https://api.v2.example.com/users?limit=50";"#.to_string())
+        );
+
+        // Identical edit on one token + independent edit on another token resolves cleanly
+        assert_eq!(
+            try_merge_line_word_level(
+                "let a = 1; let b = 2;",
+                "let a = 10; let b = 20;",
+                "let a = 10; let b = 2;",
+            ),
+            Some("let a = 10; let b = 20;".to_string())
+        );
+
+        // Pure non-overlapping insertions at separated positions
+        assert_eq!(
+            try_merge_line_word_level("hello world", "hello brave world", "hello world!"),
+            Some("hello brave world!".to_string())
+        );
+
+        // CJK non-overlapping character edits on the same line
+        assert_eq!(
+            try_merge_line_word_level("甲合同金额一百元", "乙合同金额一百元", "甲合同金额二百元"),
+            Some("乙合同金额二百元".to_string())
+        );
+
+        // Overlapping edits to the SAME word/identifier must remain a conflict (`None`)
+        assert_eq!(
+            try_merge_line_word_level(
+                "let timeout = 30;",
+                "let timeout = 60;",
+                "let timeout = 90;",
+            ),
+            None
+        );
+
+        // Overlapping edits inside the same identifier (`v1` -> `x1` vs `v2`) must remain `None`
+        assert_eq!(
+            try_merge_line_word_level("const v1 = 1;", "const x1 = 1;", "const v2 = 1;"),
+            None
+        );
+
+        // Conflicting insertions at the exact same position must remain `None`
+        assert_eq!(
+            try_merge_line_word_level("a b", "a X b", "a Y b"),
+            None
+        );
+
+        // Directly touching edit + deletion without anchor token must remain `None`
+        assert_eq!(
+            try_merge_line_word_level("foo bar", "baz bar", "foobar"),
+            None
+        );
+    }
+
+    #[test]
+    fn three_way_merge_auto_resolve_word_level_single_and_multiline_hunks() {
+        let base = "header\nfn serve(host: &str, port: u16) {\n    log(\"ok\");\n}\nfooter";
+        let left = "header\nfn serve(bind_addr: &str, port: u16) {\n    log(\"ok\");\n}\nfooter";
+        let right = "header\nfn serve(host: &str, port: u32) {\n    log(\"ok\");\n}\nfooter";
+
+        // Disabled by default -> classic line-level conflict
+        let classic = merge_three_way(left, base, right);
+        assert_eq!(classic.conflict_count, 1);
+        assert_eq!(classic.auto_merged_count, 0);
+        assert!(classic.hunks.iter().all(|h| !h.word_auto_merged));
+
+        // Enabled -> resolves intra-line non-overlapping edits cleanly!
+        let opts = MergeOptions {
+            auto_resolve_word_level: true,
+            ..Default::default()
+        };
+        let resolved = merge_three_way_with_options(left, base, right, &opts);
+        assert_eq!(resolved.conflict_count, 0);
+        assert_eq!(resolved.auto_merged_count, 1);
+        assert_eq!(
+            resolved.merged_text,
+            "header\nfn serve(bind_addr: &str, port: u32) {\n    log(\"ok\");\n}\nfooter"
+        );
+        let merged_hunk = resolved
+            .hunks
+            .iter()
+            .find(|h| h.word_auto_merged)
+            .expect("expected word_auto_merged hunk");
+        assert_eq!(merged_hunk.kind, MergeHunkKind::BothSame);
+        assert_eq!(merged_hunk.resolution, MergeResolution::AutoMerged);
+        assert!(merged_hunk.word_auto_merged);
+
+        // Multi-line conflict hunk where every aligned line has non-overlapping word edits
+        let ml_base = "start\nalpha = 1, beta = 2\ngamma = 3, delta = 4\nend";
+        let ml_left = "start\nalpha = 10, beta = 2\ngamma = 30, delta = 4\nend";
+        let ml_right = "start\nalpha = 1, beta = 20\ngamma = 3, delta = 40\nend";
+        let ml_classic = merge_three_way(ml_left, ml_base, ml_right);
+        assert_eq!(ml_classic.conflict_count, 1);
+
+        let ml_resolved = merge_three_way_with_options(ml_left, ml_base, ml_right, &opts);
+        assert_eq!(ml_resolved.conflict_count, 0);
+        assert_eq!(ml_resolved.auto_merged_count, 1);
+        assert_eq!(
+            ml_resolved.merged_text,
+            "start\nalpha = 10, beta = 20\ngamma = 30, delta = 40\nend"
+        );
+        assert!(ml_resolved.hunks.iter().any(|h| h.word_auto_merged));
+
+        // Multi-line conflict where one line has an overlapping word conflict stays Conflict
+        let ml_overlap_right = "start\nalpha = 99, beta = 20\ngamma = 3, delta = 40\nend";
+        let ml_conflict = merge_three_way_with_options(ml_left, ml_base, ml_overlap_right, &opts);
+        assert_eq!(ml_conflict.conflict_count, 1);
+        assert_eq!(ml_conflict.auto_merged_count, 0);
+        assert!(ml_conflict.hunks.iter().all(|h| !h.word_auto_merged));
+
+        // Unequal line count conflict hunk stays Conflict
+        let unequal_right = "start\nalpha = 1, beta = 20\nextra_line\ngamma = 3, delta = 40\nend";
+        let unequal = merge_three_way_with_options(ml_left, ml_base, unequal_right, &opts);
+        assert_eq!(unequal.conflict_count, 1);
+        assert!(unequal.hunks.iter().all(|h| !h.word_auto_merged));
+
+        // Anchored 3-way merge also applies auto_resolve_word_level on the pinned line
+        let anc_base = "a\nkey = 1, val = 2\nz";
+        let anc_left = "a\nkey = 10, val = 2\nz";
+        let anc_right = "a\nkey = 1, val = 20\nz";
+        let anchored = merge_three_way_with_anchors(
+            anc_left,
+            anc_base,
+            anc_right,
+            &opts,
+            &[ThreeWayAlignmentAnchor {
+                base_line: Some(2),
+                left_line: Some(2),
+                right_line: Some(2),
+            }],
+        );
+        assert_eq!(anchored.conflict_count, 0);
+        assert_eq!(anchored.auto_merged_count, 1);
+        assert_eq!(anchored.merged_text, "a\nkey = 10, val = 20\nz");
+        assert!(anchored.hunks.iter().any(|h| h.word_auto_merged));
+
+        // Serde compatibility for legacy MergeHunk JSON missing `wordAutoMerged`
+        let legacy_hunk: MergeHunk = serde_json::from_str(
+            r#"{"id":0,"kind":"equal","resolution":"autoMerged","baseStart":1,"leftStart":1,"rightStart":1,"baseLines":["a"],"leftLines":["a"],"rightLines":["a"],"mergedLines":["a"]}"#,
+        )
+        .expect("legacy MergeHunk JSON");
+        assert!(!legacy_hunk.word_auto_merged);
     }
 }

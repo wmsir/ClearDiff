@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -82,6 +83,109 @@ fn set_readonly(path: &Path, readonly: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Reads Windows RHSA (`0x27`: `READONLY | HIDDEN | SYSTEM | ARCHIVE`) attribute bits for `path`
+/// on Windows. Returns `Ok(None)` on non-Windows platforms.
+pub fn get_win_attributes(path: &Path) -> CoreResult<Option<u32>> {
+    validate_path(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                CoreError::NotFound(clean_display_path(path))
+            } else {
+                CoreError::Io(e)
+            }
+        })?;
+        Ok(Some(meta.file_attributes() & crate::compare::WIN_ATTR_RHSA_MASK))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::symlink_metadata(path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                CoreError::NotFound(clean_display_path(path))
+            } else {
+                CoreError::Io(e)
+            }
+        })?;
+        Ok(None)
+    }
+}
+
+/// Applies the Windows RHSA (`0x27`) attribute bits to `path` while preserving all non-RHSA OS
+/// attributes (such as directory, compression, encryption, or reparse flags).
+///
+/// On non-Windows platforms, safely mirrors the `READONLY` bit via standard file permissions.
+pub fn set_win_attributes(path: &Path, rhsa_mask: u32) -> CoreResult<()> {
+    validate_path(path)?;
+    reject_archive_virtual(path, "修改文件属性")?;
+    let masked = rhsa_mask & crate::compare::WIN_ATTR_RHSA_MASK;
+    #[cfg(windows)]
+    {
+        use std::iter::once;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, INVALID_FILE_ATTRIBUTES,
+        };
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path.
+        let current = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if current == INVALID_FILE_ATTRIBUTES {
+            let err = std::io::Error::last_os_error();
+            return Err(if err.kind() == ErrorKind::NotFound {
+                CoreError::NotFound(clean_display_path(path))
+            } else {
+                CoreError::Io(err)
+            });
+        }
+        let preserved = current & !(crate::compare::WIN_ATTR_RHSA_MASK | FILE_ATTRIBUTE_NORMAL);
+        let desired = preserved | masked;
+        let final_attrs = if desired == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            desired
+        };
+        if final_attrs == current {
+            return Ok(());
+        }
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path and `final_attrs` is a valid attribute mask.
+        let ok = unsafe { SetFileAttributesW(wide.as_ptr(), final_attrs) };
+        if ok == 0 {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        set_readonly(path, (masked & crate::compare::WIN_ATTR_READONLY) != 0)?;
+        Ok(())
+    }
+}
+
+/// Mirrors Windows RHSA (`READONLY | HIDDEN | SYSTEM | ARCHIVE`) file attributes from `src` to
+/// `dst`. On non-Windows platforms, safely mirrors the read-only flag.
+pub fn sync_win_attributes(src: &Path, dst: &Path) -> CoreResult<()> {
+    validate_path(src)?;
+    validate_path(dst)?;
+    reject_archive_virtual(dst, "同步文件属性")?;
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if is_symlink_or_reparse(&src_meta) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let src_mask = src_meta.file_attributes() & crate::compare::WIN_ATTR_RHSA_MASK;
+        set_win_attributes(dst, src_mask)
+    }
+    #[cfg(not(windows))]
+    {
+        set_readonly(dst, src_meta.permissions().readonly())?;
+        Ok(())
+    }
+}
+
 fn set_modified_time(path: &Path, mtime: SystemTime) -> std::io::Result<()> {
     let f = OpenOptions::new().write(true).open(path)?;
     f.set_modified(mtime)
@@ -124,19 +228,34 @@ fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
     false
 }
 
-/// Recursively copies a file, directory, or archive virtual entry (`archive!/inner`) from `src`
-/// to `dst`, preserving modified timestamp and guarding against symlink loops and self-descendant copies.
-pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
-    copy_path_inner(src, dst, true)
-}
-
 /// Bulk-copy variant for folder sync, merge, and multi-entry copy: keeps atomic temp-file + rename
 /// safety while omitting per-file `fsync` (`sync_all`) barriers so copying thousands of files stays fast.
 pub(crate) fn copy_path_bulk(src: &Path, dst: &Path) -> CoreResult<u64> {
-    copy_path_inner(src, dst, false)
+    copy_path_inner(src, dst, false, 64 * 1024, None)
 }
 
-fn copy_path_inner(src: &Path, dst: &Path, sync_durably: bool) -> CoreResult<u64> {
+/// Throttled bulk-copy variant for folder sync: copies regular files in `chunk_size`-byte chunks
+/// invoking `on_chunk(bytes_written)` after each chunk so callers can enforce bandwidth caps.
+pub(crate) fn copy_path_bulk_throttled(
+    src: &Path,
+    dst: &Path,
+    chunk_size: usize,
+    on_chunk: Option<&(dyn Fn(usize) + Sync)>,
+) -> CoreResult<u64> {
+    copy_path_inner(src, dst, false, chunk_size.max(1024), on_chunk)
+}
+
+pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
+    copy_path_inner(src, dst, true, 64 * 1024, None)
+}
+
+fn copy_path_inner(
+    src: &Path,
+    dst: &Path,
+    sync_durably: bool,
+    chunk_size: usize,
+    on_chunk: Option<&(dyn Fn(usize) + Sync)>,
+) -> CoreResult<u64> {
     validate_path(src)?;
     validate_path(dst)?;
     reject_archive_virtual(dst, "写入")?;
@@ -154,6 +273,11 @@ fn copy_path_inner(src: &Path, dst: &Path, sync_durably: bool) -> CoreResult<u64
         }
         let bytes = read_archive_entry_bytes(Path::new(arch), inner)?;
         cleardiff_core::atomic_write_bytes(dst, &bytes)?;
+        if let Some(cb) = on_chunk {
+            for slice in bytes.chunks(chunk_size) {
+                cb(slice.len());
+            }
+        }
         return Ok(bytes.len() as u64);
     }
 
@@ -178,7 +302,7 @@ fn copy_path_inner(src: &Path, dst: &Path, sync_durably: bool) -> CoreResult<u64
     if dst.exists() && same_canonical_path(src, dst) {
         return Ok(0);
     }
-    copy_single_file_opts(src, dst, sync_durably)
+    copy_single_file_opts(src, dst, sync_durably, chunk_size, on_chunk)
 }
 
 /// Returns `true` if `meta` is a symlink (including Windows symlinks and NTFS junctions,
@@ -341,7 +465,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) ->
             }
             total += copy_dir_recursive(&child_src, &child_dst, visited)?;
         } else if sym_meta.is_file() {
-            total += copy_single_file_opts(&child_src, &child_dst, false)?;
+            total += copy_single_file_opts(&child_src, &child_dst, false, 64 * 1024, None)?;
         }
     }
     Ok(total)
@@ -349,7 +473,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) ->
 
 static COPY_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn copy_single_file_opts(src: &Path, dst: &Path, sync_durably: bool) -> CoreResult<u64> {
+fn copy_single_file_opts(
+    src: &Path,
+    dst: &Path,
+    sync_durably: bool,
+    chunk_size: usize,
+    on_chunk: Option<&(dyn Fn(usize) + Sync)>,
+) -> CoreResult<u64> {
     let parent = match dst.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
             std::fs::create_dir_all(p)?;
@@ -400,7 +530,24 @@ fn copy_single_file_opts(src: &Path, dst: &Path, sync_durably: bool) -> CoreResu
     })?;
 
     let copy_res: std::io::Result<u64> = (|| {
-        let bytes = std::io::copy(&mut src_file, &mut out_file)?;
+        let bytes = if let Some(cb) = on_chunk {
+            let mut buf = vec![0u8; chunk_size.max(1024)];
+            let mut total = 0u64;
+            loop {
+                let n = match src_file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                out_file.write_all(&buf[..n])?;
+                total = total.saturating_add(n as u64);
+                cb(n);
+            }
+            total
+        } else {
+            std::io::copy(&mut src_file, &mut out_file)?
+        };
         if sync_durably {
             out_file.sync_all()?;
         }

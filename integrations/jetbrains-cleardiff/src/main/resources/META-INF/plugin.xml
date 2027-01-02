@@ -48,10 +48,16 @@
                 class="cn.fwpt.cleardiff.CompareWithMarkedLeftAction"
                 text="ClearDiff: Compare with Selected Left"
                 description="Compare the marked left file or folder against the current item in ClearDiff"/>
+            <action
+                id="ClearDiff.MergeThreeWay"
+                class="cn.fwpt.cleardiff.MergeThreeWayWithClearDiffAction"
+                text="ClearDiff: 3-Way Merge"
+                description="Launch ClearDiff 3-way merge for 3 selected items or resolve a conflicted Git file using Base, Ours, and Theirs stages"/>
             <separator/>
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
             <add-to-group group-id="EditorTabPopupMenu" anchor="last"/>
+            <add-to-group group-id="ChangesViewPopupMenu" anchor="last"/>
         </group>
     </actions>
 </idea-plugin>

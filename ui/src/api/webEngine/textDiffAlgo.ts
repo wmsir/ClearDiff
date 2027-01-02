@@ -252,20 +252,124 @@ function isAsciiDigit(ch: string): boolean {
   return ch.length === 1 && c >= 48 && c <= 57;
 }
 
+export type ActiveMultilineStringWeb =
+  | { kind: 'tripleDouble' }
+  | { kind: 'tripleSingle' }
+  | { kind: 'backtick' }
+  | { kind: 'rawDouble'; hashes: number };
+
 /**
- * Single-pass, Unicode-safe lexical normalizer for grammar element importance rules:
- * - `ignoreStrings`: normalizes `"..."`, `'...'`, `` `...` `` (handling backslash escapes) to `<STR>`
- * - `ignoreKeywords`: normalizes whole-word programming & SQL keywords to `<KW>`
- * - `ignoreIdentifiers`: normalizes non-keyword identifier tokens to `<ID>`
+ * Cross-line lexical state machine for `normalizeGrammarElementsStatefulWeb`, tracking
+ * triple-quoted strings (`"""..."""`, `'''...'''`), backtick template literals (`` `...` ``),
+ * and raw string literals (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) across lines.
  */
-export function normalizeGrammarElementsWeb(
+export class GrammarLexerStateWeb {
+  activeString: ActiveMultilineStringWeb | null = null;
+
+  isInMultilineString(): boolean {
+    return this.activeString !== null;
+  }
+
+  reset(): void {
+    this.activeString = null;
+  }
+}
+
+function findClosingQuoteChars(chars: string[], start: number, quote: string): number {
+  const n = chars.length;
+  let j = start;
+  while (j < n) {
+    if (chars[j] === '\\' && j + 1 < n) {
+      j += 2;
+      continue;
+    }
+    if (chars[j] === quote) return j;
+    j++;
+  }
+  return -1;
+}
+
+function findClosingTripleQuoteChars(chars: string[], start: number, quote: string): number {
+  const n = chars.length;
+  let j = start;
+  while (j < n) {
+    if (chars[j] === '\\' && j + 1 < n) {
+      j += 2;
+      continue;
+    }
+    if (chars[j] === quote && j + 2 < n && chars[j + 1] === quote && chars[j + 2] === quote) {
+      return j + 3;
+    }
+    j++;
+  }
+  return -1;
+}
+
+function matchRawStringStartChars(
+  chars: string[],
+  start: number,
+): { contentStart: number; hashes: number } | null {
+  const n = chars.length;
+  let prefixEnd = -1;
+  if (chars[start] === 'r') {
+    prefixEnd = start + 1;
+  } else if ((chars[start] === 'b' || chars[start] === 'c') && start + 1 < n && chars[start + 1] === 'r') {
+    prefixEnd = start + 2;
+  } else {
+    return null;
+  }
+  let j = prefixEnd;
+  while (j < n && chars[j] === '#') j++;
+  const hashes = j - prefixEnd;
+  if (j < n && chars[j] === '"') {
+    // Defer Python raw triple-quoted `r"""..."""` to tripleDouble handling.
+    if (hashes === 0 && j + 2 < n && chars[j + 1] === '"' && chars[j + 2] === '"') {
+      return null;
+    }
+    return { contentStart: j + 1, hashes };
+  }
+  return null;
+}
+
+function findClosingRawDoubleChars(chars: string[], start: number, hashes: number): number {
+  const n = chars.length;
+  let j = start;
+  while (j < n) {
+    if (chars[j] === '"' && j + 1 + hashes <= n) {
+      let ok = true;
+      for (let k = 0; k < hashes; k++) {
+        if (chars[j + 1 + k] !== '#') {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return j + 1 + hashes;
+    }
+    j++;
+  }
+  return -1;
+}
+
+/**
+ * Single-pass, Unicode-safe cross-line lexical normalizer for grammar element importance rules:
+ * - Tracks cross-line `"""..."""`, `'''...'''`, `` `...` ``, and `r#"..."#` strings via `state`
+ * - `ignoreStrings`: replaces single-line strings with `<STR>`, multiline openings with
+ *   `<STR_OPEN>`, continuations with `<STR_CONT>`, and closings with `<STR_CLOSE>`
+ * - `ignoreKeywords`: strips recognized programming & SQL keywords
+ * - `ignoreIdentifiers`: replaces non-keyword identifier tokens with `<ID>`
+ */
+export function normalizeGrammarElementsStatefulWeb(
   line: string,
+  state: GrammarLexerStateWeb,
   ignoreStrings: boolean,
   ignoreKeywords: boolean,
   ignoreIdentifiers: boolean,
 ): string {
-  if (!line || (!ignoreStrings && !ignoreKeywords && !ignoreIdentifiers)) {
+  if (!ignoreStrings && !ignoreKeywords && !ignoreIdentifiers) {
     return line;
+  }
+  if (!line) {
+    return state.activeString !== null && ignoreStrings ? '<STR_CONT>' : '';
   }
   const chars = Array.from(line);
   if (chars.length > MAX_GRAMMAR_LINE_CHARS) {
@@ -276,11 +380,89 @@ export function normalizeGrammarElementsWeb(
   let i = 0;
   const n = chars.length;
 
+  // 0. Continue an open multi-line string literal from a preceding line
+  if (state.activeString !== null) {
+    const active = state.activeString;
+    let closeEnd = -1;
+    if (active.kind === 'tripleDouble') {
+      closeEnd = findClosingTripleQuoteChars(chars, 0, '"');
+    } else if (active.kind === 'tripleSingle') {
+      closeEnd = findClosingTripleQuoteChars(chars, 0, "'");
+    } else if (active.kind === 'backtick') {
+      const pos = findClosingQuoteChars(chars, 0, '`');
+      closeEnd = pos >= 0 ? pos + 1 : -1;
+    } else {
+      closeEnd = findClosingRawDoubleChars(chars, 0, active.hashes);
+    }
+    if (closeEnd >= 0) {
+      if (ignoreStrings) {
+        out += '<STR_CLOSE>';
+      } else {
+        for (let k = 0; k < closeEnd; k++) out += chars[k];
+      }
+      state.activeString = null;
+      i = closeEnd;
+    } else {
+      return ignoreStrings ? '<STR_CONT>' : line;
+    }
+  }
+
   while (i < n) {
     const ch = chars[i];
 
-    // String literals: "...", '...', `...`
-    if (ch === '"' || ch === '`' || ch === "'") {
+    // 1a. Triple-quoted strings (`"""..."""` or `'''...'''`)
+    if ((ch === '"' || ch === "'") && i + 2 < n && chars[i + 1] === ch && chars[i + 2] === ch) {
+      const kind: ActiveMultilineStringWeb =
+        ch === '"' ? { kind: 'tripleDouble' } : { kind: 'tripleSingle' };
+      const closeEnd = findClosingTripleQuoteChars(chars, i + 3, ch);
+      if (closeEnd >= 0) {
+        if (ignoreStrings) out += '<STR>';
+        else for (let k = i; k < closeEnd; k++) out += chars[k];
+        i = closeEnd;
+      } else {
+        if (ignoreStrings) out += '<STR_OPEN>';
+        else for (let k = i; k < n; k++) out += chars[k];
+        state.activeString = kind;
+        return out;
+      }
+      continue;
+    }
+
+    // 1b. Backtick template literals (`` `...` ``)
+    if (ch === '`') {
+      const closePos = findClosingQuoteChars(chars, i + 1, '`');
+      if (closePos >= 0) {
+        if (ignoreStrings) out += '<STR>';
+        else for (let k = i; k <= closePos; k++) out += chars[k];
+        i = closePos + 1;
+      } else {
+        if (ignoreStrings) out += '<STR_OPEN>';
+        else for (let k = i; k < n; k++) out += chars[k];
+        state.activeString = { kind: 'backtick' };
+        return out;
+      }
+      continue;
+    }
+
+    // 1c. Raw double-quoted strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`)
+    const rawMatch = matchRawStringStartChars(chars, i);
+    if (rawMatch) {
+      const closeEnd = findClosingRawDoubleChars(chars, rawMatch.contentStart, rawMatch.hashes);
+      if (closeEnd >= 0) {
+        if (ignoreStrings) out += '<STR>';
+        else for (let k = i; k < closeEnd; k++) out += chars[k];
+        i = closeEnd;
+      } else {
+        if (ignoreStrings) out += '<STR_OPEN>';
+        else for (let k = i; k < n; k++) out += chars[k];
+        state.activeString = { kind: 'rawDouble', hashes: rawMatch.hashes };
+        return out;
+      }
+      continue;
+    }
+
+    // 1d. Single-line string literals (`"..."`, `'...'`)
+    if (ch === '"' || ch === "'") {
       // Avoid mistaking English contractions like `don't` for a string literal
       if (
         ch === "'" &&
@@ -293,23 +475,9 @@ export function normalizeGrammarElementsWeb(
         i++;
         continue;
       }
-      const quote = ch;
-      let j = i + 1;
-      let closed = false;
-      while (j < n) {
-        if (chars[j] === '\\' && j + 1 < n) {
-          j += 2;
-          continue;
-        }
-        if (chars[j] === quote) {
-          j++;
-          closed = true;
-          break;
-        }
-        j++;
-      }
-      if (!closed && quote === "'") {
-        // Unclosed single quote: preserve character safely
+      const closePos = findClosingQuoteChars(chars, i + 1, ch);
+      if (closePos < 0) {
+        // Unclosed single-line quote: preserve character safely
         out += ch;
         i++;
         continue;
@@ -317,14 +485,13 @@ export function normalizeGrammarElementsWeb(
       if (ignoreStrings) {
         out += '<STR>';
       } else {
-        for (let k = i; k < j; k++) out += chars[k];
+        for (let k = i; k <= closePos; k++) out += chars[k];
       }
-      i = j;
+      i = closePos + 1;
       continue;
     }
 
-    // Numeric literals (including hex 0x..., scientific 1e5): keep intact so numeric suffixes
-    // like `0xFF` or `1e10` are not partially rewritten as identifiers.
+    // 2. Numeric literals (including hex 0x..., scientific 1e5)
     if (isAsciiDigit(ch)) {
       let j = i + 1;
       while (j < n && (isAsciiIdentPart(chars[j]) || chars[j] === '.')) {
@@ -335,7 +502,7 @@ export function normalizeGrammarElementsWeb(
       continue;
     }
 
-    // Word tokens: keywords vs identifiers
+    // 3. Word tokens: keywords vs literals vs identifiers
     if (isAsciiIdentStart(ch)) {
       let j = i + 1;
       while (j < n && isAsciiIdentPart(chars[j])) {
@@ -352,9 +519,8 @@ export function normalizeGrammarElementsWeb(
       } else if (isKw) {
         if (!ignoreKeywords) {
           out += tok;
-        } else {
-          // Strip keyword and collapse immediate following single space to keep alignment clean
-          if (j < n && chars[j] === ' ') j++;
+        } else if (j < n && chars[j] === ' ') {
+          j++;
         }
       } else {
         out += ignoreIdentifiers ? '<ID>' : tok;
@@ -370,6 +536,25 @@ export function normalizeGrammarElementsWeb(
   return out;
 }
 
+/**
+ * Stateless single-line convenience wrapper around `normalizeGrammarElementsStatefulWeb`.
+ */
+export function normalizeGrammarElementsWeb(
+  line: string,
+  ignoreStrings: boolean,
+  ignoreKeywords: boolean,
+  ignoreIdentifiers: boolean,
+): string {
+  const state = new GrammarLexerStateWeb();
+  return normalizeGrammarElementsStatefulWeb(
+    line,
+    state,
+    ignoreStrings,
+    ignoreKeywords,
+    ignoreIdentifiers,
+  );
+}
+
 // ---------- Text Diff Engine (Linear-Space Myers O(ND) + Patience + Histogram + Inline Diff) ----------
 
 function normalizeLine(
@@ -377,6 +562,7 @@ function normalizeLine(
   opts: TextDiffOptionsWeb,
   regexes: RegExp[],
   replacements?: CompiledReplacement[],
+  grammarState?: GrammarLexerStateWeb,
 ): string {
   let s = opts.ignoreLineEndings ? line.replace(/\r$/, '') : line;
   if (opts.ignoreColumns && opts.ignoreColumns.length > 0) {
@@ -385,14 +571,16 @@ function normalizeLine(
   if (replacements && replacements.length > 0) {
     s = applyReplacementRules(s, replacements);
   }
-  if (opts.ignoreComments) {
+  if (opts.ignoreComments && !(grammarState && grammarState.isInMultilineString())) {
     const t = s.trimStart();
     if (t.startsWith('//') || t.startsWith('#') || t.startsWith('--')) return '';
     s = s.replace(/\/\*[\s\S]*?\*\//g, '');
   }
   if (opts.ignoreStrings || opts.ignoreKeywords || opts.ignoreIdentifiers) {
-    s = normalizeGrammarElementsWeb(
+    const st = grammarState ?? new GrammarLexerStateWeb();
+    s = normalizeGrammarElementsStatefulWeb(
       s,
+      st,
       Boolean(opts.ignoreStrings),
       Boolean(opts.ignoreKeywords),
       Boolean(opts.ignoreIdentifiers),
@@ -1149,12 +1337,14 @@ export function diffTextsWeb(
         opts.ignoreDelimited,
       )
     : rightRaw;
+  const leftGrammarState = new GrammarLexerStateWeb();
+  const rightGrammarState = new GrammarLexerStateWeb();
   const lk = fastExact
     ? (opts.ignoreLineEndings ? leftRaw.map(stripCr) : leftRaw)
-    : leftForNorm.map((l) => normalizeLine(l, opts, regexes, compiledReplacements));
+    : leftForNorm.map((l) => normalizeLine(l, opts, regexes, compiledReplacements, leftGrammarState));
   const rk = fastExact
     ? (opts.ignoreLineEndings ? rightRaw.map(stripCr) : rightRaw)
-    : rightForNorm.map((r) => normalizeLine(r, opts, regexes));
+    : rightForNorm.map((r) => normalizeLine(r, opts, regexes, undefined, rightGrammarState));
   const algo: DiffAlgorithmKindWeb =
     opts.algorithm === 'histogram'
       ? 'histogram'
@@ -1807,7 +1997,10 @@ export function mergeTwoWayLinesWeb(
   };
 }
 
-// ---------- 3-Way Merge Engine (with Manual Alignment Anchors, B9) ----------
+// ---------- 3-Way Merge Engine (with Manual Alignment Anchors & Word-Level Auto-Merge) ----------
+
+const MAX_WORD_MERGE_LINE_CHARS = 16_384;
+const MAX_WORD_MERGE_TOKENS = 4_096;
 
 export interface ThreeWayAlignmentAnchor {
   baseLine?: number | null;
@@ -1819,6 +2012,242 @@ export interface MergeThreeWayOptionsWeb {
   ignoreCase?: boolean;
   ignoreWhitespace?: boolean;
   manualAnchors?: ThreeWayAlignmentAnchor[];
+  autoResolveWordLevel?: boolean;
+}
+
+export interface MergeHunkWeb extends MergeHunk {
+  wordAutoMerged: boolean;
+}
+
+export interface ThreeWayMergeResultWeb extends ThreeWayMergeResult {
+  hunks: MergeHunkWeb[];
+}
+
+function isCjkCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x3040 && cp <= 0x30ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0x20000 && cp <= 0x2a6df)
+  );
+}
+
+function tokenizeMergeLineWeb(line: string): string[] {
+  const chars = Array.from(line);
+  const tokens: string[] = [];
+  const len = chars.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = chars[i];
+    const cp = ch.codePointAt(0) ?? 0;
+    const start = i;
+    if (/\s/.test(ch)) {
+      i++;
+      while (i < len && /\s/.test(chars[i])) i++;
+    } else if (cp >= 48 && cp <= 57) {
+      i++;
+      while (i < len) {
+        const c = chars[i].codePointAt(0) ?? 0;
+        if (
+          (c >= 48 && c <= 57) ||
+          (c >= 65 && c <= 90) ||
+          (c >= 97 && c <= 122) ||
+          c === 95
+        ) {
+          i++;
+        } else {
+          break;
+        }
+      }
+    } else if (ch === '_' || (!isCjkCodePoint(cp) && /\p{L}/u.test(ch))) {
+      i++;
+      while (i < len) {
+        const nc = chars[i];
+        const ncp = nc.codePointAt(0) ?? 0;
+        if (nc === '_' || (!isCjkCodePoint(ncp) && /[\p{L}\p{N}]/u.test(nc))) {
+          i++;
+        } else {
+          break;
+        }
+      }
+    } else {
+      i++;
+    }
+    tokens.push(chars.slice(start, i).join(''));
+  }
+  return tokens;
+}
+
+interface TokenEditWeb {
+  baseStart: number;
+  baseEnd: number;
+  sideStart: number;
+  sideEnd: number;
+}
+
+function diffOpsToTokenEdits(ops: DiffOp[]): TokenEditWeb[] {
+  const edits: TokenEditWeb[] = [];
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.type === 'equal') continue;
+    edits.push({
+      baseStart: op.a0,
+      baseEnd: op.a1,
+      sideStart: op.b0,
+      sideEnd: op.b1,
+    });
+  }
+  return edits;
+}
+
+function slicesEqualStr(
+  a: string[],
+  aStart: number,
+  aEnd: number,
+  b: string[],
+  bStart: number,
+  bEnd: number,
+): boolean {
+  if (aEnd - aStart !== bEnd - bStart) return false;
+  for (let i = 0; i < aEnd - aStart; i++) {
+    if (a[aStart + i] !== b[bStart + i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Attempts a lossless token-level 3-way merge of a single line `(base, left, right)`.
+ * Combines non-overlapping edits from both sides (or identical edits on the same token span);
+ * returns `null` when edits overlap, directly touch with different text, or exceed bounds.
+ */
+export function tryMergeLineWordLevelWeb(
+  base: string,
+  left: string,
+  right: string,
+): string | null {
+  if (left === right) return left;
+  if (left === base) return right;
+  if (right === base) return left;
+  if (
+    base.length > MAX_WORD_MERGE_LINE_CHARS ||
+    left.length > MAX_WORD_MERGE_LINE_CHARS ||
+    right.length > MAX_WORD_MERGE_LINE_CHARS
+  ) {
+    return null;
+  }
+
+  const baseToks = tokenizeMergeLineWeb(base);
+  const leftToks = tokenizeMergeLineWeb(left);
+  const rightToks = tokenizeMergeLineWeb(right);
+  if (
+    baseToks.length > MAX_WORD_MERGE_TOKENS ||
+    leftToks.length > MAX_WORD_MERGE_TOKENS ||
+    rightToks.length > MAX_WORD_MERGE_TOKENS
+  ) {
+    return null;
+  }
+
+  const leftDiff = lcsDiffOps(baseToks, leftToks, 'myers');
+  const rightDiff = lcsDiffOps(baseToks, rightToks, 'myers');
+  if (leftDiff.approximate || rightDiff.approximate) return null;
+
+  const leftEdits = diffOpsToTokenEdits(leftDiff.ops);
+  const rightEdits = diffOpsToTokenEdits(rightDiff.ops);
+
+  const out: string[] = [];
+  let basePos = 0;
+  let li = 0;
+  let ri = 0;
+
+  while (li < leftEdits.length || ri < rightEdits.length) {
+    const l = li < leftEdits.length ? leftEdits[li] : null;
+    const r = ri < rightEdits.length ? rightEdits[ri] : null;
+
+    if (l && !r) {
+      for (let k = basePos; k < l.baseStart; k++) out.push(baseToks[k]);
+      for (let k = l.sideStart; k < l.sideEnd; k++) out.push(leftToks[k]);
+      basePos = l.baseEnd;
+      li++;
+    } else if (!l && r) {
+      for (let k = basePos; k < r.baseStart; k++) out.push(baseToks[k]);
+      for (let k = r.sideStart; k < r.sideEnd; k++) out.push(rightToks[k]);
+      basePos = r.baseEnd;
+      ri++;
+    } else if (l && r) {
+      if (l.baseEnd < r.baseStart) {
+        for (let k = basePos; k < l.baseStart; k++) out.push(baseToks[k]);
+        for (let k = l.sideStart; k < l.sideEnd; k++) out.push(leftToks[k]);
+        basePos = l.baseEnd;
+        li++;
+      } else if (r.baseEnd < l.baseStart) {
+        for (let k = basePos; k < r.baseStart; k++) out.push(baseToks[k]);
+        for (let k = r.sideStart; k < r.sideEnd; k++) out.push(rightToks[k]);
+        basePos = r.baseEnd;
+        ri++;
+      } else if (
+        l.baseStart === r.baseStart &&
+        l.baseEnd === r.baseEnd &&
+        slicesEqualStr(leftToks, l.sideStart, l.sideEnd, rightToks, r.sideStart, r.sideEnd)
+      ) {
+        for (let k = basePos; k < l.baseStart; k++) out.push(baseToks[k]);
+        for (let k = l.sideStart; k < l.sideEnd; k++) out.push(leftToks[k]);
+        basePos = l.baseEnd;
+        li++;
+        ri++;
+      } else {
+        return null;
+      }
+    }
+  }
+
+  for (let k = basePos; k < baseToks.length; k++) out.push(baseToks[k]);
+  return out.join('');
+}
+
+function tryMergeHunkLinesWordLevelWeb(
+  baseLines: string[],
+  leftLines: string[],
+  rightLines: string[],
+  opts?: MergeThreeWayOptionsWeb,
+): string[] | null {
+  if (
+    baseLines.length === 0 ||
+    baseLines.length !== leftLines.length ||
+    leftLines.length !== rightLines.length
+  ) {
+    return null;
+  }
+  const useNorm = Boolean(opts?.ignoreCase || opts?.ignoreWhitespace);
+  const merged: string[] = [];
+  for (let i = 0; i < baseLines.length; i++) {
+    const b = baseLines[i];
+    const l = leftLines[i];
+    const r = rightLines[i];
+    if (useNorm) {
+      const bn = normalizeMergeLineKey(b, opts);
+      const ln = normalizeMergeLineKey(l, opts);
+      const rn = normalizeMergeLineKey(r, opts);
+      if (ln === rn) {
+        merged.push(l);
+        continue;
+      }
+      if (ln === bn) {
+        merged.push(r);
+        continue;
+      }
+      if (rn === bn) {
+        merged.push(l);
+        continue;
+      }
+    }
+    const lineMerged = tryMergeLineWordLevelWeb(b, l, r);
+    if (lineMerged === null) return null;
+    merged.push(lineMerged);
+  }
+  return merged;
 }
 
 function normalizeMergeLineKey(line: string, opts?: MergeThreeWayOptionsWeb): string {
@@ -1836,7 +2265,7 @@ function mergeThreeWaySliceWeb(
   bOffset: number,
   rOffset: number,
   opts?: MergeThreeWayOptionsWeb,
-): { hunks: MergeHunk[]; conflictCount: number; autoMergedCount: number } {
+): { hunks: MergeHunkWeb[]; conflictCount: number; autoMergedCount: number } {
   if (ll.length === 0 && bl.length === 0 && rl.length === 0) {
     return { hunks: [], conflictCount: 0, autoMergedCount: 0 };
   }
@@ -1848,7 +2277,7 @@ function mergeThreeWaySliceWeb(
   const lOps = lcsDiffOps(bk, lk).ops.filter((o) => o.type !== 'equal');
   const rOps = lcsDiffOps(bk, rk).ops.filter((o) => o.type !== 'equal');
 
-  const hunks: MergeHunk[] = [];
+  const hunks: MergeHunkWeb[] = [];
   let conflictCount = 0;
   let autoMergedCount = 0;
   let li = 0;
@@ -1876,6 +2305,7 @@ function mergeThreeWaySliceWeb(
         leftLines: ll.slice(lPos, lPos + cnt),
         rightLines: rl.slice(rPos, rPos + cnt),
         mergedLines: seg,
+        wordAutoMerged: false,
       });
       bPos = start;
       lPos += cnt;
@@ -1931,6 +2361,7 @@ function mergeThreeWaySliceWeb(
         id: hunks.length, kind: 'leftChanged', resolution: 'autoMerged',
         baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: lSeg,
+        wordAutoMerged: false,
       });
     } else if (!hasL && hasR) {
       autoMergedCount++;
@@ -1938,6 +2369,7 @@ function mergeThreeWaySliceWeb(
         id: hunks.length, kind: 'rightChanged', resolution: 'autoMerged',
         baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: rSeg,
+        wordAutoMerged: false,
       });
     } else if (lKeySeg === rKeySeg) {
       autoMergedCount++;
@@ -1945,15 +2377,30 @@ function mergeThreeWaySliceWeb(
         id: hunks.length, kind: 'bothSame', resolution: 'autoMerged',
         baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: lSeg,
+        wordAutoMerged: false,
       });
     } else {
-      conflictCount++;
-      hunks.push({
-        id: hunks.length, kind: 'conflict', resolution: 'unresolved',
-        baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
-        baseLines: bSeg, leftLines: lSeg, rightLines: rSeg,
-        mergedLines: ['<<<<<<< LEFT', ...lSeg, '=======', ...rSeg, '>>>>>>> RIGHT'],
-      });
+      const wordMerged = opts?.autoResolveWordLevel
+        ? tryMergeHunkLinesWordLevelWeb(bSeg, lSeg, rSeg, opts)
+        : null;
+      if (wordMerged !== null) {
+        autoMergedCount++;
+        hunks.push({
+          id: hunks.length, kind: 'bothSame', resolution: 'autoMerged',
+          baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
+          baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: wordMerged,
+          wordAutoMerged: true,
+        });
+      } else {
+        conflictCount++;
+        hunks.push({
+          id: hunks.length, kind: 'conflict', resolution: 'unresolved',
+          baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
+          baseLines: bSeg, leftLines: lSeg, rightLines: rSeg,
+          mergedLines: ['<<<<<<< LEFT', ...lSeg, '=======', ...rSeg, '>>>>>>> RIGHT'],
+          wordAutoMerged: false,
+        });
+      }
     }
 
     bPos = bEnd;
@@ -1967,6 +2414,7 @@ function mergeThreeWaySliceWeb(
       id: hunks.length, kind: 'equal', resolution: 'autoMerged',
       baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
       baseLines: seg, leftLines: ll.slice(lPos), rightLines: rl.slice(rPos), mergedLines: seg,
+      wordAutoMerged: false,
     });
   }
 
@@ -1978,7 +2426,7 @@ export function mergeThreeWayWeb(
   base: string,
   right: string,
   options?: MergeThreeWayOptionsWeb,
-): ThreeWayMergeResult {
+): ThreeWayMergeResultWeb {
   const ll = left === '' ? [] : left.replace(/\r\n/g, '\n').split('\n');
   const bl = base === '' ? [] : base.replace(/\r\n/g, '\n').split('\n');
   const rl = right === '' ? [] : right.replace(/\r\n/g, '\n').split('\n');
@@ -2036,14 +2484,14 @@ export function mergeThreeWayWeb(
     };
   }
 
-  const allHunks: MergeHunk[] = [];
+  const allHunks: MergeHunkWeb[] = [];
   let conflictCount = 0;
   let autoMergedCount = 0;
   let prevB = 0;
   let prevL = 0;
   let prevR = 0;
 
-  const appendPart = (part: { hunks: MergeHunk[]; conflictCount: number; autoMergedCount: number }) => {
+  const appendPart = (part: { hunks: MergeHunkWeb[]; conflictCount: number; autoMergedCount: number }) => {
     for (const h of part.hunks) {
       allHunks.push({ ...h, id: allHunks.length });
     }
@@ -2063,7 +2511,6 @@ export function mergeThreeWayWeb(
         options,
       ),
     );
-    // Pinned single anchor line unit
     const bLine = bl[anc.bIdx];
     const lLine = ll[anc.lIdx];
     const rLine = rl[anc.rIdx];
@@ -2072,73 +2519,57 @@ export function mergeThreeWayWeb(
     const rk = normalizeMergeLineKey(rLine, options);
     if (lk === bk && rk === bk) {
       allHunks.push({
-        id: allHunks.length,
-        kind: 'equal',
-        resolution: 'autoMerged',
-        baseStart: anc.bIdx + 1,
-        leftStart: anc.lIdx + 1,
-        rightStart: anc.rIdx + 1,
-        baseLines: [bLine],
-        leftLines: [lLine],
-        rightLines: [rLine],
-        mergedLines: [bLine],
+        id: allHunks.length, kind: 'equal', resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
+        baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [bLine],
+        wordAutoMerged: false,
       });
     } else if (lk !== bk && rk === bk) {
       autoMergedCount++;
       allHunks.push({
-        id: allHunks.length,
-        kind: 'leftChanged',
-        resolution: 'autoMerged',
-        baseStart: anc.bIdx + 1,
-        leftStart: anc.lIdx + 1,
-        rightStart: anc.rIdx + 1,
-        baseLines: [bLine],
-        leftLines: [lLine],
-        rightLines: [rLine],
-        mergedLines: [lLine],
+        id: allHunks.length, kind: 'leftChanged', resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
+        baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [lLine],
+        wordAutoMerged: false,
       });
     } else if (lk === bk && rk !== bk) {
       autoMergedCount++;
       allHunks.push({
-        id: allHunks.length,
-        kind: 'rightChanged',
-        resolution: 'autoMerged',
-        baseStart: anc.bIdx + 1,
-        leftStart: anc.lIdx + 1,
-        rightStart: anc.rIdx + 1,
-        baseLines: [bLine],
-        leftLines: [lLine],
-        rightLines: [rLine],
-        mergedLines: [rLine],
+        id: allHunks.length, kind: 'rightChanged', resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
+        baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [rLine],
+        wordAutoMerged: false,
       });
     } else if (lk === rk) {
       autoMergedCount++;
       allHunks.push({
-        id: allHunks.length,
-        kind: 'bothSame',
-        resolution: 'autoMerged',
-        baseStart: anc.bIdx + 1,
-        leftStart: anc.lIdx + 1,
-        rightStart: anc.rIdx + 1,
-        baseLines: [bLine],
-        leftLines: [lLine],
-        rightLines: [rLine],
-        mergedLines: [lLine],
+        id: allHunks.length, kind: 'bothSame', resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
+        baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [lLine],
+        wordAutoMerged: false,
       });
     } else {
-      conflictCount++;
-      allHunks.push({
-        id: allHunks.length,
-        kind: 'conflict',
-        resolution: 'unresolved',
-        baseStart: anc.bIdx + 1,
-        leftStart: anc.lIdx + 1,
-        rightStart: anc.rIdx + 1,
-        baseLines: [bLine],
-        leftLines: [lLine],
-        rightLines: [rLine],
-        mergedLines: ['<<<<<<< LEFT', lLine, '=======', rLine, '>>>>>>> RIGHT'],
-      });
+      const wordMerged = options?.autoResolveWordLevel
+        ? tryMergeLineWordLevelWeb(bLine, lLine, rLine)
+        : null;
+      if (wordMerged !== null) {
+        autoMergedCount++;
+        allHunks.push({
+          id: allHunks.length, kind: 'bothSame', resolution: 'autoMerged',
+          baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
+          baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [wordMerged],
+          wordAutoMerged: true,
+        });
+      } else {
+        conflictCount++;
+        allHunks.push({
+          id: allHunks.length, kind: 'conflict', resolution: 'unresolved',
+          baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
+          baseLines: [bLine], leftLines: [lLine], rightLines: [rLine],
+          mergedLines: ['<<<<<<< LEFT', lLine, '=======', rLine, '>>>>>>> RIGHT'],
+          wordAutoMerged: false,
+        });
+      }
     }
     prevB = anc.bIdx + 1;
     prevL = anc.lIdx + 1;
@@ -2171,7 +2602,7 @@ export function mergeThreeWayWithAnchorsWeb(
   right: string,
   manualAnchors: ThreeWayAlignmentAnchor[],
   options?: Omit<MergeThreeWayOptionsWeb, 'manualAnchors'>,
-): ThreeWayMergeResult {
+): ThreeWayMergeResultWeb {
   return mergeThreeWayWeb(left, base, right, { ...options, manualAnchors });
 }
 
@@ -4941,8 +5372,470 @@ export function exportDocumentRedlineHtmlWeb(
   diff: TextDiffResult,
   locale?: string,
 ): string {
+  return exportDocumentRedlineHtmlWithCommentsWeb(leftTitle, rightTitle, diff, [], locale);
+}
+
+// ---------- Review Comments & Sign-Off HTML Reports (Text Diff & Document Redline) ----------
+
+export interface ReportReviewCommentWeb {
+  id: string;
+  side: string;
+  lineNo: number;
+  author: string;
+  body: string;
+  status: string;
+  createdAt: string;
+}
+
+interface ReviewCommentLabelsWeb {
+  heading: string;
+  total: string;
+  open: string;
+  resolved: string;
+  colId: string;
+  colLocation: string;
+  colStatus: string;
+  colAuthor: string;
+  colComment: string;
+  colCreated: string;
+  bothSides: string;
+  leftSide: string;
+  rightSide: string;
+  textHeading: string;
+  same: string;
+  modified: string;
+  leftOnly: string;
+  rightOnly: string;
+  hunks: string;
+}
+
+const REVIEW_COMMENT_LABELS: Partial<Record<ReportLocaleCode, Partial<ReviewCommentLabelsWeb>>> & {
+  en: ReviewCommentLabelsWeb;
+} = {
+  en: {
+    heading: 'Review Comments Sign-Off',
+    total: 'Total',
+    open: 'Open',
+    resolved: 'Resolved',
+    colId: 'ID',
+    colLocation: 'Location',
+    colStatus: 'Status',
+    colAuthor: 'Author',
+    colComment: 'Comment',
+    colCreated: 'Created',
+    bothSides: 'Both',
+    leftSide: 'Left',
+    rightSide: 'Right',
+    textHeading: 'ClearDiff Text Diff Report',
+    same: 'Same',
+    modified: 'Modified',
+    leftOnly: 'Left Only',
+    rightOnly: 'Right Only',
+    hunks: 'Hunks',
+  },
+  'zh-CN': {
+    heading: '审阅批注签核汇总',
+    total: '批注总数',
+    open: '待处理',
+    resolved: '已解决',
+    colId: '编号',
+    colLocation: '位置',
+    colStatus: '状态',
+    colAuthor: '审阅人',
+    colComment: '批注内容',
+    colCreated: '时间',
+    bothSides: '双侧',
+    leftSide: '左侧',
+    rightSide: '右侧',
+    textHeading: 'ClearDiff 文本差异报告',
+    same: '相同',
+    modified: '修改',
+    leftOnly: '仅左侧',
+    rightOnly: '仅右侧',
+    hunks: '差异块',
+  },
+  'zh-TW': {
+    heading: '審閱批註簽核彙總',
+    total: '批註總數',
+    open: '待處理',
+    resolved: '已解決',
+    colId: '編號',
+    colLocation: '位置',
+    colStatus: '狀態',
+    colAuthor: '審閱人',
+    colComment: '批註內容',
+    colCreated: '時間',
+    bothSides: '雙側',
+    leftSide: '左側',
+    rightSide: '右側',
+    textHeading: 'ClearDiff 文字差異報告',
+    same: '相同',
+    modified: '修改',
+    leftOnly: '僅左側',
+    rightOnly: '僅右側',
+    hunks: '差異區塊',
+  },
+  de: {
+    heading: 'Prüfkommentare & Freigabe',
+    total: 'Gesamt',
+    open: 'Offen',
+    resolved: 'Erledigt',
+    colLocation: 'Position',
+    colAuthor: 'Autor',
+    colComment: 'Kommentar',
+    colCreated: 'Erstellt',
+    bothSides: 'Beide',
+    leftSide: 'Links',
+    rightSide: 'Rechts',
+  },
+  ja: {
+    heading: 'レビューコメント承認サマリー',
+    total: '合計',
+    open: '未解決',
+    resolved: '解決済み',
+    colLocation: '位置',
+    colStatus: '状態',
+    colAuthor: '作成者',
+    colComment: 'コメント',
+    colCreated: '日時',
+    bothSides: '両方',
+    leftSide: '左',
+    rightSide: '右',
+  },
+  ko: {
+    heading: '검토 의견 승인 요약',
+    total: '전체',
+    open: '미해결',
+    resolved: '해결됨',
+    colLocation: '위치',
+    colStatus: '상태',
+    colAuthor: '작성자',
+    colComment: '의견',
+    colCreated: '작성 시각',
+    bothSides: '양쪽',
+    leftSide: '왼쪽',
+    rightSide: '오른쪽',
+  },
+  fr: {
+    heading: 'Synthèse des commentaires de révision',
+    total: 'Total',
+    open: 'Ouvert',
+    resolved: 'Résolu',
+    colLocation: 'Emplacement',
+    colStatus: 'Statut',
+    colAuthor: 'Auteur',
+    colComment: 'Commentaire',
+    colCreated: 'Date',
+    bothSides: 'Deux côtés',
+    leftSide: 'Gauche',
+    rightSide: 'Droite',
+  },
+  es: {
+    heading: 'Resumen de aprobación de comentarios',
+    total: 'Total',
+    open: 'Abierto',
+    resolved: 'Resuelto',
+    colLocation: 'Ubicación',
+    colStatus: 'Estado',
+    colAuthor: 'Autor',
+    colComment: 'Comentario',
+    colCreated: 'Fecha',
+    bothSides: 'Ambos',
+    leftSide: 'Izquierda',
+    rightSide: 'Derecha',
+  },
+  pt: {
+    heading: 'Resumo de aprovação dos comentários',
+    total: 'Total',
+    open: 'Aberto',
+    resolved: 'Resolvido',
+    colLocation: 'Local',
+    colAuthor: 'Autor',
+    colComment: 'Comentário',
+    colCreated: 'Data',
+    bothSides: 'Ambos',
+    leftSide: 'Esquerda',
+    rightSide: 'Direita',
+  },
+  ru: {
+    heading: 'Сводка замечаний проверки',
+    total: 'Всего',
+    open: 'Открыто',
+    resolved: 'Решено',
+    colLocation: 'Позиция',
+    colStatus: 'Статус',
+    colAuthor: 'Автор',
+    colComment: 'Комментарий',
+    colCreated: 'Дата',
+    bothSides: 'Обе стороны',
+    leftSide: 'Слева',
+    rightSide: 'Справа',
+  },
+  it: {
+    heading: 'Riepilogo commenti di revisione',
+    total: 'Totale',
+    open: 'Aperto',
+    resolved: 'Risolto',
+    colLocation: 'Posizione',
+    colStatus: 'Stato',
+    colAuthor: 'Autore',
+    colComment: 'Commento',
+    colCreated: 'Data',
+    bothSides: 'Entrambi',
+    leftSide: 'Sinistra',
+    rightSide: 'Destra',
+  },
+  nl: {
+    heading: 'Overzicht beoordelingsopmerkingen',
+    total: 'Totaal',
+    open: 'Open',
+    resolved: 'Opgelost',
+    colLocation: 'Locatie',
+    colAuthor: 'Auteur',
+    colComment: 'Opmerking',
+    colCreated: 'Datum',
+    bothSides: 'Beide',
+    leftSide: 'Links',
+    rightSide: 'Rechts',
+  },
+  tr: {
+    heading: 'İnceleme Yorumları Onay Özeti',
+    total: 'Toplam',
+    open: 'Açık',
+    resolved: 'Çözüldü',
+    colLocation: 'Konum',
+    colStatus: 'Durum',
+    colAuthor: 'Yazar',
+    colComment: 'Yorum',
+    colCreated: 'Tarih',
+    bothSides: 'Her ikisi',
+    leftSide: 'Sol',
+    rightSide: 'Sağ',
+  },
+  id: {
+    heading: 'Ringkasan Persetujuan Komentar Tinjauan',
+    total: 'Total',
+    open: 'Terbuka',
+    resolved: 'Selesai',
+    colLocation: 'Lokasi',
+    colAuthor: 'Penulis',
+    colComment: 'Komentar',
+    colCreated: 'Waktu',
+    bothSides: 'Keduanya',
+    leftSide: 'Kiri',
+    rightSide: 'Kanan',
+  },
+  vi: {
+    heading: 'Tổng hợp phê duyệt nhận xét rà soát',
+    total: 'Tổng số',
+    open: 'Đang mở',
+    resolved: 'Đã giải quyết',
+    colLocation: 'Vị trí',
+    colStatus: 'Trạng thái',
+    colAuthor: 'Người nhận xét',
+    colComment: 'Nội dung',
+    colCreated: 'Thời gian',
+    bothSides: 'Hai bên',
+    leftSide: 'Trái',
+    rightSide: 'Phải',
+  },
+  ar: {
+    heading: 'ملخص اعتماد ملاحظات المراجعة',
+    total: 'الإجمالي',
+    open: 'مفتوح',
+    resolved: 'تم الحل',
+    colId: 'المعرّف',
+    colLocation: 'الموضع',
+    colStatus: 'الحالة',
+    colAuthor: 'المراجع',
+    colComment: 'الملاحظة',
+    colCreated: 'التاريخ',
+    bothSides: 'الجانبان',
+    leftSide: 'يسار',
+    rightSide: 'يمين',
+  },
+  hi: {
+    heading: 'समीक्षा टिप्पणी स्वीकृति सारांश',
+    total: 'कुल',
+    open: 'खुला',
+    resolved: 'सुलझाया गया',
+    colId: 'आईडी',
+    colLocation: 'स्थान',
+    colStatus: 'स्थिति',
+    colAuthor: 'लेखक',
+    colComment: 'टिप्पणी',
+    colCreated: 'समय',
+    bothSides: 'दोनों',
+    leftSide: 'बायाँ',
+    rightSide: 'दायाँ',
+  },
+  bn: {
+    heading: 'পর্যালোচনা মন্তব্য অনুমোদন সারসংক্ষেপ',
+    total: 'মোট',
+    open: 'খোলা',
+    resolved: 'সমাধানকৃত',
+    colId: 'আইডি',
+    colLocation: 'অবস্থান',
+    colStatus: 'অবস্থা',
+    colAuthor: 'লেখক',
+    colComment: 'মন্তব্য',
+    colCreated: 'সময়',
+    bothSides: 'উভয়',
+    leftSide: 'বাম',
+    rightSide: 'ডান',
+  },
+};
+
+function parseCommentSideWeb(raw: string): 'left' | 'right' | 'both' {
+  const low = String(raw ?? '').trim().toLowerCase();
+  if (low === 'left' || low === 'l' || low === 'orig' || low === 'original') return 'left';
+  if (low === 'right' || low === 'r' || low === 'rev' || low === 'revised') return 'right';
+  return 'both';
+}
+
+function isCommentResolvedWeb(status: string): boolean {
+  const low = String(status ?? '').trim().toLowerCase();
+  return low === 'resolved' || low === 'closed' || low === 'approved' || low === 'done';
+}
+
+function buildReviewCommentIndex(comments: ReportReviewCommentWeb[]) {
+  const left = new Map<number, number[]>();
+  const right = new Map<number, number[]>();
+  const both = new Map<number, number[]>();
+  const push = (m: Map<number, number[]>, lineNo: number, idx: number) => {
+    const arr = m.get(lineNo);
+    if (arr) arr.push(idx);
+    else m.set(lineNo, [idx]);
+  };
+  for (let i = 0; i < comments.length; i++) {
+    const c = comments[i];
+    const side = parseCommentSideWeb(c.side);
+    if (side === 'left') push(left, c.lineNo, i);
+    else if (side === 'right') push(right, c.lineNo, i);
+    else push(both, c.lineNo, i);
+  }
+  return {
+    matching(leftLineNo: number | null | undefined, rightLineNo: number | null | undefined): number[] {
+      const found: number[] = [];
+      if (leftLineNo != null) {
+        const a = left.get(leftLineNo);
+        if (a) found.push(...a);
+        const b = both.get(leftLineNo);
+        if (b) found.push(...b);
+      }
+      if (rightLineNo != null) {
+        const a = right.get(rightLineNo);
+        if (a) found.push(...a);
+        const b = both.get(rightLineNo);
+        if (b) found.push(...b);
+      }
+      if (found.length <= 1) return found;
+      found.sort((x, y) => x - y);
+      const dedup: number[] = [found[0]];
+      for (let k = 1; k < found.length; k++) {
+        if (found[k] !== found[k - 1]) dedup.push(found[k]);
+      }
+      return dedup;
+    },
+  };
+}
+
+function formatCommentLocationWeb(c: ReportReviewCommentWeb, clbl: ReviewCommentLabelsWeb): string {
+  const side = parseCommentSideWeb(c.side);
+  const sideLabel = side === 'left' ? clbl.leftSide : side === 'right' ? clbl.rightSide : clbl.bothSides;
+  return `${escapeHtmlWeb(sideLabel)} #${Number.isFinite(c.lineNo) ? c.lineNo : 0}`;
+}
+
+function formatCommentStatusBadgeWeb(
+  c: ReportReviewCommentWeb,
+  clbl: ReviewCommentLabelsWeb,
+): [string, string] {
+  const resolved = isCommentResolvedWeb(c.status);
+  const cls = resolved ? 'rc-resolved' : 'rc-open';
+  const trimmed = String(c.status ?? '').trim();
+  const lower = trimmed.toLowerCase();
+  const label = resolved
+    ? lower === 'resolved' || !lower
+      ? escapeHtmlWeb(clbl.resolved)
+      : `${escapeHtmlWeb(clbl.resolved)} (${escapeHtmlWeb(trimmed)})`
+    : lower === 'open' || !lower
+      ? escapeHtmlWeb(clbl.open)
+      : `${escapeHtmlWeb(clbl.open)} (${escapeHtmlWeb(trimmed)})`;
+  return [cls, label];
+}
+
+function renderInlineCommentCardsWeb(
+  indices: number[],
+  comments: ReportReviewCommentWeb[],
+  attached: boolean[],
+  clbl: ReviewCommentLabelsWeb,
+  cardClass: string,
+): string {
+  let html = '';
+  for (const idx of indices) {
+    const c = comments[idx];
+    const anchorAttr = !attached[idx] ? ((attached[idx] = true), ` id="rc-inline-${idx}"`) : '';
+    const [stCls, stLabel] = formatCommentStatusBadgeWeb(c, clbl);
+    const locHtml = formatCommentLocationWeb(c, clbl);
+    html += `<div class="${cardClass} ${stCls}"${anchorAttr}><div class="rc-card-head"><span class="rc-badge ${stCls}">${stLabel}</span><span class="rc-loc">${locHtml}</span><strong class="rc-author">${escapeHtmlWeb(c.author)}</strong><span class="rc-id">#${escapeHtmlWeb(c.id)}</span><span class="rc-time">${escapeHtmlWeb(c.createdAt)}</span></div><div class="rc-card-body">${escapeHtmlWeb(c.body)}</div></div>`;
+  }
+  return html;
+}
+
+function renderReviewSummarySectionWeb(
+  comments: ReportReviewCommentWeb[],
+  attached: boolean[],
+  clbl: ReviewCommentLabelsWeb,
+  sectionClass: string,
+): string {
+  if (comments.length === 0) return '';
+  let resolvedCount = 0;
+  for (const c of comments) if (isCommentResolvedWeb(c.status)) resolvedCount++;
+  const openCount = comments.length - resolvedCount;
+
+  const rowsHtml = comments
+    .map((c, idx) => {
+      const [stCls, stLabel] = formatCommentStatusBadgeWeb(c, clbl);
+      const locText = formatCommentLocationWeb(c, clbl);
+      const locCell = attached[idx]
+        ? `<a class="rc-jump" href="#rc-inline-${idx}">${locText}</a>`
+        : locText;
+      return `<tr><td class="rc-col-id">${escapeHtmlWeb(c.id)}</td><td class="rc-col-loc">${locCell}</td><td class="rc-col-st"><span class="rc-badge ${stCls}">${stLabel}</span></td><td class="rc-col-author">${escapeHtmlWeb(c.author)}</td><td class="rc-col-body">${escapeHtmlWeb(c.body)}</td><td class="rc-col-time">${escapeHtmlWeb(c.createdAt)}</td></tr>`;
+    })
+    .join('\n');
+
+  return `<section class="${sectionClass}" aria-label="${escapeHtmlWeb(clbl.heading)}">
+  <div class="rc-summary-head">
+    <h2>${escapeHtmlWeb(clbl.heading)}</h2>
+    <div class="rc-summary-pills">
+      <span class="rc-pill rc-pill-total">${escapeHtmlWeb(clbl.total)}: ${comments.length}</span>
+      <span class="rc-pill rc-open">${escapeHtmlWeb(clbl.open)}: ${openCount}</span>
+      <span class="rc-pill rc-resolved">${escapeHtmlWeb(clbl.resolved)}: ${resolvedCount}</span>
+    </div>
+  </div>
+  <table class="rc-summary-table">
+    <thead><tr><th>${escapeHtmlWeb(clbl.colId)}</th><th>${escapeHtmlWeb(clbl.colLocation)}</th><th>${escapeHtmlWeb(clbl.colStatus)}</th><th>${escapeHtmlWeb(clbl.colAuthor)}</th><th>${escapeHtmlWeb(clbl.colComment)}</th><th>${escapeHtmlWeb(clbl.colCreated)}</th></tr></thead>
+    <tbody>
+${rowsHtml}
+    </tbody>
+  </table>
+</section>`;
+}
+
+/**
+ * Exports a localized, XSS-safe standalone HTML side-by-side text diff report with inline
+ * review comment cards embedded beneath matching lines and a top review sign-off summary table.
+ */
+export function exportTextDiffHtmlWithCommentsWeb(
+  leftTitle: string,
+  rightTitle: string,
+  diff: TextDiffResult,
+  comments: ReportReviewCommentWeb[],
+  locale?: string,
+): string {
   const resolved = resolveReportLocaleWeb(locale);
-  const lbl = pickLocaleStrings(REDLINE_LABELS, resolved.code);
+  const clbl = pickLocaleStrings(REVIEW_COMMENT_LABELS, resolved.code);
+  const list = Array.isArray(comments) ? comments : [];
   const rows = Array.isArray(diff?.rows) ? diff.rows : [];
   const stats = diff?.stats ?? {
     totalRows: rows.length,
@@ -4953,6 +5846,172 @@ export function exportDocumentRedlineHtmlWeb(
     rightOnlyLines: 0,
     totalHunks: 0,
   };
+  const cidx = list.length > 0 ? buildReviewCommentIndex(list) : null;
+  const attached = new Array<boolean>(list.length).fill(false);
+
+  const renderSpansHtml = (
+    text: string | null | undefined,
+    spans: InlineSpan[] | null | undefined,
+    hlClass: string,
+  ): string => {
+    if (spans && spans.length > 0) {
+      return spans
+        .map((sp) =>
+          sp.changed ? `<mark class="${hlClass}">${escapeHtmlWeb(sp.text)}</mark>` : escapeHtmlWeb(sp.text),
+        )
+        .join('');
+    }
+    return escapeHtmlWeb(text ?? '');
+  };
+
+  const rowsParts: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    let lCls = 'eq';
+    let rCls = 'eq';
+    if (row.kind === 'unimportant') {
+      lCls = 'unimp';
+      rCls = 'unimp';
+    } else if (row.kind === 'changed') {
+      lCls = row.leftMovedId != null ? 'moved' : 'chg-l';
+      rCls = row.rightMovedId != null ? 'moved' : 'chg-r';
+    } else if (row.kind === 'leftOnly') {
+      lCls = row.leftMovedId != null ? 'moved' : 'del';
+      rCls = 'empty';
+    } else if (row.kind === 'rightOnly') {
+      lCls = 'empty';
+      rCls = row.rightMovedId != null ? 'moved' : 'add';
+    }
+    const lNo = row.leftLineNo != null ? String(row.leftLineNo) : '';
+    const rNo = row.rightLineNo != null ? String(row.rightLineNo) : '';
+    const lHtml = renderSpansHtml(row.leftText, row.leftSpans, 'hl-l');
+    const rHtml = renderSpansHtml(row.rightText, row.rightSpans, 'hl-r');
+    rowsParts.push(
+      `<tr><td class="ln">${lNo}</td><td class="code ${lCls}"><pre>${lHtml}</pre></td><td class="ln">${rNo}</td><td class="code ${rCls}"><pre>${rHtml}</pre></td></tr>`,
+    );
+
+    if (cidx) {
+      const matched = cidx.matching(row.leftLineNo, row.rightLineNo);
+      if (matched.length > 0) {
+        const cards = renderInlineCommentCardsWeb(matched, list, attached, clbl, 'rc-card');
+        rowsParts.push(
+          `<tr class="review-row"><td colspan="4"><div class="rc-thread">${cards}</div></td></tr>`,
+        );
+      }
+    }
+  }
+
+  const reviewSummaryHtml = renderReviewSummarySectionWeb(list, attached, clbl, 'rc-summary');
+  let resolvedCount = 0;
+  for (const c of list) if (isCommentResolvedWeb(c.status)) resolvedCount++;
+  const openCount = list.length - resolvedCount;
+  const reviewMetaHtml =
+    list.length > 0
+      ? `<span>${escapeHtmlWeb(clbl.total)}: ${list.length} (${escapeHtmlWeb(clbl.open)}: ${openCount}, ${escapeHtmlWeb(clbl.resolved)}: ${resolvedCount})</span>`
+      : '';
+  const title = `${leftTitle} → ${rightTitle}`;
+
+  return `<!DOCTYPE html>
+<html lang="${resolved.htmlLang}" dir="${resolved.htmlDir}">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtmlWeb(title)}</title>
+<style>
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background: #1e1f22; color: #dfe1e5; }
+  header { padding: 14px 20px; background: #2b2d30; border-bottom: 1px solid #393b40; }
+  h1 { margin: 0 0 6px 0; font-size: 16px; font-weight: 600; }
+  .meta { font-size: 12px; color: #9da1a8; display: flex; gap: 18px; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  th { background: #25272b; color: #cfd3da; padding: 6px 10px; text-align: left; border-bottom: 1px solid #393b40; font-weight: 600; }
+  td { vertical-align: top; border-bottom: 1px solid #2a2c31; padding: 0; }
+  td.ln { width: 52px; text-align: right; padding: 1px 8px; color: #6f737a; background: #232529; user-select: none; border-right: 1px solid #323438; }
+  td.code pre { margin: 0; padding: 1px 8px; white-space: pre-wrap; word-break: break-all; line-height: 1.5; direction: ltr; text-align: left; }
+  .chg-l, .del { background: rgba(239, 68, 68, 0.14); }
+  .chg-r, .add { background: rgba(16, 185, 129, 0.14); }
+  .moved { background: rgba(15, 159, 154, 0.16); }
+  .unimp { background: rgba(148, 163, 184, 0.08); color: #9da1a8; }
+  .empty { background: repeating-linear-gradient(-45deg, #222428, #222428 6px, #1e1f22 6px, #1e1f22 12px); }
+  mark.hl-l { background: rgba(239, 68, 68, 0.42); color: #fff; border-radius: 2px; }
+  mark.hl-r { background: rgba(16, 185, 129, 0.42); color: #fff; border-radius: 2px; }
+  .rc-summary { margin: 14px 20px; padding: 14px 16px; background: #25272b; border: 1px solid #393b40; border-radius: 8px; }
+  .rc-summary-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+  .rc-summary h2 { margin: 0; font-size: 14px; font-weight: 600; color: #f1f5f9; }
+  .rc-summary-pills { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+  .rc-pill { padding: 2px 9px; border-radius: 999px; font-weight: 600; }
+  .rc-pill-total { background: rgba(148, 163, 184, 0.16); color: #e2e8f0; }
+  .rc-pill.rc-open, .rc-badge.rc-open { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+  .rc-pill.rc-resolved, .rc-badge.rc-resolved { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+  .rc-summary-table { width: 100%; border-collapse: collapse; table-layout: auto; font-family: inherit; font-size: 12px; }
+  .rc-summary-table th { background: #1e1f22; color: #cbd5e1; padding: 6px 8px; border-bottom: 1px solid #393b40; text-align: left; }
+  .rc-summary-table td { padding: 6px 8px; border-bottom: 1px solid #313338; vertical-align: top; }
+  .rc-col-id, .rc-col-loc, .rc-col-st, .rc-col-time { white-space: nowrap; }
+  .rc-col-body { white-space: pre-wrap; word-break: break-word; }
+  .rc-jump { color: #60a5fa; text-decoration: none; }
+  .rc-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  tr.review-row td { background: #1a1c20; padding: 6px 14px; border-bottom: 1px solid #323438; }
+  .rc-thread { display: flex; flex-direction: column; gap: 6px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; }
+  .rc-card { background: #262930; border: 1px solid #3a3d45; border-inline-start: 3px solid #f59e0b; border-radius: 6px; padding: 8px 10px; }
+  .rc-card.rc-resolved { border-inline-start-color: #10b981; opacity: 0.9; }
+  .rc-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 11.5px; color: #9da1a8; margin-bottom: 4px; }
+  .rc-author { color: #f1f5f9; }
+  .rc-loc { padding: 1px 6px; border-radius: 4px; background: #1e2026; color: #cbd5e1; font-family: ui-monospace, Consolas, monospace; }
+  .rc-id { color: #7e8490; font-family: ui-monospace, Consolas, monospace; }
+  .rc-time { margin-inline-start: auto; color: #8c929d; }
+  .rc-card-body { font-size: 12.5px; line-height: 1.5; color: #e5e7eb; white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<header>
+  <h1>${escapeHtmlWeb(clbl.textHeading)} — ${escapeHtmlWeb(title)}</h1>
+  <div class="meta">
+    <span>${escapeHtmlWeb(clbl.same)}: ${stats.sameLines}</span>
+    <span>${escapeHtmlWeb(clbl.modified)}: ${stats.changedLines}</span>
+    <span>${escapeHtmlWeb(clbl.leftOnly)}: ${stats.leftOnlyLines}</span>
+    <span>${escapeHtmlWeb(clbl.rightOnly)}: ${stats.rightOnlyLines}</span>
+    <span>${escapeHtmlWeb(clbl.hunks)}: ${stats.totalHunks}</span>
+    ${reviewMetaHtml}
+  </div>
+</header>
+${reviewSummaryHtml}
+<table>
+  <thead>
+    <tr><th style="width:52px">#</th><th>${escapeHtmlWeb(leftTitle)}</th><th style="width:52px">#</th><th>${escapeHtmlWeb(rightTitle)}</th></tr>
+  </thead>
+  <tbody>
+${rowsParts.join('\n')}
+  </tbody>
+</table>
+</body>
+</html>`;
+}
+
+/**
+ * Generates a self-contained, print-friendly, XSS-safe single-column document redline HTML
+ * report with embedded inline review comment threads and a sign-off summary table.
+ */
+export function exportDocumentRedlineHtmlWithCommentsWeb(
+  leftTitle: string,
+  rightTitle: string,
+  diff: TextDiffResult,
+  comments: ReportReviewCommentWeb[],
+  locale?: string,
+): string {
+  const resolved = resolveReportLocaleWeb(locale);
+  const lbl = pickLocaleStrings(REDLINE_LABELS, resolved.code);
+  const clbl = pickLocaleStrings(REVIEW_COMMENT_LABELS, resolved.code);
+  const list = Array.isArray(comments) ? comments : [];
+  const rows = Array.isArray(diff?.rows) ? diff.rows : [];
+  const stats = diff?.stats ?? {
+    totalRows: rows.length,
+    sameLines: 0,
+    unimportantLines: 0,
+    changedLines: 0,
+    leftOnlyLines: 0,
+    rightOnlyLines: 0,
+    totalHunks: 0,
+  };
+  const cidx = list.length > 0 ? buildReviewCommentIndex(list) : null;
+  const attached = new Array<boolean>(list.length).fill(false);
 
   const bodyLines: string[] = [];
   for (let i = 0; i < rows.length; i++) {
@@ -4988,14 +6047,49 @@ export function exportDocumentRedlineHtmlWeb(
         `<div class="rl-line rl-mod"><span class="rl-bar"></span><span class="rl-ln">${lnLeft}</span><span class="rl-ln">${lnRight}</span><span class="rl-txt">${inlineHtml || '&nbsp;'}</span></div>`,
       );
     }
+
+    if (cidx) {
+      const matched = cidx.matching(r.leftLineNo, r.rightLineNo);
+      if (matched.length > 0) {
+        const cards = renderInlineCommentCardsWeb(matched, list, attached, clbl, 'rl-review-card');
+        bodyLines.push(
+          `<aside class="rl-review-thread" aria-label="${escapeHtmlWeb(clbl.heading)}">${cards}</aside>`,
+        );
+      }
+    }
   }
 
+  const reviewSummaryHtml = renderReviewSummarySectionWeb(list, attached, clbl, 'rl-review-summary');
   const hasChanges =
     stats.changedLines > 0 || stats.leftOnlyLines > 0 || stats.rightOnlyLines > 0;
   const contentHtml =
     bodyLines.length > 0
       ? bodyLines.join('\n')
       : `<p class="rl-empty">${escapeHtmlWeb(lbl.noDifferences)}</p>`;
+  const reviewStyles =
+    list.length > 0
+      ? `
+.rl-review-summary{padding:16px 24px;border-bottom:1px solid var(--border);background:var(--bg)}
+.rc-summary-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px}
+.rl-review-summary h2{margin:0;font-size:15px}
+.rc-summary-pills{display:flex;flex-wrap:wrap;gap:8px;font-size:12px}
+.rc-pill{padding:2px 9px;border-radius:999px;font-weight:600}
+.rc-pill-total{background:var(--border);color:var(--ink)}
+.rc-pill.rc-open,.rc-badge.rc-open{background:#fef3c7;color:#92400e}
+.rc-pill.rc-resolved,.rc-badge.rc-resolved{background:#d1fae5;color:#065f46}
+.rc-summary-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.rc-summary-table th,.rc-summary-table td{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+.rc-col-body{white-space:pre-wrap;word-break:break-word}
+.rc-jump{color:#2563eb;text-decoration:none;font-weight:600}
+.rc-badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600}
+.rl-review-thread{margin:4px 20px 8px 104px;display:flex;flex-direction:column;gap:6px}
+.rl-review-card{background:#fffbeb;border:1px solid #fde68a;border-inline-start:3px solid #d97706;border-radius:6px;padding:8px 12px;break-inside:avoid}
+.rl-review-card.rc-resolved{background:#f0fdf4;border-color:#bbf7d0;border-inline-start-color:#059669}
+.rc-card-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:11.5px;color:var(--muted);margin-bottom:4px}
+.rc-author{color:var(--ink)}
+.rc-time{margin-inline-start:auto}
+.rc-card-body{font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word}`
+      : '';
 
   return `<!DOCTYPE html>
 <html lang="${resolved.htmlLang}" dir="${resolved.htmlDir}">
@@ -5032,7 +6126,7 @@ body{margin:0;padding:24px;background:var(--bg);color:var(--ink);font-family:-ap
 .rl-txt{white-space:pre-wrap;word-break:break-word}
 del.rl-del{background:var(--del-bg);color:var(--del-ink);text-decoration:line-through;padding:0 2px;border-radius:2px}
 ins.rl-ins{background:var(--ins-bg);color:var(--ins-ink);text-decoration:underline;text-underline-offset:2px;padding:0 2px;border-radius:2px}
-.rl-empty{padding:24px;text-align:center;color:var(--muted)}
+.rl-empty{padding:24px;text-align:center;color:var(--muted)}${reviewStyles}
 @media print{body{background:#fff;color:#000;padding:0}.rl-wrap{border:none;max-width:none}.rl-head,.rl-legend{background:#fff}del.rl-del{background:#fee2e2;color:#991b1b}ins.rl-ins{background:#dcfce7;color:#166534}}
 </style>
 </head>
@@ -5053,6 +6147,7 @@ ins.rl-ins{background:var(--ins-bg);color:var(--ins-ink);text-decoration:underli
       <div class="rl-card"><div class="rl-card-val">${stats.totalHunks}</div><div class="rl-card-lbl">${escapeHtmlWeb(lbl.hunks)}</div></div>
     </div>
   </header>
+  ${reviewSummaryHtml}
   <div class="rl-legend">
     <span><del class="rl-del">${escapeHtmlWeb(lbl.legendRemoved)}</del></span>
     <span><ins class="rl-ins">${escapeHtmlWeb(lbl.legendAdded)}</ins></span>

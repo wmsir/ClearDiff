@@ -128,7 +128,11 @@ impl Write for BoundedVecWriter {
     }
 }
 
-fn decompress_xz_bounded<R: Read>(reader: R, limit: u64, label: &str) -> CoreResult<Vec<u8>> {
+pub(crate) fn decompress_xz_bounded<R: Read>(
+    reader: R,
+    limit: u64,
+    label: &str,
+) -> CoreResult<Vec<u8>> {
     let mut input = BufReader::with_capacity(64 * 1024, reader);
     let mut writer = BoundedVecWriter::new(limit);
     lzma_rs::xz_decompress(&mut input, &mut writer).map_err(|e| {
@@ -310,6 +314,7 @@ fn ensure_parent_dirs(
                     is_executable: None,
                     posix_mode: None,
                     symlink_target: None,
+                    win_attributes: None,
                 },
                 source_root: archive_path.to_path_buf(),
                 sha256: None,
@@ -700,6 +705,7 @@ fn scan_zip_from_reader<R: Read + Seek>(
                     is_executable: None,
                     posix_mode: None,
                     symlink_target: None,
+                    win_attributes: None,
                 },
                 source_root: archive_path.to_path_buf(),
                 sha256: None,
@@ -796,6 +802,7 @@ fn scan_tar_stream<R: Read>(
                     is_executable: None,
                     posix_mode: None,
                     symlink_target: None,
+                    win_attributes: None,
                 },
                 source_root: archive_path.to_path_buf(),
                 sha256,
@@ -877,6 +884,7 @@ fn scan_gzip_from_reader<R: Read>(
                 is_executable: None,
                 posix_mode: None,
                 symlink_target: None,
+                win_attributes: None,
             },
             source_root: archive_path.to_path_buf(),
             sha256: Some(sha256),
@@ -1029,6 +1037,7 @@ fn scan_sevenz_from_reader<R: Read + Seek>(
                         is_executable: None,
                         posix_mode: None,
                         symlink_target: None,
+                        win_attributes: None,
                     },
                     source_root: archive_path.to_path_buf(),
                     sha256,
@@ -2333,6 +2342,7 @@ fn scan_rar_from_reader<R: Read + Seek>(
                     is_executable: None,
                     posix_mode: None,
                     symlink_target: None,
+                    win_attributes: None,
                 },
                 source_root: archive_path.to_path_buf(),
                 sha256: None,

@@ -233,10 +233,153 @@ test('package.json manifest declares all expected commands, menus, and settings'
     'cleardiff.compareWithActiveEditor',
     'cleardiff.compareWithClipboard',
     'cleardiff.compareWithGitHead',
+    'cleardiff.mergeConflict3Way',
     'cleardiff.openSettings',
   ]) {
     assert.ok(commandIds.includes(requiredId), `Missing command: ${requiredId}`);
   }
+  assert.ok(manifest.activationEvents.includes('onCommand:cleardiff.mergeConflict3Way'));
   assert.ok(manifest.contributes.configuration.properties['cleardiff.executablePath']);
   assert.ok(manifest.contributes.configuration.properties['cleardiff.extraArgs']);
+});
+
+test('buildGitStageShowArgs validates stage numbers and repo confinement', () => {
+  const repoRoot = path.resolve(os.tmpdir(), 'conflict-repo');
+  const conflictedFile = path.join(repoRoot, 'src', 'merge.ts');
+
+  const s1 = launcher.buildGitStageShowArgs(repoRoot, conflictedFile, 1);
+  const s2 = launcher.buildGitStageShowArgs(repoRoot, conflictedFile, 2);
+  const s3 = launcher.buildGitStageShowArgs(repoRoot, conflictedFile, 3);
+  assert.deepEqual(s1.args, ['-C', repoRoot, 'show', ':1:src/merge.ts']);
+  assert.deepEqual(s2.args, ['-C', repoRoot, 'show', ':2:src/merge.ts']);
+  assert.deepEqual(s3.args, ['-C', repoRoot, 'show', ':3:src/merge.ts']);
+
+  assert.throws(
+    () => launcher.buildGitStageShowArgs(repoRoot, conflictedFile, 0),
+    /Invalid Git conflict stage/
+  );
+  assert.throws(
+    () => launcher.buildGitStageShowArgs(repoRoot, conflictedFile, 4),
+    /Invalid Git conflict stage/
+  );
+  assert.throws(
+    () => launcher.buildGitStageShowArgs(repoRoot, path.resolve(repoRoot, '..', 'escape.ts'), 2),
+    /outside the Git repository/
+  );
+});
+
+test('extractGitConflictStagesToTempFiles extracts :1: Base, :2: Ours, :3: Theirs and builds 4-arg 3-way merge argv', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cleardiff-merge3way-test-'));
+  const repoRoot = path.join(tempRoot, 'repo');
+  const targetFile = path.join(repoRoot, 'src', 'conflict.ts');
+  const calls = [];
+
+  try {
+    const extracted = await launcher.extractGitConflictStagesToTempFiles(targetFile, {
+      tempRoot: path.join(tempRoot, 'scratch'),
+      execFileFn: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (args.includes('--show-toplevel')) {
+          return { stdout: `${repoRoot}\n`, stderr: '' };
+        }
+        if (args.includes('ls-files')) {
+          return {
+            stdout: [
+              '100644 1111111111111111111111111111111111111111 1\tsrc/conflict.ts',
+              '100644 2222222222222222222222222222222222222222 2\tsrc/conflict.ts',
+              '100644 3333333333333333333333333333333333333333 3\tsrc/conflict.ts',
+            ].join('\n'),
+            stderr: '',
+          };
+        }
+        const spec = args[args.length - 1];
+        if (spec === ':1:src/conflict.ts') {
+          return { stdout: Buffer.from('base content\n', 'utf8'), stderr: '' };
+        }
+        if (spec === ':2:src/conflict.ts') {
+          return { stdout: Buffer.from('ours content\n', 'utf8'), stderr: '' };
+        }
+        if (spec === ':3:src/conflict.ts') {
+          return { stdout: Buffer.from('theirs content\n', 'utf8'), stderr: '' };
+        }
+        throw new Error(`unexpected git call: ${args.join(' ')}`);
+      },
+    });
+
+    assert.equal(calls.length, 5);
+    assert.ok(calls.every((c) => c.cmd === 'git'));
+    assert.deepEqual(extracted.stagesPresent, [1, 2, 3]);
+    assert.equal(extracted.outputPath, path.resolve(targetFile));
+    assert.equal(fs.readFileSync(extracted.basePath, 'utf8'), 'base content\n');
+    assert.equal(fs.readFileSync(extracted.oursPath, 'utf8'), 'ours content\n');
+    assert.equal(fs.readFileSync(extracted.theirsPath, 'utf8'), 'theirs content\n');
+    assert.ok(extracted.oursPath.endsWith('.ts'));
+
+    const mergeArgs = launcher.buildThreeWayMergeArgs(
+      extracted.oursPath,
+      extracted.theirsPath,
+      extracted.basePath,
+      extracted.outputPath
+    );
+    assert.deepEqual(mergeArgs, [
+      '--',
+      extracted.oursPath,
+      extracted.theirsPath,
+      extracted.basePath,
+      path.resolve(targetFile),
+    ]);
+
+    launcher.cleanupTempFiles(extracted.tempFiles);
+    for (const p of extracted.tempFiles) {
+      assert.equal(fs.existsSync(p), false);
+    }
+
+    // Add/add conflict (no :1: Base stage) succeeds cleanly with empty base temp file
+    const addAdd = await launcher.extractGitConflictStagesToTempFiles(targetFile, {
+      tempRoot: path.join(tempRoot, 'scratch'),
+      execFileFn: async (_cmd, args) => {
+        if (args.includes('--show-toplevel')) {
+          return { stdout: `${repoRoot}\n`, stderr: '' };
+        }
+        if (args.includes('ls-files')) {
+          return {
+            stdout: [
+              '100644 2222222222222222222222222222222222222222 2\tsrc/conflict.ts',
+              '100644 3333333333333333333333333333333333333333 3\tsrc/conflict.ts',
+            ].join('\n'),
+            stderr: '',
+          };
+        }
+        const spec = args[args.length - 1];
+        if (spec === ':2:src/conflict.ts') {
+          return { stdout: Buffer.from('ours added\n', 'utf8'), stderr: '' };
+        }
+        if (spec === ':3:src/conflict.ts') {
+          return { stdout: Buffer.from('theirs added\n', 'utf8'), stderr: '' };
+        }
+        throw new Error(`unexpected stage call: ${spec}`);
+      },
+    });
+    assert.deepEqual(addAdd.stagesPresent, [2, 3]);
+    assert.equal(fs.readFileSync(addAdd.basePath, 'utf8'), '');
+    assert.equal(fs.readFileSync(addAdd.oursPath, 'utf8'), 'ours added\n');
+    assert.equal(fs.readFileSync(addAdd.theirsPath, 'utf8'), 'theirs added\n');
+
+    // Non-conflicted file throws clear error
+    await assert.rejects(
+      () =>
+        launcher.extractGitConflictStagesToTempFiles(targetFile, {
+          tempRoot: path.join(tempRoot, 'scratch'),
+          execFileFn: async (_cmd, args) => {
+            if (args.includes('--show-toplevel')) {
+              return { stdout: `${repoRoot}\n`, stderr: '' };
+            }
+            return { stdout: '', stderr: '' };
+          },
+        }),
+      /no active Git merge conflict stages/i
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

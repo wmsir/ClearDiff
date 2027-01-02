@@ -41,6 +41,7 @@ import {
 import {
   activateLicense,
   clearRecents,
+  consumeDetachedSession,
   consumeHarmonyPendingOpenPayload,
   deleteRecent,
   deleteSession,
@@ -69,6 +70,7 @@ import {
   loadSessionStore,
   loadWebWorkspaces,
   onHarmonyFileChanged,
+  openDetachedSessionWindow,
   openExternalUrl,
   pickFile,
   readClipboardText,
@@ -355,6 +357,12 @@ const tabs = ref<WorkbenchTab[]>([
 const closedTabStack = ref<WorkbenchTab[]>([]);
 const tabCtxMenu = ref<{ x: number; y: number; tabId: string } | null>(null);
 const activeTabId = ref('home');
+const isDetachedWindow = ref(false);
+const detachingTabId = ref<string | null>(null);
+const splitWorkbenchActive = ref(false);
+const splitSecondaryTabId = ref<string | null>(null);
+const splitRatio = ref(50);
+let splitResizeCleanup: (() => void) | null = null;
 const statusText = ref('');
 const activeModal = ref<ActiveModal>(null);
 const feedbackOpen = ref(false);
@@ -471,6 +479,31 @@ async function revealMainWindowOnce() {
 }
 
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0]);
+const nonHomeTabs = computed(() => tabs.value.filter((tab) => tab.kind !== 'home'));
+const splitSecondaryTab = computed(() => {
+  if (!splitWorkbenchActive.value || !splitSecondaryTabId.value) return null;
+  const found = tabs.value.find((tab) => tab.id === splitSecondaryTabId.value && tab.kind !== 'home');
+  if (!found || found.id === activeTabId.value) return null;
+  return found;
+});
+const isSplitViewRendered = computed(
+  () =>
+    splitWorkbenchActive.value &&
+    activeTabId.value !== 'home' &&
+    splitSecondaryTab.value !== null,
+);
+const splitSecondaryOptions = computed(() =>
+  nonHomeTabs.value.filter((tab) => tab.id !== activeTabId.value),
+);
+const splitGridStyle = computed<Record<string, string> | undefined>(() => {
+  if (!isSplitViewRendered.value) return undefined;
+  const leftFr = Math.min(72, Math.max(28, splitRatio.value));
+  const rightFr = 100 - leftFr;
+  return {
+    '--wb-split-left': `${leftFr}fr`,
+    '--wb-split-right': `${rightFr}fr`,
+  };
+});
 const hasAnyDirtyTab = computed(() => tabs.value.some((tab) => Boolean(tab.dirty)));
 const tabsBarRef = ref<HTMLElement | null>(null);
 
@@ -519,6 +552,39 @@ watch(
     });
   },
   { immediate: true },
+);
+
+watch(
+  () => (isSplitViewRendered.value ? splitSecondaryTabId.value : null),
+  (secId) => {
+    if (secId && !hydratedTabIds.value.has(secId)) {
+      const next = new Set(hydratedTabIds.value);
+      next.add(secId);
+      hydratedTabIds.value = next;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => [tabs.value.map((tb) => tb.id).join(','), activeTabId.value, splitWorkbenchActive.value] as const,
+  () => {
+    if (!splitWorkbenchActive.value) return;
+    const eligible = nonHomeTabs.value;
+    if (eligible.length < 2) {
+      splitWorkbenchActive.value = false;
+      splitSecondaryTabId.value = null;
+      return;
+    }
+    if (activeTabId.value === 'home') return;
+    const currentSecValid =
+      splitSecondaryTabId.value !== null &&
+      splitSecondaryTabId.value !== activeTabId.value &&
+      eligible.some((tb) => tb.id === splitSecondaryTabId.value);
+    if (!currentSecValid) {
+      splitSecondaryTabId.value = eligible.find((tb) => tb.id !== activeTabId.value)?.id ?? null;
+    }
+  },
 );
 
 watch(
@@ -646,7 +712,7 @@ function applyPreferencesToDom(prefs: AppPreferences) {
 }
 
 function persistOpenTabs() {
-  if (!storeLoaded.value) return;
+  if (!storeLoaded.value || isDetachedWindow.value) return;
   try {
     if (store.value.preferences.restoreLastTabs === false) {
       localStorage.removeItem(LAST_TABS_STORAGE_KEY);
@@ -1078,6 +1144,241 @@ function closeTabsToRight(anchorId: string) {
 function closeAllTabs() {
   const ids = tabs.value.filter((t) => t.id !== 'home').map((t) => t.id);
   void closeTabBatch(ids);
+}
+
+function selectTab(tabId: string) {
+  if (splitWorkbenchActive.value && tabId !== 'home' && tabId === splitSecondaryTabId.value) {
+    const prevActive = activeTabId.value;
+    activeTabId.value = tabId;
+    if (prevActive !== 'home' && tabs.value.some((tb) => tb.id === prevActive)) {
+      splitSecondaryTabId.value = prevActive;
+    }
+    return;
+  }
+  activeTabId.value = tabId;
+}
+
+function toggleSplitWorkbench() {
+  if (splitWorkbenchActive.value) {
+    splitWorkbenchActive.value = false;
+    splitSecondaryTabId.value = null;
+    return;
+  }
+  const eligible = nonHomeTabs.value;
+  if (eligible.length < 2) {
+    notify(
+      tr('请至少打开 2 个对比标签页以开启分屏对照', 'Open at least 2 session tabs to enable Split Workbench'),
+      'info',
+    );
+    return;
+  }
+  if (activeTabId.value === 'home') {
+    activeTabId.value = eligible[0].id;
+    splitSecondaryTabId.value = eligible[1].id;
+  } else {
+    splitSecondaryTabId.value = eligible.find((tb) => tb.id !== activeTabId.value)?.id ?? null;
+  }
+  splitRatio.value = 50;
+  splitWorkbenchActive.value = true;
+}
+
+function openTabInSplitPane(tabId: string) {
+  const target = tabs.value.find((tb) => tb.id === tabId && tb.kind !== 'home');
+  if (!target) return;
+  const eligible = nonHomeTabs.value;
+  if (eligible.length < 2) {
+    notify(
+      tr('请至少打开 2 个对比标签页以开启分屏对照', 'Open at least 2 session tabs to enable Split Workbench'),
+      'info',
+    );
+    return;
+  }
+  if (activeTabId.value === 'home' || activeTabId.value === target.id) {
+    const primary = eligible.find((tb) => tb.id !== target.id);
+    if (!primary) return;
+    activeTabId.value = primary.id;
+  }
+  splitSecondaryTabId.value = target.id;
+  splitWorkbenchActive.value = true;
+}
+
+function handleSelectSplitSecondary(nextTabId: string) {
+  if (!nextTabId || nextTabId === 'home') return;
+  if (nextTabId === activeTabId.value) {
+    swapSplitPanes();
+    return;
+  }
+  if (tabs.value.some((tb) => tb.id === nextTabId && tb.kind !== 'home')) {
+    splitSecondaryTabId.value = nextTabId;
+  }
+}
+
+function swapSplitPanes() {
+  if (!isSplitViewRendered.value || !splitSecondaryTabId.value) return;
+  const prevPrimary = activeTabId.value;
+  const prevSecondary = splitSecondaryTabId.value;
+  activeTabId.value = prevSecondary;
+  splitSecondaryTabId.value = prevPrimary;
+}
+
+function closeSplitWorkbench() {
+  splitWorkbenchActive.value = false;
+  splitSecondaryTabId.value = null;
+}
+
+function startSplitResize(ev: PointerEvent) {
+  if (!isSplitViewRendered.value) return;
+  const mainEl = (ev.currentTarget as HTMLElement | null)?.parentElement;
+  if (!mainEl) return;
+  const rect = mainEl.getBoundingClientRect();
+  if (rect.width < 960) return;
+  ev.preventDefault();
+  if (splitResizeCleanup) {
+    splitResizeCleanup();
+    splitResizeCleanup = null;
+  }
+  const onMove = (moveEv: PointerEvent) => {
+    const pct = ((moveEv.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+    splitRatio.value = Math.round(Math.min(72, Math.max(28, pct)) * 10) / 10;
+  };
+  const cleanup = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', cleanup);
+    window.removeEventListener('pointercancel', cleanup);
+    document.body.style.cursor = '';
+    splitResizeCleanup = null;
+  };
+  splitResizeCleanup = cleanup;
+  document.body.style.cursor = 'col-resize';
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', cleanup);
+  window.addEventListener('pointercancel', cleanup);
+}
+
+const MAX_DETACHED_INLINE_CHARS = 24 * 1024;
+
+interface DetachedSessionSnapshot {
+  kind: SessionKind;
+  title: string;
+  leftPath: string;
+  rightPath: string;
+  basePath?: string | null;
+  outputPath?: string | null;
+  initialLeftText?: string;
+  initialBaseText?: string;
+  initialRightText?: string;
+  initialLeftLabel?: string;
+  initialRightLabel?: string;
+}
+
+async function detachTabToWindow(id: string) {
+  if (id === 'home' || isHarmony.value || detachingTabId.value) return;
+  const tab = tabs.value.find((x) => x.id === id);
+  if (!tab || tab.kind === 'home') return;
+
+  if (tab.dirty) {
+    const ok = await appConfirm(
+      tr(
+        '当前标签页有未保存修改。分离到独立窗口仅传递文件路径，未保存内容不会同步到新窗口，是否继续分离？',
+        'This tab has unsaved changes. Detaching passes file paths only and will not transfer unsaved edits. Detach anyway?',
+      ),
+      {
+        title: tr('分离到独立窗口', 'Detach to Window'),
+        confirmText: tr('继续分离', 'Detach Anyway'),
+        danger: true,
+      },
+    );
+    if (!ok) return;
+  }
+
+  const snapshot: DetachedSessionSnapshot = {
+    kind: tab.kind,
+    title: tab.title,
+    leftPath: tab.leftPath,
+    rightPath: tab.rightPath,
+    basePath: tab.basePath ?? null,
+    outputPath: tab.outputPath ?? null,
+  };
+  if (!tab.leftPath.trim() && !tab.rightPath.trim()) {
+    const totalInline =
+      (tab.initialLeftText?.length ?? 0) +
+      (tab.initialBaseText?.length ?? 0) +
+      (tab.initialRightText?.length ?? 0);
+    if (totalInline > 0 && totalInline <= MAX_DETACHED_INLINE_CHARS) {
+      if (tab.initialLeftText !== undefined) snapshot.initialLeftText = tab.initialLeftText;
+      if (tab.initialBaseText !== undefined) snapshot.initialBaseText = tab.initialBaseText;
+      if (tab.initialRightText !== undefined) snapshot.initialRightText = tab.initialRightText;
+      if (tab.initialLeftLabel) snapshot.initialLeftLabel = tab.initialLeftLabel;
+      if (tab.initialRightLabel) snapshot.initialRightLabel = tab.initialRightLabel;
+    }
+  }
+
+  detachingTabId.value = id;
+  try {
+    const sessionJson = JSON.stringify(snapshot);
+    await openDetachedSessionWindow(sessionJson, tab.title);
+    if (isUnmounted) return;
+
+    const latestIdx = tabs.value.findIndex((x) => x.id === id);
+    if (latestIdx > 0 && tabs.value.length > 1) {
+      const removed = tabs.value[latestIdx];
+      if (removed?.dirty) {
+        discardDraftForSession(
+          removed.kind,
+          removed.leftPath,
+          removed.rightPath,
+          removed.basePath ?? '',
+          removed.outputPath ?? '',
+        );
+      }
+      tabs.value.splice(latestIdx, 1);
+      if (activeTabId.value === id) {
+        const fallback =
+          tabs.value[Math.min(latestIdx, tabs.value.length - 1)] ??
+          tabs.value[Math.max(0, latestIdx - 1)];
+        activeTabId.value = fallback?.id ?? 'home';
+      }
+      if (splitSecondaryTabId.value === id) {
+        const alt = tabs.value.find((x) => x.kind !== 'home' && x.id !== activeTabId.value);
+        splitSecondaryTabId.value = alt?.id ?? null;
+        if (!alt) splitWorkbenchActive.value = false;
+      }
+    }
+    notify(`${tr('已分离到独立窗口', 'Detached to independent window')}: ${tab.title}`, 'success');
+  } catch (err) {
+    if (!isUnmounted) notify(formatUserError(err), 'error');
+  } finally {
+    detachingTabId.value = null;
+  }
+}
+
+function openDetachedSessionPayload(payloadJson: string): boolean {
+  try {
+    const parsed = JSON.parse(payloadJson) as Partial<DetachedSessionSnapshot> | null;
+    if (!parsed || typeof parsed !== 'object') return false;
+    const kind = typeof parsed.kind === 'string' ? (parsed.kind as SessionKind) : null;
+    if (!kind || !VALID_IMPORT_SESSION_KINDS.has(kind)) return false;
+    if (isMacAppStore.value && kind === 'gitCompare') return false;
+    const leftPath = typeof parsed.leftPath === 'string' ? parsed.leftPath : '';
+    const rightPath = typeof parsed.rightPath === 'string' ? parsed.rightPath : '';
+    const title =
+      typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : undefined;
+    const basePath =
+      typeof parsed.basePath === 'string' && parsed.basePath ? parsed.basePath : undefined;
+    const outputPath =
+      typeof parsed.outputPath === 'string' && parsed.outputPath ? parsed.outputPath : undefined;
+    openTab(kind, leftPath, rightPath, title, basePath, outputPath, {
+      skipRecent: true,
+      initialLeftText: typeof parsed.initialLeftText === 'string' ? parsed.initialLeftText : undefined,
+      initialBaseText: typeof parsed.initialBaseText === 'string' ? parsed.initialBaseText : undefined,
+      initialRightText: typeof parsed.initialRightText === 'string' ? parsed.initialRightText : undefined,
+      initialLeftLabel: typeof parsed.initialLeftLabel === 'string' ? parsed.initialLeftLabel : undefined,
+      initialRightLabel: typeof parsed.initialRightLabel === 'string' ? parsed.initialRightLabel : undefined,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function updateTabPaths(tab: WorkbenchTab, left: string, right: string, base?: string, output?: string) {
@@ -3032,6 +3333,33 @@ onMounted(async () => {
     const shellStatus = await getShellIntegrationStatus().catch(() => null);
     if (isUnmounted) return;
     shellMenuStatus.value = shellStatus;
+    const rawHash = typeof window !== 'undefined' ? window.location.hash || '' : '';
+    if (rawHash.startsWith('#detached=')) {
+      isDetachedWindow.value = true;
+      const rawToken = rawHash.slice('#detached='.length).split('&')[0] || '';
+      let token = rawToken;
+      try {
+        token = decodeURIComponent(rawToken).trim();
+      } catch {
+        token = rawToken.trim();
+      }
+      try {
+        const cleanUrl = `${window.location.pathname}${window.location.search}`;
+        window.history.replaceState(null, '', cleanUrl);
+      } catch {
+        window.location.hash = '';
+      }
+      if (token) {
+        try {
+          const payloadJson = await consumeDetachedSession(token);
+          if (payloadJson && !isUnmounted) {
+            openDetachedSessionPayload(payloadJson);
+          }
+        } catch (err) {
+          if (!isUnmounted) notify(formatUserError(err), 'error');
+        }
+      }
+    }
     const cli = await getCliLaunchArgs();
     if (isUnmounted) return;
     if (cli) {
@@ -3109,7 +3437,7 @@ onMounted(async () => {
     if (!isTauriRuntime() && (!store.value.workspaces || store.value.workspaces.length === 0)) {
       store.value = { ...store.value, workspaces: loadWebWorkspaces() };
     }
-    if (!isUnmounted) {
+    if (!isUnmounted && !isDetachedWindow.value) {
       restorePersistedTabsIfEnabled();
     }
     if (
@@ -3240,6 +3568,10 @@ async function toggleShellMenuIntegration() {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  if (splitResizeCleanup) {
+    splitResizeCleanup();
+    splitResizeCleanup = null;
+  }
   if (floatingHeartbeatTimer !== null) {
     window.clearInterval(floatingHeartbeatTimer);
     floatingHeartbeatTimer = null;
@@ -3634,7 +3966,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Multi-Session Tab Bar (supports drag-and-drop reordering) -->
+    <!-- Multi-Session Tab Bar (supports drag-and-drop reordering, tear-off windows & split workbench) -->
     <nav ref="tabsBarRef" class="wb-tabs-bar" @wheel="onTabsBarWheel">
       <div
         v-for="tab in tabs"
@@ -3643,12 +3975,13 @@ onBeforeUnmount(() => {
         :draggable="tab.id !== 'home'"
         :class="{
           active: tab.id === activeTabId,
+          'split-secondary': isSplitViewRendered && tab.id === splitSecondaryTabId,
           dirty: Boolean(tab.dirty),
           dragging: draggingTabId === tab.id,
           'drag-over': dragOverTabId === tab.id,
         }"
         :title="tab.dirty ? `${tab.title} (${t('unsavedChanges')})` : (tab.id === 'home' ? t('home') : tab.title)"
-        @click="activeTabId = tab.id"
+        @click="selectTab(tab.id)"
         @auxclick.middle.prevent="tab.id !== 'home' && closeTab(tab.id)"
         @contextmenu="openTabContextMenu(tab, $event)"
         @dragstart="onTabDragStart(tab, $event)"
@@ -3660,12 +3993,32 @@ onBeforeUnmount(() => {
         <Icon :name="sessionIconName(tab.kind)" :size="13" />
         <span class="wb-tab-title">{{ tab.id === 'home' ? t('home') : tab.title }}</span>
         <span
+          v-if="isSplitViewRendered && tab.id === splitSecondaryTabId"
+          class="wb-tab-split-tag"
+          :title="tr('当前在副窗格 B 中对照显示', 'Displayed in Split Pane B')"
+        >
+          B
+        </span>
+        <span
           v-if="tab.dirty"
           class="wb-tab-dirty-dot"
           :title="t('unsavedChanges')"
         />
         <button
+          v-if="tab.id !== 'home' && !isHarmony"
+          type="button"
+          class="wb-tab-detach"
+          :data-testid="tab.id === activeTabId ? 'btn-detach-tab' : undefined"
+          :disabled="detachingTabId === tab.id"
+          :title="tr('分离到独立窗口', 'Detach to Window')"
+          :aria-label="tr('分离到独立窗口', 'Detach to Window')"
+          @click.stop="detachTabToWindow(tab.id)"
+        >
+          <Icon name="externalLink" :size="11" />
+        </button>
+        <button
           v-if="tab.id !== 'home'"
+          type="button"
           class="wb-tab-close"
           :title="t('close')"
           :aria-label="t('close')"
@@ -3675,6 +4028,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <button
+        type="button"
         class="btn ghost sm"
         style="margin-bottom: 3px"
         :title="t('topbarNewTabTitle')"
@@ -3684,7 +4038,22 @@ onBeforeUnmount(() => {
         <Icon name="plus" :size="13" />
       </button>
       <button
+        v-if="nonHomeTabs.length >= 2 || splitWorkbenchActive"
+        type="button"
+        class="btn ghost sm wb-split-toggle-btn"
+        :class="{ active: isSplitViewRendered }"
+        data-testid="btn-toggle-split-workbench"
+        :aria-pressed="isSplitViewRendered"
+        style="margin-bottom: 3px"
+        :title="tr('分屏双会话对照', 'Split Workbench')"
+        @click="toggleSplitWorkbench"
+      >
+        <Icon name="textCompare" :size="12" />
+        <span>{{ tr('分屏双会话对照', 'Split Workbench') }}</span>
+      </button>
+      <button
         v-if="tabs.length > 1"
+        type="button"
         class="btn ghost sm"
         style="margin-bottom: 3px"
         :title="t('saveWorkspaceTitle')"
@@ -3702,6 +4071,7 @@ onBeforeUnmount(() => {
       @click.stop
     >
       <button
+        type="button"
         class="wb-tab-ctx-item"
         :disabled="tabCtxMenu.tabId === 'home'"
         @click="duplicateTab(tabCtxMenu.tabId); tabCtxMenu = null"
@@ -3709,6 +4079,26 @@ onBeforeUnmount(() => {
         <span>{{ t('tabCtxDuplicate') }}</span>
       </button>
       <button
+        v-if="!isHarmony"
+        type="button"
+        class="wb-tab-ctx-item"
+        data-testid="ctx-detach-tab"
+        :disabled="tabCtxMenu.tabId === 'home' || detachingTabId === tabCtxMenu.tabId"
+        @click="detachTabToWindow(tabCtxMenu.tabId); tabCtxMenu = null"
+      >
+        <span>{{ tr('分离到独立窗口', 'Detach to Window') }}</span>
+      </button>
+      <button
+        v-if="nonHomeTabs.length >= 2"
+        type="button"
+        class="wb-tab-ctx-item"
+        :disabled="tabCtxMenu.tabId === 'home'"
+        @click="openTabInSplitPane(tabCtxMenu.tabId); tabCtxMenu = null"
+      >
+        <span>{{ tr('在副窗格分屏对照', 'Open in Split Pane') }}</span>
+      </button>
+      <button
+        type="button"
         class="wb-tab-ctx-item"
         :disabled="closedTabStack.length === 0"
         @click="reopenLastClosedTab(); tabCtxMenu = null"
@@ -3718,6 +4108,7 @@ onBeforeUnmount(() => {
       </button>
       <div class="wb-tab-ctx-sep" />
       <button
+        type="button"
         class="wb-tab-ctx-item"
         :disabled="tabCtxMenu.tabId === 'home'"
         @click="closeTab(tabCtxMenu.tabId); tabCtxMenu = null"
@@ -3726,6 +4117,7 @@ onBeforeUnmount(() => {
         <span class="wb-tab-ctx-kbd">Ctrl+W</span>
       </button>
       <button
+        type="button"
         class="wb-tab-ctx-item"
         :disabled="tabs.filter((x) => x.id !== 'home' && x.id !== tabCtxMenu?.tabId).length === 0"
         @click="closeOtherTabs(tabCtxMenu.tabId); tabCtxMenu = null"
@@ -3733,6 +4125,7 @@ onBeforeUnmount(() => {
         <span>{{ t('tabCtxCloseOthers') }}</span>
       </button>
       <button
+        type="button"
         class="wb-tab-ctx-item"
         :disabled="tabs.findIndex((x) => x.id === tabCtxMenu?.tabId) >= tabs.length - 1"
         @click="closeTabsToRight(tabCtxMenu.tabId); tabCtxMenu = null"
@@ -3740,6 +4133,7 @@ onBeforeUnmount(() => {
         <span>{{ t('tabCtxCloseRight') }}</span>
       </button>
       <button
+        type="button"
         class="wb-tab-ctx-item danger"
         :disabled="tabs.length <= 1"
         @click="closeAllTabs(); tabCtxMenu = null"
@@ -3748,13 +4142,80 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <!-- Dual-Session Split Workbench Control Bar -->
+    <div
+      v-if="isSplitViewRendered"
+      class="wb-split-bar"
+      data-testid="split-workbench-bar"
+    >
+      <div class="wb-split-bar-pane">
+        <span class="wb-split-badge primary">{{ tr('主窗格 A', 'Pane A') }}</span>
+        <span class="wb-split-tab-name" :title="activeTab.title">{{ activeTab.title }}</span>
+      </div>
+      <div class="wb-split-bar-controls">
+        <span class="wb-split-badge secondary">{{ tr('副窗格 B', 'Pane B') }}</span>
+        <select
+          class="select wb-split-select"
+          data-testid="select-split-secondary-tab"
+          :aria-label="tr('选择副窗格会话', 'Select secondary pane session')"
+          :value="splitSecondaryTabId ?? ''"
+          @change="handleSelectSplitSecondary(($event.target as HTMLSelectElement).value)"
+        >
+          <option
+            v-for="item in splitSecondaryOptions"
+            :key="item.id"
+            :value="item.id"
+          >
+            {{ item.title }}
+          </option>
+        </select>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="btn-split-swap"
+          :title="tr('互换左右分屏会话', 'Swap split panes')"
+          @click="swapSplitPanes"
+        >
+          <Icon name="swap" :size="12" />
+          <span>{{ tr('互换', 'Swap') }}</span>
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="btn-split-close"
+          :title="tr('关闭分屏对照', 'Close split workbench')"
+          :aria-label="tr('关闭分屏对照', 'Close split workbench')"
+          @click="closeSplitWorkbench"
+        >
+          <Icon name="close" :size="12" />
+        </button>
+      </div>
+    </div>
+
     <!-- Active Workspace Stage (lazy-hydrated per tab + keep-alive via v-show once activated!) -->
-    <main class="wb-main">
+    <main
+      class="wb-main"
+      :class="{ 'is-split-workbench': isSplitViewRendered }"
+      :style="splitGridStyle"
+    >
       <template v-for="tab in tabs" :key="tab.id">
         <div
           v-if="hydratedTabIds.has(tab.id)"
-          v-show="tab.id === activeTabId"
-          style="height: 100%; display: flex; flex-direction: column; min-height: 0"
+          v-show="tab.id === activeTabId || (isSplitViewRendered && tab.id === splitSecondaryTabId)"
+          class="wb-stage-pane"
+          :class="{
+            'wb-pane-primary': isSplitViewRendered && tab.id === activeTabId,
+            'wb-pane-secondary': isSplitViewRendered && tab.id === splitSecondaryTabId,
+          }"
+          :data-testid="
+            isSplitViewRendered
+              ? tab.id === activeTabId
+                ? 'split-pane-primary'
+                : tab.id === splitSecondaryTabId
+                  ? 'split-pane-secondary'
+                  : undefined
+              : undefined
+          "
         >
           <HomeView
             v-if="tab.kind === 'home'"
@@ -3961,7 +4422,7 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'pictureCompare'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
-            :active="tab.id === activeTabId"
+            :active="tab.id === activeTabId || (isSplitViewRendered && tab.id === splitSecondaryTabId)"
             :refresh-nonce="tab.refreshNonce"
             :refresh-paths="tab.refreshPaths"
             :default-options="getViewDefaults('pictureCompare')"
@@ -3991,6 +4452,16 @@ onBeforeUnmount(() => {
           />
         </div>
       </template>
+      <div
+        v-if="isSplitViewRendered"
+        class="wb-split-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        :aria-label="tr('拖动调整分屏比例', 'Drag to resize split panes')"
+        :title="tr('拖动调整分屏比例（双击恢复 50/50）', 'Drag to resize split panes (double-click to reset 50/50)')"
+        @pointerdown="startSplitResize"
+        @dblclick="splitRatio = 50"
+      />
     </main>
 
     <!-- Bottom Precision Status Bar -->
@@ -4147,3 +4618,173 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.wb-tab-detach {
+  width: 16px;
+  height: 16px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.wb-tab.active .wb-tab-detach,
+.wb-tab:hover .wb-tab-detach,
+.wb-tab:focus-within .wb-tab-detach {
+  opacity: 0.85;
+}
+.wb-tab-detach:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.wb-tab-detach:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.wb-tab.split-secondary {
+  border-color: color-mix(in srgb, var(--diff-green) 48%, var(--border));
+  box-shadow: inset 0 2px 0 var(--diff-green);
+}
+.wb-tab-split-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.wb-split-toggle-btn {
+  flex-shrink: 0;
+}
+.wb-split-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wb-split-bar-pane,
+.wb-split-bar-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.wb-split-bar-pane {
+  flex: 1 1 200px;
+}
+.wb-split-bar-controls {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+}
+.wb-split-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-split-badge.primary {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.wb-split-badge.secondary {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.wb-split-tab-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-split-select {
+  height: 23px;
+  max-width: 240px;
+  min-width: 120px;
+  font-size: 11.5px;
+  padding: 0 8px;
+}
+.wb-stage-pane {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.wb-main.is-split-workbench {
+  display: grid;
+  grid-template-columns: minmax(320px, var(--wb-split-left, 50fr)) 5px minmax(320px, var(--wb-split-right, 50fr));
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+.wb-pane-primary {
+  grid-column: 1;
+  grid-row: 1;
+}
+.wb-pane-secondary {
+  grid-column: 3;
+  grid-row: 1;
+}
+.wb-split-resizer {
+  grid-column: 2;
+  grid-row: 1;
+  cursor: col-resize;
+  background: var(--border);
+  position: relative;
+  transition: background 0.12s ease;
+}
+.wb-split-resizer:hover {
+  background: var(--accent);
+}
+@media (max-width: 959px) {
+  .wb-main.is-split-workbench {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) 2px minmax(0, 1fr);
+  }
+  .wb-pane-primary {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .wb-split-resizer {
+    grid-column: 1;
+    grid-row: 2;
+    cursor: default;
+    pointer-events: none;
+  }
+  .wb-pane-secondary {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .wb-split-select {
+    max-width: 180px;
+  }
+}
+</style>
