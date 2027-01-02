@@ -814,7 +814,7 @@ fn scan_tar_stream<R: Read>(
     Ok(map)
 }
 
-fn gzip_inner_name(archive_path: &Path, header_name: Option<&[u8]>) -> String {
+pub(crate) fn gzip_inner_name(archive_path: &Path, header_name: Option<&[u8]>) -> String {
     if let Some(raw) = header_name {
         let decoded = String::from_utf8_lossy(raw);
         let cleaned = decoded.replace('\\', "/");

@@ -1,5 +1,252 @@
 use std::collections::{BTreeMap, HashSet};
 
+use regex::{Captures, RegexBuilder};
+use serde::{Deserialize, Serialize};
+
+const MAX_REPLACE_QUERY_LEN: usize = 4_096;
+const REPLACE_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+const MAX_REPLACE_PREVIEW_SAMPLES: usize = 20;
+
+/// Output of [`replace_text_with_captures`], containing the transformed text, total replacement
+/// match count, and up to 20 `(line_no, before, after)` preview samples (1-based line numbers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegexReplaceResult {
+    pub text: String,
+    pub replacement_count: usize,
+    pub preview_samples: Vec<(usize, String, String)>,
+}
+
+fn expand_capture_replacement(caps: &Captures<'_>, template: &str, out: &mut String) {
+    let bytes = template.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'$' {
+            if let Some(ch) = template[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if i + 1 >= len {
+            out.push('$');
+            break;
+        }
+
+        let next = bytes[i + 1];
+        if next == b'$' {
+            out.push('$');
+            i += 2;
+        } else if next == b'&' || next == b'0' {
+            if let Some(m) = caps.get(0) {
+                out.push_str(m.as_str());
+            }
+            i += 2;
+        } else if next.is_ascii_digit() {
+            let d1 = (next - b'0') as usize;
+            if i + 2 < len && bytes[i + 2].is_ascii_digit() {
+                let d2 = (bytes[i + 2] - b'0') as usize;
+                let two_digit = d1 * 10 + d2;
+                if two_digit < caps.len() {
+                    if let Some(m) = caps.get(two_digit) {
+                        out.push_str(m.as_str());
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+            if let Some(m) = caps.get(d1) {
+                out.push_str(m.as_str());
+            }
+            i += 2;
+        } else if next == b'{' {
+            if let Some(rel_close) = template[i + 2..].find('}') {
+                let inner = &template[i + 2..i + 2 + rel_close];
+                if !inner.is_empty() {
+                    if inner.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(idx) = inner.parse::<usize>() {
+                            if let Some(m) = caps.get(idx) {
+                                out.push_str(m.as_str());
+                            }
+                        }
+                    } else if let Some(m) = caps.name(inner) {
+                        out.push_str(m.as_str());
+                    }
+                    i = i + 2 + rel_close + 1;
+                    continue;
+                }
+            }
+            out.push('$');
+            i += 1;
+        } else {
+            out.push('$');
+            i += 1;
+        }
+    }
+}
+
+fn line_start_offset(text: &str, pos: usize) -> usize {
+    match text[..pos].rfind('\n') {
+        Some(idx) => idx + 1,
+        None => 0,
+    }
+}
+
+fn line_end_offset(text: &str, pos: usize) -> usize {
+    let rel = text[pos..]
+        .find('\n')
+        .map(|i| pos + i)
+        .unwrap_or(text.len());
+    if rel > pos && text.as_bytes()[rel - 1] == b'\r' {
+        rel - 1
+    } else {
+        rel
+    }
+}
+
+/// Replaces occurrences of `query` in `text` with `replacement`, supporting standard regex
+/// capture-group expansion (`$1`..`$9`, `$0`/`$&`, `${1}`/`${name}`, `$$`) when `is_regex`
+/// is `true`, ReDoS-bounded pattern compilation, whole-word and multiline matching, and up to
+/// 20 `(line_no, before, after)` preview samples.
+pub fn replace_text_with_captures(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    is_regex: bool,
+    whole_word: bool,
+    multiline: bool,
+) -> Result<RegexReplaceResult, String> {
+    if query.is_empty() {
+        return Err("Search pattern cannot be empty".into());
+    }
+    if query.len() > MAX_REPLACE_QUERY_LEN {
+        return Err(format!(
+            "Search pattern exceeds maximum length ({MAX_REPLACE_QUERY_LEN} bytes)"
+        ));
+    }
+
+    let base_pattern = if is_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let final_pattern = if whole_word {
+        format!(r"\b(?:{base_pattern})\b")
+    } else {
+        base_pattern
+    };
+
+    let re = RegexBuilder::new(&final_pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(multiline)
+        .crlf(multiline)
+        .size_limit(REPLACE_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REPLACE_REGEX_SIZE_LIMIT)
+        .nest_limit(64)
+        .build()
+        .map_err(|e| format!("Invalid search pattern: {e}"))?;
+
+    if !re.is_match(text) {
+        return Ok(RegexReplaceResult {
+            text: text.to_string(),
+            replacement_count: 0,
+            preview_samples: Vec::new(),
+        });
+    }
+
+    struct PreviewWindow {
+        line_no: usize,
+        in_start: usize,
+        in_end: usize,
+        out_start: usize,
+    }
+
+    let mut output = String::with_capacity(text.len());
+    let mut preview_samples: Vec<(usize, String, String)> = Vec::new();
+    let mut replacement_count = 0usize;
+    let mut last_end = 0usize;
+    let mut line_cursor = 0usize;
+    let mut current_line_no = 1usize;
+    let mut open_window: Option<PreviewWindow> = None;
+
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let start = m.start();
+        let end = m.end();
+        replacement_count += 1;
+
+        if open_window.as_ref().is_some_and(|win| start > win.in_end) {
+            if let Some(win) = open_window.take() {
+                output.push_str(&text[last_end..win.in_end]);
+                last_end = win.in_end;
+                preview_samples.push((
+                    win.line_no,
+                    text[win.in_start..win.in_end].to_string(),
+                    output[win.out_start..output.len()].to_string(),
+                ));
+            }
+        }
+
+        if let Some(win) = open_window.as_mut() {
+            let match_line_end = line_end_offset(text, end);
+            if match_line_end > win.in_end {
+                win.in_end = match_line_end;
+            }
+        } else if preview_samples.len() < MAX_REPLACE_PREVIEW_SAMPLES {
+            let ls = line_start_offset(text, start).max(last_end);
+            let le = line_end_offset(text, end);
+            output.push_str(&text[last_end..ls]);
+            last_end = ls;
+            if ls > line_cursor {
+                current_line_no += text[line_cursor..ls]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                line_cursor = ls;
+            }
+            open_window = Some(PreviewWindow {
+                line_no: current_line_no,
+                in_start: ls,
+                in_end: le,
+                out_start: output.len(),
+            });
+        }
+
+        output.push_str(&text[last_end..start]);
+        if is_regex {
+            expand_capture_replacement(&caps, replacement, &mut output);
+        } else {
+            output.push_str(replacement);
+        }
+        last_end = end;
+    }
+
+    if let Some(win) = open_window.take() {
+        output.push_str(&text[last_end..win.in_end]);
+        last_end = win.in_end;
+        preview_samples.push((
+            win.line_no,
+            text[win.in_start..win.in_end].to_string(),
+            output[win.out_start..output.len()].to_string(),
+        ));
+    }
+    output.push_str(&text[last_end..]);
+
+    Ok(RegexReplaceResult {
+        text: output,
+        replacement_count,
+        preview_samples,
+    })
+}
+
 /// Formats or normalizes structured/plain text for cleaner semantic diffing.
 ///
 /// Supported `kind` values:
@@ -1464,5 +1711,144 @@ mod tests {
             format_structured_text("b\nA\na\nB\n", "lines-dedupe-ci", true).unwrap(),
             "A\nB\n"
         );
+    }
+
+    #[test]
+    fn replace_text_with_captures_expands_numbered_whole_match_escaped_dollar_and_named() {
+        let input = "user: alice_01 (admin)\nuser: bob_02 (editor)\nother line";
+        let res = replace_text_with_captures(
+            input,
+            r"user: (\w+) \((\w+)\)",
+            r"[$2] $1 -> $& / $0 (cost: $$5)",
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("capture replace should succeed");
+
+        assert_eq!(res.replacement_count, 2);
+        assert_eq!(
+            res.text,
+            "[admin] alice_01 -> user: alice_01 (admin) / user: alice_01 (admin) (cost: $5)\n\
+             [editor] bob_02 -> user: bob_02 (editor) / user: bob_02 (editor) (cost: $5)\n\
+             other line"
+        );
+        assert_eq!(res.preview_samples.len(), 2);
+        assert_eq!(res.preview_samples[0].0, 1);
+        assert_eq!(res.preview_samples[0].1, "user: alice_01 (admin)");
+        assert_eq!(
+            res.preview_samples[0].2,
+            "[admin] alice_01 -> user: alice_01 (admin) / user: alice_01 (admin) (cost: $5)"
+        );
+        assert_eq!(res.preview_samples[1].0, 2);
+
+        // Adjacent text after `$1` without braces (`$1_suffix`) and named `${group}`
+        let named = replace_text_with_captures(
+            "v1=42",
+            r"(?P<k>\w+)=(\d+)",
+            "${k}_next=$20",
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("named capture replace");
+        assert_eq!(named.text, "v1_next=420");
+        assert_eq!(named.replacement_count, 1);
+    }
+
+    #[test]
+    fn replace_text_with_captures_supports_literal_whole_word_case_multiline_and_preview_cap() {
+        // Literal mode must NOT expand `$1` or `$&`
+        let lit = replace_text_with_captures(
+            "cost is PRICE and PRICE_TAG",
+            "PRICE",
+            "$100 ($&)",
+            true,
+            false,
+            true,
+            false,
+        )
+        .expect("literal whole-word replace");
+        assert_eq!(lit.replacement_count, 1);
+        assert_eq!(lit.text, "cost is $100 ($&) and PRICE_TAG");
+        assert_eq!(
+            lit.preview_samples,
+            vec![(
+                1,
+                "cost is PRICE and PRICE_TAG".to_string(),
+                "cost is $100 ($&) and PRICE_TAG".to_string()
+            )]
+        );
+
+        // Case-insensitive + multiline anchors + CRLF preservation
+        let ml = replace_text_with_captures(
+            "Foo=1\r\nbar=2\r\nFOO=3\r\n",
+            r"^foo=(\d+)$",
+            "bar=$1",
+            false,
+            true,
+            false,
+            true,
+        )
+        .expect("multiline replace");
+        assert_eq!(ml.replacement_count, 2);
+        assert_eq!(ml.text, "bar=1\r\nbar=2\r\nbar=3\r\n");
+        assert_eq!(
+            ml.preview_samples,
+            vec![
+                (1, "Foo=1".to_string(), "bar=1".to_string()),
+                (3, "FOO=3".to_string(), "bar=3".to_string()),
+            ]
+        );
+
+        // Multiple matches on the same line aggregate into a single line preview sample
+        let same_line = replace_text_with_captures(
+            "top\nfoo and foo and foo\nbottom",
+            "foo",
+            "bar",
+            true,
+            false,
+            false,
+            false,
+        )
+        .expect("same-line replace");
+        assert_eq!(same_line.replacement_count, 3);
+        assert_eq!(
+            same_line.preview_samples,
+            vec![(
+                2,
+                "foo and foo and foo".to_string(),
+                "bar and bar and bar".to_string()
+            )]
+        );
+
+        // Preview samples capped at 20 while all 30 lines are replaced
+        let many_lines = (1..=30)
+            .map(|i| format!("item_{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = replace_text_with_captures(
+            &many_lines,
+            r"item_(\d+)",
+            "entry#$1",
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("capped preview replace");
+        assert_eq!(capped.replacement_count, 30);
+        assert_eq!(capped.preview_samples.len(), 20);
+        assert_eq!(capped.preview_samples[0], (1, "item_01".into(), "entry#01".into()));
+        assert_eq!(capped.preview_samples[19], (20, "item_20".into(), "entry#20".into()));
+        assert!(capped.text.ends_with("entry#30"));
+
+        // Invalid / empty / oversized patterns fail gracefully
+        assert!(replace_text_with_captures("abc", "", "x", true, true, false, false).is_err());
+        assert!(replace_text_with_captures("abc", "[unclosed", "x", true, true, false, false).is_err());
+        let huge = "a".repeat(MAX_REPLACE_QUERY_LEN + 1);
+        assert!(replace_text_with_captures("abc", &huge, "x", true, true, false, false).is_err());
     }
 }

@@ -19,11 +19,11 @@
       明镜比对 ClearDiff 是由 fwpt.cn 独立研发的纯本地离线专业文件与目录对比合并工作台，所有比对与合并操作均在本机完成，零文件上传。
     </p>
     <ul>
-      <li>Folder Compare, Folder Sync, and 3-Way Folder Merge with stateful two-way deletion propagation, real-time watch &amp; scheduled auto-sync, speed/concurrency throttling, Windows RHSA attributes, checksum manifests (SHA-256/MD5/CRC32), DST/timezone tolerance, duplicate finder and disk size breakdown, visual batch scripts, linked HTML reports, snapshots, and .tar.xz atomic write-back.</li>
-      <li>Text &amp; Office Compare, 2-Way/3-Way Merge with OFD/EPUB support, native Word (.docx) tracked-changes redline export, Office visual page diff, word-level 3-way auto-merge &amp; Bezier ribbons, inline review comments, same-file two-range &amp; selection-vs-clipboard diff, streaming replace &amp; large 3-way windows, multi-line string grammar, and structured JSON/YAML/XML/TOML semantic merge.</li>
-      <li>Spreadsheet, table, and SQLite 3 database comparison (CSV/TSV/Fixed-Width/JSON/JSONL/SQLite/SQL dumps/Markdown/HTML/Excel/ODS) with SQLite Schema DDL diff &amp; migration SQL generation, filter expressions, Group-By pivot, date/currency normalization, multi-column priority sort, 3-way table merge, and in-place editing.</li>
-      <li>Streaming Hex Binary Compare with 3-way Hex merge, IPS/BPS binary patches, 14 binary format parsers, custom JSON struct templates, x86_64/ARM64/WASM disassembler, offset bookmarks, and Binary Analysis Drawer, plus Picture Compare (ROI crop, pixel ruler, ICC/bit-depth, SSIM/PSNR, 3-way composite export) and dual-side audio waveform &amp; loudness diff.</li>
-      <li>Built-in Git Advanced Workbench (Amend, Interactive Rebase, Reflog, Worktrees, PR diff URL, Commit Topology Graph) &amp; SVN Workbench (Log/Diff/Blame), Windows Registry (.reg) compare, 12-protocol remote compare with S3 multipart streaming upload, tear-off windows, and dual-session split workbench.</li>
+      <li>Folder Compare, Folder Sync, and 3-Way Folder Merge with recursive .gitignore-aware filtering, batch visual image regression gallery &amp; standalone HTML report, one-click Markdown/JSON summaries, zero-data-loss Rename Both sync conflict policy, stateful two-way deletion propagation, real-time watch &amp; scheduled auto-sync, Windows RHSA attributes, checksum manifests, snapshots, and single-file .gz &amp; .tar.xz atomic write-back.</li>
+      <li>Text &amp; Office Compare, 2-Way/3-Way Merge with LibreOffice true-layout visual page diff, Document Structural Metadata Diff, styled Word (.docx) tracked-changes redline export with cover table &amp; headings, OFD/EPUB support, cross-format JSON/YAML/TOML/INI semantic config compare, regex $1/$2 capture-group replace preview, Only Conflicts filter &amp; regex auto-resolve rules, word-level 3-way auto-merge &amp; Bezier ribbons, and inline review comments.</li>
+      <li>Spreadsheet, table, and database comparison including live PostgreSQL &amp; MySQL schema/DDL diff, bidirectional migration SQL &amp; live table data comparison, native Apache Parquet (.parquet) reader, SQLite 3 DDL migration, SQL dumps, filter expressions, Group-By pivot, multi-column priority sort, 3-way table merge, and in-place editing.</li>
+      <li>Streaming Hex Binary Compare with independent manual byte offset shifts, wildcard (??) &amp; ASCII regex search, extended Data Inspector (f16, FILETIME, GUID, RGB565, IPv4/IPv6, LEB128 &amp; 8-bit toggle switches), 5-format code snippet export (C Array, Byte Slice u8, Python Bytes, Base64, Hex Dump), 3-way Hex merge &amp; IPS/BPS patches, plus Picture, Video (frame-by-frame MP4/WebM/MOV diff, color-blindness filters, ROI, SSIM/PSNR) and Audio waveform comparison.</li>
+      <li>Built-in Git Advanced Workbench (Bisect visual stepper, Tag lifecycle, format-patch &amp; git am, Amend, Interactive Rebase, Reflog, Worktrees, PR diff URL, Commit Topology Graph) &amp; SVN Workbench, Windows Registry (.reg) compare, 12-protocol remote compare, Compare Two Open Tabs, expanded Ctrl+K Command Palette, tear-off windows, and dual-session split workbench.</li>
     </ul>
   </description>
   <launchable type="desktop-id">cn.fwpt.ClearDiff.desktop</launchable>
@@ -52,6 +52,12 @@
   </keywords>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.13.0" date="2027-01-02">
+      <url type="details">https://fwpt.cn/cleardiff-changelog.html</url>
+      <description>
+        <p>Major v1.13.0 release adding live PostgreSQL &amp; MySQL schema/DDL diff, bidirectional migration SQL &amp; table data comparison, native Apache Parquet (.parquet) reader, batch visual image regression gallery &amp; HTML report, frame-by-frame MP4/WebM/MOV video compare, Protanopia/Deuteranopia/Tritanopia/Achromatopsia color-blindness filters, LibreOffice high-fidelity PDF visual page rendering upgrade, Document Structural Metadata Diff, styled Word (.docx) redline cover table &amp; headings, cross-format JSON/YAML/TOML/INI semantic config compare, regex $1/$2 capture-group replacement preview, 3-way merge Only Conflicts filter &amp; regex auto-resolve rules, recursive .gitignore-aware folder filtering, zero-data-loss Rename Both sync conflict policy, single-file .gz atomic write-back, Markdown/JSON folder diff summaries, Hex manual byte offset shift / wildcard (??) &amp; ASCII regex search / extended Data Inspector (f16, FILETIME, GUID, RGB565, IPv4/IPv6, LEB128 &amp; bit-flip switches) / 5-format code snippet export, Git Bisect visual stepper / Tag lifecycle / format-patch &amp; git am workbench, Compare Two Open Tabs, expanded Ctrl+K Command Palette, HarmonyOS/Web parity, and 17-locale full parity (3,761 keys).</p>
+      </description>
+    </release>
     <release version="1.12.0" date="2027-01-02">
       <url type="details">https://fwpt.cn/cleardiff-changelog.html</url>
       <description>

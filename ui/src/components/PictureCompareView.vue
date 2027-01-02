@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, wat
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import AudioWaveformPane from './media/AudioWaveformPane.vue';
+import VideoComparePane from './media/VideoComparePane.vue';
 import { activeLocale, localeTag, t, tr } from '../i18n';
 import {
   autoAlignImages,
@@ -52,6 +53,7 @@ export type { DiffBoundingBox, ExifTagDto, ImageMetadataCompare, ImageMetadataDt
 type ImageCompareResultExt = ImageCompareResult;
 
 type ViewMode = 'diff' | 'sideBySide' | 'swipe' | 'blend' | 'blink';
+type ColorBlindMode = 'none' | 'protanopia' | 'deuteranopia' | 'tritanopia' | 'achromatopsia';
 type PaneKind = 'base' | 'left' | 'right' | 'diff' | 'swipe' | 'blend';
 type ThreeWayPair = 'baseLeft' | 'baseRight' | 'leftRight';
 
@@ -116,10 +118,24 @@ const emit = defineEmits<{
 // ---------- View state (initialized from defaultOptions) ----------
 
 const VALID_MODES: ViewMode[] = ['diff', 'sideBySide', 'swipe', 'blend', 'blink'];
+const VALID_COLORBLIND_MODES: ColorBlindMode[] = [
+  'none',
+  'protanopia',
+  'deuteranopia',
+  'tritanopia',
+  'achromatopsia',
+];
 
 function readOptMode(opts?: Record<string, unknown>): ViewMode {
   const m = opts?.viewMode;
   return typeof m === 'string' && VALID_MODES.includes(m as ViewMode) ? (m as ViewMode) : 'diff';
+}
+
+function readOptColorBlind(opts?: Record<string, unknown>): ColorBlindMode {
+  const m = opts?.colorBlindMode;
+  return typeof m === 'string' && VALID_COLORBLIND_MODES.includes(m as ColorBlindMode)
+    ? (m as ColorBlindMode)
+    : 'none';
 }
 
 function readOptNum(opts: Record<string, unknown> | undefined, key: string, fallback: number, min: number, max: number): number {
@@ -161,12 +177,21 @@ const IMAGE_FILE_EXTENSIONS = [
   'avif',
 ];
 const AUDIO_FILE_EXTENSIONS = ['wav', 'aiff', 'aif', 'mp3', 'flac', 'm4a', 'ogg', 'aac', 'opus'];
+const VIDEO_FILE_EXTENSIONS = ['mp4', 'webm', 'mov', 'mkv', 'm4v', 'ogv'];
 
 function isAudioPath(p: string): boolean {
   return /\.(?:wav|aiff|aif|mp3|flac|m4a|ogg|aac|opus)$/i.test((p || '').trim());
 }
 
-const audioWaveformMode = ref<boolean>(isAudioPath(props.leftPath) || isAudioPath(props.rightPath));
+function isVideoPath(p: string): boolean {
+  return /\.(?:mp4|webm|mov|mkv|m4v|ogv)$/i.test((p || '').trim());
+}
+
+const videoCompareMode = ref<boolean>(isVideoPath(props.leftPath) || isVideoPath(props.rightPath));
+const videoRefreshNonce = ref(0);
+const audioWaveformMode = ref<boolean>(
+  !videoCompareMode.value && (isAudioPath(props.leftPath) || isAudioPath(props.rightPath)),
+);
 const audioRefreshNonce = ref(0);
 
 // ROI Crop Compare state
@@ -701,7 +726,18 @@ async function submitThreeWayCompositeExport() {
 
 function toggleAudioWaveformMode() {
   audioWaveformMode.value = !audioWaveformMode.value;
-  if (!audioWaveformMode.value && canRunCompare.value && !result.value) {
+  if (audioWaveformMode.value) {
+    videoCompareMode.value = false;
+  } else if (!videoCompareMode.value && canRunCompare.value && !result.value) {
+    void runCompare();
+  }
+}
+
+function toggleVideoCompareMode() {
+  videoCompareMode.value = !videoCompareMode.value;
+  if (videoCompareMode.value) {
+    audioWaveformMode.value = false;
+  } else if (!audioWaveformMode.value && canRunCompare.value && !result.value) {
     void runCompare();
   }
 }
@@ -862,6 +898,25 @@ const showMetadata = ref(readOptBool(props.defaultOptions, 'showMetadata', false
 const onlyDiffMeta = ref(readOptBool(props.defaultOptions, 'onlyDiffMeta', false));
 const showHistogram = ref(readOptBool(props.defaultOptions, 'showHistogram', false));
 const channelMode = ref<ColorChannelMode>('rgb');
+const colorBlindMode = ref<ColorBlindMode>(readOptColorBlind(props.defaultOptions));
+const previewColorBlindFilter = computed<string | undefined>(() => {
+  if (colorBlindMode.value === 'none') return undefined;
+  return `url(#cd-cb-${colorBlindMode.value})`;
+});
+const colorBlindBadgeLabel = computed<string>(() => {
+  switch (colorBlindMode.value) {
+    case 'protanopia':
+      return tr('红色盲模拟', 'Protanopia');
+    case 'deuteranopia':
+      return tr('绿色盲模拟', 'Deuteranopia');
+    case 'tritanopia':
+      return tr('蓝色盲模拟', 'Tritanopia');
+    case 'achromatopsia':
+      return tr('全色盲模拟', 'Achromatopsia');
+    default:
+      return '';
+  }
+});
 const rotationDeg = ref<RotationDeg>(0);
 const flipH = ref(false);
 const flipV = ref(false);
@@ -959,6 +1014,7 @@ function emitDefaultOptions() {
     showMetadata: showMetadata.value,
     onlyDiffMeta: onlyDiffMeta.value,
     showHistogram: showHistogram.value,
+    colorBlindMode: colorBlindMode.value,
   });
 }
 
@@ -2147,12 +2203,23 @@ function toggleThreeWayMode() {
 }
 
 async function runCompare(opts?: { silentReloadNotify?: boolean }) {
+  if (videoCompareMode.value) {
+    videoRefreshNonce.value++;
+    return;
+  }
   if (audioWaveformMode.value) {
     audioRefreshNonce.value++;
     return;
   }
+  if (!threeWayMode.value && (isVideoPath(leftPathIn.value) || isVideoPath(rightPathIn.value))) {
+    videoCompareMode.value = true;
+    audioWaveformMode.value = false;
+    videoRefreshNonce.value++;
+    return;
+  }
   if (!threeWayMode.value && (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value))) {
     audioWaveformMode.value = true;
+    videoCompareMode.value = false;
     audioRefreshNonce.value++;
     return;
   }
@@ -2266,10 +2333,16 @@ async function browseSide(side: 'base' | 'left' | 'right') {
           : t('pickRightImage');
     const picked = await pickFile(
       title,
-      audioWaveformMode.value ? 'Audio Files' : 'Images & Audio',
-      audioWaveformMode.value
-        ? AUDIO_FILE_EXTENSIONS
-        : [...IMAGE_FILE_EXTENSIONS, ...AUDIO_FILE_EXTENSIONS],
+      videoCompareMode.value
+        ? 'Video Files'
+        : audioWaveformMode.value
+          ? 'Audio Files'
+          : 'Images, Audio & Video',
+      videoCompareMode.value
+        ? VIDEO_FILE_EXTENSIONS
+        : audioWaveformMode.value
+          ? AUDIO_FILE_EXTENSIONS
+          : [...IMAGE_FILE_EXTENSIONS, ...AUDIO_FILE_EXTENSIONS, ...VIDEO_FILE_EXTENSIONS],
     );
     if (!picked) return;
     if (side === 'base') {
@@ -2292,12 +2365,19 @@ async function browseSide(side: 'base' | 'left' | 'right') {
     if (side !== 'base') {
       emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
     }
-    if (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value)) {
-      audioWaveformMode.value = true;
+    if (isVideoPath(leftPathIn.value) || isVideoPath(rightPathIn.value)) {
+      videoCompareMode.value = true;
+      audioWaveformMode.value = false;
       return;
     }
-    if (audioWaveformMode.value && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    if (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value)) {
+      audioWaveformMode.value = true;
+      videoCompareMode.value = false;
+      return;
+    }
+    if ((audioWaveformMode.value || videoCompareMode.value) && leftPathIn.value.trim() && rightPathIn.value.trim()) {
       audioWaveformMode.value = false;
+      videoCompareMode.value = false;
     }
     if (canRunCompare.value) {
       void runCompare();
@@ -2352,11 +2432,16 @@ watch(
     }
     if (changed) {
       threeWayPairCache.value = {};
-      if (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value)) {
+      if (isVideoPath(leftPathIn.value) || isVideoPath(rightPathIn.value)) {
+        videoCompareMode.value = true;
+        audioWaveformMode.value = false;
+      } else if (isAudioPath(leftPathIn.value) || isAudioPath(rightPathIn.value)) {
         audioWaveformMode.value = true;
+        videoCompareMode.value = false;
       } else {
-        if (audioWaveformMode.value && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+        if ((audioWaveformMode.value || videoCompareMode.value) && leftPathIn.value.trim() && rightPathIn.value.trim()) {
           audioWaveformMode.value = false;
+          videoCompareMode.value = false;
         }
         if (canRunCompare.value) {
           void runCompare();
@@ -2397,7 +2482,7 @@ function onPicKeydown(e: KeyboardEvent) {
 onMounted(() => {
   document.addEventListener('visibilitychange', onDocVisibilityChange);
   window.addEventListener('keydown', onPicKeydown);
-  if (!audioWaveformMode.value && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+  if (!audioWaveformMode.value && !videoCompareMode.value && leftPathIn.value.trim() && rightPathIn.value.trim()) {
     void runCompare();
   }
 });
@@ -2418,6 +2503,35 @@ onUnmounted(() => {
 
 <template>
   <div class="session-view" @click="showReplacedColors = false" @contextmenu="onPicContextMenu">
+    <!-- Hidden SVG Color-Blindness Vision Filter Definitions (Viénot/Brettel sRGB matrices) -->
+    <svg width="0" height="0" aria-hidden="true" class="pic-cb-svg-defs">
+      <defs>
+        <filter id="cd-cb-protanopia" color-interpolation-filters="sRGB">
+          <feColorMatrix
+            type="matrix"
+            values="0.567 0.433 0 0 0  0.558 0.442 0 0 0  0 0.242 0.758 0 0  0 0 0 1 0"
+          />
+        </filter>
+        <filter id="cd-cb-deuteranopia" color-interpolation-filters="sRGB">
+          <feColorMatrix
+            type="matrix"
+            values="0.625 0.375 0 0 0  0.7 0.3 0 0 0  0 0.3 0.7 0 0  0 0 0 1 0"
+          />
+        </filter>
+        <filter id="cd-cb-tritanopia" color-interpolation-filters="sRGB">
+          <feColorMatrix
+            type="matrix"
+            values="0.95 0.05 0 0 0  0 0.433 0.567 0 0  0 0.475 0.525 0 0  0 0 0 1 0"
+          />
+        </filter>
+        <filter id="cd-cb-achromatopsia" color-interpolation-filters="sRGB">
+          <feColorMatrix
+            type="matrix"
+            values="0.299 0.587 0.114 0 0  0.299 0.587 0.114 0 0  0.299 0.587 0.114 0 0  0 0 0 1 0"
+          />
+        </filter>
+      </defs>
+    </svg>
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading || !canRunCompare" @click="runCompare()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -2460,6 +2574,17 @@ onUnmounted(() => {
         @click="toggleAudioWaveformMode"
       >
         〰 {{ tr('音频波形对比', 'Audio Waveform') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: videoCompareMode }"
+        :aria-pressed="videoCompareMode"
+        data-testid="btn-pic-video-compare"
+        :title="tr('切换到视频同步播放与逐帧像素差异对比工作台', 'Toggle synchronized video playback and frame-by-frame pixel diff workbench')"
+        @click="toggleVideoCompareMode"
+      >
+        🎬 {{ tr('视频逐帧对比', 'Video Compare') }}
       </button>
 
       <div class="toolbar-sep" />
@@ -2690,6 +2815,23 @@ onUnmounted(() => {
         <option value="luma">{{ t('channelLuma') }}</option>
       </select>
 
+      <select
+        v-model="colorBlindMode"
+        class="select pic-channel-select pic-cb-select"
+        :class="{ active: colorBlindMode !== 'none' }"
+        :disabled="audioWaveformMode || videoCompareMode"
+        data-testid="select-pic-colorblind"
+        :title="tr('色盲视觉模拟（仅作用于左右预览图，不影响原始像素差异）', 'Color-blindness vision simulation (applies only to Left/Right previews without mutating raw pixel diffs)')"
+        :aria-label="tr('色盲视觉模拟', 'Vision Filter')"
+        @change="emitDefaultOptions"
+      >
+        <option value="none">{{ tr('色盲模拟：正常视觉', 'Vision: Normal') }}</option>
+        <option value="protanopia">{{ tr('红色盲 (Protanopia)', 'Protanopia') }}</option>
+        <option value="deuteranopia">{{ tr('绿色盲 (Deuteranopia)', 'Deuteranopia') }}</option>
+        <option value="tritanopia">{{ tr('蓝色盲 (Tritanopia)', 'Tritanopia') }}</option>
+        <option value="achromatopsia">{{ tr('全色盲 (Achromatopsia)', 'Achromatopsia') }}</option>
+      </select>
+
       <div class="pic-zoom-group">
         <button
           class="btn sm"
@@ -2742,7 +2884,7 @@ onUnmounted(() => {
         class="btn sm"
         :class="{ active: roiModeOpen || hasActiveRoi }"
         :aria-pressed="roiModeOpen || hasActiveRoi"
-        :disabled="!result || audioWaveformMode"
+        :disabled="!result || audioWaveformMode || videoCompareMode"
         data-testid="btn-pic-roi-mode"
         :title="tr('划定矩形 ROI 区域局部对比（支持左右独立 ROI）', 'Crop & compare rectangular Region of Interest (supports independent Right ROI)')"
         @click="toggleRoiMode"
@@ -2754,7 +2896,7 @@ onUnmounted(() => {
         class="btn sm"
         :class="{ active: rulerEnabled }"
         :aria-pressed="rulerEnabled"
-        :disabled="!result || audioWaveformMode"
+        :disabled="!result || audioWaveformMode || videoCompareMode"
         data-testid="btn-pic-ruler"
         :title="tr('点击图像两点测量 ΔX、ΔY、欧氏距离与角度', 'Click two points on the image to measure ΔX, ΔY, distance, and angle')"
         @click="toggleRuler"
@@ -2924,6 +3066,16 @@ onUnmounted(() => {
       @status="(s) => emit('status', s)"
     />
 
+    <!-- Video Frame-by-Frame Compare Workbench -->
+    <VideoComparePane
+      v-else-if="videoCompareMode"
+      :left-path="leftPathIn"
+      :right-path="rightPathIn"
+      :refresh-nonce="videoRefreshNonce"
+      @notify="(m, lv) => emit('notify', m, lv)"
+      @status="(s) => emit('status', s)"
+    />
+
     <template v-else>
     <!-- Metadata & Pixel Stats Bar -->
     <div v-if="result" class="pic-stats">
@@ -2994,6 +3146,16 @@ onUnmounted(() => {
       >
         ↻ {{ t('picture.adv.exifRotated') }}
       </span>
+      <button
+        v-if="colorBlindMode !== 'none'"
+        type="button"
+        class="stat-pill purple pic-cb-pill"
+        data-testid="pic-colorblind-badge"
+        :title="tr('点击恢复正常视觉', 'Click to reset to Normal vision')"
+        @click="colorBlindMode = 'none'; emitDefaultOptions()"
+      >
+        👁 {{ colorBlindBadgeLabel }} ×
+      </button>
 
       <div
         v-if="hasMultipleFrames"
@@ -3304,7 +3466,7 @@ onUnmounted(() => {
                   :src="threeWayPair === 'baseLeft' || threeWayPair === 'baseRight' ? displayLeftUrl : threeWayBaseImg.dataUrl"
                   class="stage-img"
                   :class="{ pixelated: isPixelated }"
-                  :style="{ width: `${threeWayBaseImg.width}px`, height: `${threeWayBaseImg.height}px` }"
+                  :style="{ width: `${threeWayBaseImg.width}px`, height: `${threeWayBaseImg.height}px`, filter: previewColorBlindFilter }"
                   draggable="false"
                   alt="Base"
                 />
@@ -3380,7 +3542,7 @@ onUnmounted(() => {
                   :src="threeWayPair === 'leftRight' ? displayLeftUrl : threeWayPair === 'baseLeft' ? displayRightUrl : threeWayLeftImg.dataUrl"
                   class="stage-img"
                   :class="{ pixelated: isPixelated }"
-                  :style="{ width: `${threeWayLeftImg.width}px`, height: `${threeWayLeftImg.height}px` }"
+                  :style="{ width: `${threeWayLeftImg.width}px`, height: `${threeWayLeftImg.height}px`, filter: previewColorBlindFilter }"
                   draggable="false"
                   alt="Left"
                 />
@@ -3466,7 +3628,7 @@ onUnmounted(() => {
                   :src="threeWayPair === 'leftRight' || threeWayPair === 'baseRight' ? displayRightUrl : threeWayRightImg.dataUrl"
                   class="stage-img"
                   :class="{ pixelated: isPixelated }"
-                  :style="{ width: `${threeWayRightImg.width}px`, height: `${threeWayRightImg.height}px` }"
+                  :style="{ width: `${threeWayRightImg.width}px`, height: `${threeWayRightImg.height}px`, filter: previewColorBlindFilter }"
                   draggable="false"
                   alt="Right"
                 />
@@ -3607,7 +3769,7 @@ onUnmounted(() => {
                 :src="displayLeftUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
-                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px`, filter: previewColorBlindFilter }"
                 draggable="false"
                 alt="Left"
               />
@@ -3725,7 +3887,7 @@ onUnmounted(() => {
                 :src="displayRightUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
-                :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
+                :style="{ width: `${result.right.width}px`, height: `${result.right.height}px`, filter: previewColorBlindFilter }"
                 draggable="false"
                 alt="Right"
               />
@@ -3787,7 +3949,7 @@ onUnmounted(() => {
                 :src="displayLeftUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
-                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px`, filter: previewColorBlindFilter }"
                 draggable="false"
                 alt="Left"
               />
@@ -3846,7 +4008,7 @@ onUnmounted(() => {
                 :src="displayRightUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
-                :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
+                :style="{ width: `${result.right.width}px`, height: `${result.right.height}px`, filter: previewColorBlindFilter }"
                 draggable="false"
                 alt="Right"
               />
@@ -3909,7 +4071,7 @@ onUnmounted(() => {
                   :src="displayRightUrl"
                   class="stage-img"
                   :class="{ pixelated: isPixelated }"
-                  :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
+                  :style="{ width: `${result.right.width}px`, height: `${result.right.height}px`, filter: previewColorBlindFilter }"
                   draggable="false"
                   alt="Right"
                 />
@@ -3919,7 +4081,7 @@ onUnmounted(() => {
                   :src="displayLeftUrl"
                   class="stage-img"
                   :class="{ pixelated: isPixelated }"
-                  :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                  :style="{ width: `${result.left.width}px`, height: `${result.left.height}px`, filter: previewColorBlindFilter }"
                   draggable="false"
                   alt="Left"
                 />
@@ -3998,7 +4160,7 @@ onUnmounted(() => {
                 :src="displayLeftUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
-                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px`, filter: previewColorBlindFilter }"
                 draggable="false"
                 alt="Left"
               />
@@ -4011,6 +4173,7 @@ onUnmounted(() => {
                   height: `${result.right.height}px`,
                   opacity: blendOpacity / 100,
                   transform: offsetX || offsetY ? `translate(${offsetX}px, ${offsetY}px)` : undefined,
+                  filter: previewColorBlindFilter,
                 }"
                 draggable="false"
                 alt="Right"
@@ -4093,7 +4256,7 @@ onUnmounted(() => {
                 :src="displayLeftUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
-                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px`, filter: previewColorBlindFilter }"
                 draggable="false"
                 alt="Left"
               />
@@ -4106,6 +4269,7 @@ onUnmounted(() => {
                   width: `${result.right.width}px`,
                   height: `${result.right.height}px`,
                   transform: offsetX || offsetY ? `translate(${offsetX}px, ${offsetY}px)` : undefined,
+                  filter: previewColorBlindFilter,
                 }"
                 draggable="false"
                 alt="Right"
@@ -4875,6 +5039,29 @@ onUnmounted(() => {
   height: 26px;
   font-size: 11.5px;
   padding: 0 6px;
+}
+
+.pic-cb-svg-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.pic-cb-select.active {
+  border-color: var(--diff-purple);
+  color: var(--diff-purple);
+  font-weight: 600;
+}
+
+.pic-cb-pill {
+  border: none;
+  cursor: pointer;
+}
+
+.pic-cb-pill:hover {
+  filter: brightness(0.95);
 }
 
 .pic-hist-panel {

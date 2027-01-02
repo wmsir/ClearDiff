@@ -12,12 +12,14 @@ pub use diff::{
 };
 pub use ops::{
     compare_git_refs_merge_base, fetch_pr_diff_patch, find_git_merge_base, get_git_status_entries,
-    git_abort_merge, git_abort_rebase, git_cherry_pick, git_commit_amend, git_commit_staged,
-    git_continue_rebase, git_create_branch, git_delete_branch, git_fetch_remote,
-    git_mark_conflict_resolved, git_merge_branch, git_pull_remote, git_push_remote,
-    git_rebase_todo_preview, git_run_interactive_rebase, git_stage_hunk, git_stash_apply,
-    git_stash_drop, git_stash_pop, git_stash_push, git_switch_branch, parse_pr_diff_url,
-    search_git_commits, stage_git_file, unstage_git_file,
+    git_abort_merge, git_abort_rebase, git_am_abort, git_am_patch, git_bisect_mark,
+    git_bisect_reset, git_bisect_start, git_bisect_status, git_cherry_pick, git_commit_amend,
+    git_commit_staged, git_continue_rebase, git_create_branch, git_create_tag, git_delete_branch,
+    git_delete_tag, git_fetch_remote, git_format_patch, git_list_tags, git_mark_conflict_resolved,
+    git_merge_branch, git_pull_remote, git_push_remote, git_push_tag, git_rebase_todo_preview,
+    git_run_interactive_rebase, git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_pop,
+    git_stash_push, git_switch_branch, parse_pr_diff_url, search_git_commits, stage_git_file,
+    unstage_git_file, GitBisectStatus, GitTagInfo,
 };
 pub use pure_git_fallback::{
     apply_git_delta, inspect_repo_fallback, parse_git_index, read_blob_fallback, read_git_object,
@@ -2039,5 +2041,377 @@ size 123456
                 "expected fetch_pr_diff_patch rejection for {blocked:?}"
             );
         }
+    }
+
+    #[test]
+    fn runs_full_git_bisect_workflow_across_five_commits_and_resets() {
+        let repo = TempGitRepo::new();
+        let repo_str = repo.path().to_string_lossy().to_string();
+
+        // Build 5 commits where commit #3 intentionally introduces the regression marker.
+        let mut shas = Vec::new();
+        for idx in 1..=5 {
+            let content = if idx < 3 {
+                format!("version={idx}\nstatus=ok\n")
+            } else {
+                format!("version={idx}\nstatus=BUG_HERE\n")
+            };
+            repo.write("app.txt", &content);
+            repo.git(&["add", "app.txt"]);
+            repo.git(&["commit", "-m", &format!("Commit #{idx}")]);
+            shas.push(repo.git(&["rev-parse", "HEAD"]));
+        }
+        let c1_sha = &shas[0];
+        let c3_sha = &shas[2];
+        let c5_sha = &shas[4];
+
+        // 1. Inactive before start; mark fails cleanly; bad/unsafe refs rejected
+        let idle = git_bisect_status(&repo_str).expect("idle bisect status");
+        assert!(!idle.active);
+        assert!(idle.current_hash.is_none());
+        assert!(idle.bad_ref.is_none());
+        assert!(idle.good_refs.is_empty());
+        assert!(idle.remaining_steps.is_none());
+        assert!(idle.culprit_hash.is_none());
+        assert!(idle.log_summary.is_empty());
+
+        assert!(git_bisect_mark(&repo_str, "good").is_err());
+        assert!(git_bisect_mark(&repo_str, "invalid-action").is_err());
+        assert!(git_bisect_start(&repo_str, "--no-checkout", c1_sha).is_err());
+        assert!(git_bisect_start(&repo_str, "HEAD", "-x").is_err());
+        assert!(git_bisect_start(&repo_str, "HEAD\n--bad", c1_sha).is_err());
+        assert!(git_bisect_start(&repo_str, REF_WORKING_TREE, c1_sha).is_err());
+
+        // 2. Start bisect between bad = HEAD (c5) and good = c1
+        let mut status = git_bisect_start(&repo_str, "HEAD", c1_sha).expect("start bisect");
+        assert!(status.active);
+        assert_eq!(status.bad_ref.as_deref(), Some(c5_sha.as_str()));
+        assert!(status.good_refs.contains(c1_sha));
+        assert!(status.current_hash.is_some());
+        assert!(status.current_subject.is_some());
+        assert!(status.remaining_steps.unwrap_or(0) >= 1);
+        assert!(status.culprit_hash.is_none());
+        assert!(!status.log_summary.is_empty());
+
+        // Subsequent git_bisect_status matches active session state
+        let mid_status = git_bisect_status(&repo_str).expect("active bisect status");
+        assert!(mid_status.active);
+        assert_eq!(mid_status.current_hash, status.current_hash);
+        assert_eq!(mid_status.bad_ref, status.bad_ref);
+
+        // 3. Drive bisect marks automatically until the culprit commit (#3) is isolated
+        for _ in 0..6 {
+            if status.culprit_hash.is_some() {
+                break;
+            }
+            let body =
+                std::fs::read_to_string(repo.path().join("app.txt")).expect("read app.txt");
+            let action = if body.contains("BUG_HERE") {
+                "bad"
+            } else {
+                "good"
+            };
+            status = git_bisect_mark(&repo_str, action).expect("bisect mark");
+        }
+
+        assert_eq!(
+            status.culprit_hash.as_deref(),
+            Some(c3_sha.as_str()),
+            "expected bisect to isolate commit #3 as first bad commit"
+        );
+        assert_eq!(status.remaining_steps, Some(0));
+
+        // git_bisect_status continues to surface culprit_hash before reset
+        let found_status = git_bisect_status(&repo_str).expect("status after culprit found");
+        assert!(found_status.active);
+        assert_eq!(found_status.culprit_hash.as_deref(), Some(c3_sha.as_str()));
+        assert_eq!(found_status.remaining_steps, Some(0));
+
+        let status_json = serde_json::to_string(&found_status).expect("serialize GitBisectStatus");
+        assert!(status_json.contains("\"currentHash\""));
+        assert!(status_json.contains("\"currentSubject\""));
+        assert!(status_json.contains("\"badRef\""));
+        assert!(status_json.contains("\"goodRefs\""));
+        assert!(status_json.contains("\"remainingSteps\":0"));
+        assert!(status_json.contains("\"culpritHash\""));
+        assert!(status_json.contains("\"logSummary\""));
+
+        // 4. Reset restores original main branch & HEAD cleanly
+        let reset = git_bisect_reset(&repo_str).expect("bisect reset");
+        assert!(reset.ok, "bisect reset failed: {}", reset.stderr);
+        assert!(!reset.has_conflicts);
+        assert_eq!(inspect_git_repo(repo.path()).unwrap().current_branch, "main");
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), *c5_sha);
+
+        let after_reset = git_bisect_status(&repo_str).expect("status after reset");
+        assert!(!after_reset.active);
+        assert!(after_reset.culprit_hash.is_none());
+
+        // 5. Exercise `skip` action and reset cleanly
+        let s2 = git_bisect_start(&repo_str, c5_sha, c1_sha).expect("start bisect 2");
+        let first_mid = s2.current_hash.clone();
+        let skipped = git_bisect_mark(&repo_str, "skip").expect("bisect skip");
+        assert!(skipped.active);
+        assert_ne!(skipped.current_hash, first_mid);
+        let reset2 = git_bisect_reset(&repo_str).expect("bisect reset 2");
+        assert!(reset2.ok);
+    }
+
+    #[test]
+    fn manages_git_tags_list_create_lightweight_annotated_delete_and_push() {
+        let repo = TempGitRepo::new();
+        let repo_str = repo.path().to_string_lossy().to_string();
+
+        repo.write("main.txt", "v1\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "First release base"]);
+        let c1_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        repo.write("main.txt", "v2\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Second release commit"]);
+        let c2_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // Initially empty & limit = 0 returns empty
+        assert!(git_list_tags(&repo_str, 50).expect("empty tags").is_empty());
+        assert!(git_list_tags(&repo_str, 0).expect("zero limit").is_empty());
+
+        // Create lightweight tag on c1, whitespace-only message lightweight tag, and annotated tag on HEAD
+        let lw = git_create_tag(&repo_str, "v0.1.0", Some(&c1_sha), None)
+            .expect("create lightweight tag");
+        assert!(lw.ok, "lightweight tag failed: {}", lw.stderr);
+
+        let lw_blank = git_create_tag(&repo_str, "v0.2.0", None, Some("   "))
+            .expect("create blank-msg lightweight tag");
+        assert!(lw_blank.ok);
+
+        let ann = git_create_tag(
+            &repo_str,
+            "v1.0.0",
+            Some("HEAD"),
+            Some("Release v1.0.0 annotated notes"),
+        )
+        .expect("create annotated tag");
+        assert!(ann.ok, "annotated tag failed: {}", ann.stderr);
+
+        // List tags and verify lightweight vs annotated fields
+        let tags = git_list_tags(&repo_str, 20).expect("list tags");
+        assert_eq!(tags.len(), 3);
+
+        let t_lw = tags.iter().find(|t| t.name == "v0.1.0").expect("v0.1.0");
+        assert!(!t_lw.is_annotated);
+        assert_eq!(t_lw.hash, c1_sha);
+        assert!(!t_lw.date.is_empty());
+
+        let t_lw_blank = tags.iter().find(|t| t.name == "v0.2.0").expect("v0.2.0");
+        assert!(!t_lw_blank.is_annotated);
+        assert_eq!(t_lw_blank.hash, c2_sha);
+
+        let t_ann = tags.iter().find(|t| t.name == "v1.0.0").expect("v1.0.0");
+        assert!(t_ann.is_annotated);
+        assert_eq!(t_ann.hash, c2_sha);
+        assert_eq!(t_ann.message, "Release v1.0.0 annotated notes");
+        assert!(!t_ann.date.is_empty());
+
+        assert_eq!(git_list_tags(&repo_str, 1).expect("limit 1").len(), 1);
+
+        // Reject unsafe tag names, target refs, and remotes
+        for bad in ["-a", "--delete", "v1..v2", "bad name", "bad\nname", "HEAD", "v1.lock"] {
+            assert!(git_create_tag(&repo_str, bad, None, None).is_err());
+            assert!(git_delete_tag(&repo_str, bad).is_err());
+            assert!(git_push_tag(&repo_str, "origin", bad).is_err());
+        }
+        assert!(git_create_tag(&repo_str, "v2.0.0", Some("--force"), None).is_err());
+        assert!(git_create_tag(&repo_str, "v2.0.0", Some(REF_WORKING_TREE), None).is_err());
+        assert!(git_push_tag(&repo_str, "--delete", "v1.0.0").is_err());
+
+        // Push tag to a real local bare remote
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let bare_dir = std::env::temp_dir().join(format!(
+            "cleardiff_tag_bare_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&bare_dir);
+        std::fs::create_dir_all(&bare_dir).expect("create bare dir");
+        let bare_init = Command::new("git")
+            .current_dir(&bare_dir)
+            .args(["init", "--bare"])
+            .output()
+            .expect("init bare");
+        assert!(bare_init.status.success());
+
+        repo.git(&["remote", "add", "origin", &bare_dir.to_string_lossy()]);
+        let pushed = git_push_tag(&repo_str, "origin", "v1.0.0").expect("push tag");
+        assert!(pushed.ok, "push tag failed: {}", pushed.stderr);
+
+        let remote_tags = Command::new("git")
+            .current_dir(&bare_dir)
+            .args(["tag", "-l"])
+            .output()
+            .expect("list remote tags");
+        assert!(String::from_utf8_lossy(&remote_tags.stdout).contains("v1.0.0"));
+
+        // Delete tag and verify removal; deleting again returns ok = false cleanly
+        let deleted = git_delete_tag(&repo_str, "v0.1.0").expect("delete tag");
+        assert!(deleted.ok, "delete tag failed: {}", deleted.stderr);
+        let remaining = git_list_tags(&repo_str, 20).expect("list after delete");
+        assert_eq!(remaining.len(), 2);
+        assert!(!remaining.iter().any(|t| t.name == "v0.1.0"));
+
+        let del_missing = git_delete_tag(&repo_str, "v0.1.0").expect("delete missing tag");
+        assert!(!del_missing.ok);
+
+        let _ = std::fs::remove_dir_all(&bare_dir);
+    }
+
+    #[test]
+    fn exports_patch_series_with_format_patch_and_applies_via_git_am_and_abort() {
+        let src_repo = TempGitRepo::new();
+        let src_str = src_repo.path().to_string_lossy().to_string();
+
+        // Shared base commit
+        src_repo.write("base.txt", "base line 1\nbase line 2\n");
+        src_repo.git(&["add", "."]);
+        src_repo.git(&["commit", "-m", "Base commit"]);
+
+        // Create target repo cloned from base (separate repo!)
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dst_dir = std::env::temp_dir().join(format!(
+            "cleardiff_am_target_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let patch_out_dir = std::env::temp_dir().join(format!(
+            "cleardiff_patch_out_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let patch_out_short = std::env::temp_dir().join(format!(
+            "cleardiff_patch_short_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        let _ = std::fs::remove_dir_all(&patch_out_dir);
+        let _ = std::fs::remove_dir_all(&patch_out_short);
+
+        let clone_out = Command::new("git")
+            .args([
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                &src_str,
+                &dst_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("clone base repo");
+        assert!(
+            clone_out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        for cfg in [
+            &["config", "user.name", "ClearDiff Receiver"][..],
+            &["config", "user.email", "receiver@cleardiff.local"][..],
+            &["config", "core.autocrlf", "false"][..],
+        ] {
+            let out = Command::new("git")
+                .current_dir(&dst_dir)
+                .args(cfg)
+                .output()
+                .expect("configure target repo");
+            assert!(out.status.success());
+        }
+
+        // Add 2 commits on feature branch in source repo
+        src_repo.git(&["checkout", "-b", "feat/series"]);
+        src_repo.write("alpha.txt", "alpha content\n");
+        src_repo.git(&["add", "alpha.txt"]);
+        src_repo.git(&["commit", "-m", "feat: add alpha file"]);
+
+        src_repo.write("beta.txt", "beta content\n");
+        src_repo.write("base.txt", "base line 1\nbase line 2 updated\n");
+        src_repo.git(&["add", "."]);
+        src_repo.git(&["commit", "-m", "feat: add beta and update base"]);
+
+        // 1. Export via explicit range `main..feat/series`
+        let patches = git_format_patch(&src_str, "main..feat/series", &patch_out_dir)
+            .expect("format-patch range");
+        assert_eq!(patches.len(), 2);
+        for p in &patches {
+            assert!(p.ends_with(".patch"), "expected .patch path, got {p}");
+            assert!(Path::new(p).is_file(), "patch file missing: {p}");
+        }
+
+        // 2. Export via safe `-2` shorthand (converted to HEAD~2..HEAD)
+        let short_patches =
+            git_format_patch(&src_str, "-2", &patch_out_short).expect("format-patch -2");
+        assert_eq!(short_patches.len(), 2);
+
+        // 3. Reject unsafe ranges & traversal paths
+        for bad_range in [
+            "",
+            "-0",
+            "-abc",
+            "--stdout",
+            "--exec=evil",
+            "main...feat/series",
+            "HEAD~1..HEAD..HEAD",
+            "HEAD\n--stdout",
+            REF_WORKING_TREE,
+        ] {
+            assert!(
+                git_format_patch(&src_str, bad_range, &patch_out_dir).is_err(),
+                "expected format-patch rejection for {bad_range:?}"
+            );
+        }
+        assert!(git_format_patch(&src_str, "-1", "../escape_dir").is_err());
+        assert!(git_am_patch(&dst_dir, "../escape.patch").is_err());
+        assert!(git_am_patch(&dst_dir, patch_out_dir.join("missing.patch")).is_err());
+
+        // 4. Apply exported patches cleanly onto the separate target repo via git_am_patch
+        let dst_str = dst_dir.to_string_lossy().to_string();
+        for p in &patches {
+            let applied = git_am_patch(&dst_str, p).expect("git am patch");
+            assert!(applied.ok, "git am failed for {p}: {}", applied.stderr);
+            assert!(!applied.has_conflicts);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("alpha.txt")).expect("read alpha"),
+            "alpha content\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("beta.txt")).expect("read beta"),
+            "beta content\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("base.txt")).expect("read base"),
+            "base line 1\nbase line 2 updated\n"
+        );
+        let dst_info = inspect_git_repo(&dst_dir).expect("inspect target repo");
+        assert_eq!(dst_info.commits.len(), 3);
+        assert_eq!(
+            dst_info.commits[0].subject,
+            "feat: add beta and update base"
+        );
+        assert_eq!(dst_info.commits[1].subject, "feat: add alpha file");
+
+        // 5. Conflicting git_am_patch sets has_conflicts = true, then git_am_abort restores cleanly
+        let conflict_res = git_am_patch(&dst_str, &patches[1]).expect("re-apply conflicting patch");
+        assert!(!conflict_res.ok);
+        assert!(conflict_res.has_conflicts);
+
+        let aborted = git_am_abort(&dst_str).expect("git am abort");
+        assert!(aborted.ok, "git am --abort failed: {}", aborted.stderr);
+        assert!(!aborted.has_conflicts);
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("base.txt")).expect("read base after abort"),
+            "base line 1\nbase line 2 updated\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        let _ = std::fs::remove_dir_all(&patch_out_dir);
+        let _ = std::fs::remove_dir_all(&patch_out_short);
     }
 }

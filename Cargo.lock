@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-app"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-core"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "base64 0.22.1",
  "chardetng",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-diff"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "cleardiff-core",
  "regex",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-fs"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "bzip2-rs",
  "chrono",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-git"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "chrono",
  "cleardiff-core",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-hex"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "cleardiff-core",
  "crc32fast",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-media"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "base64 0.22.1",
  "cleardiff-core",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-remote"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -883,14 +883,23 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-table"
-version = "1.11.0"
+version = "1.12.0"
 dependencies = [
+ "base64 0.22.1",
  "calamine",
  "cleardiff-core",
  "csv",
+ "flate2",
+ "getrandom 0.2.17",
+ "hmac",
+ "md-5",
+ "pbkdf2",
  "rayon",
+ "ruzstd",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2 0.10.9",
  "similar",
  "zip 2.2.3",
 ]

@@ -1,5 +1,6 @@
 pub mod audio_wave;
 pub mod file_info;
+pub mod gallery;
 mod psd_heif;
 pub mod report;
 
@@ -12,6 +13,11 @@ pub use audio_wave::{
 pub use file_info::{
     build_file_info_compare, compare_file_info, inspect_file_info, inspect_file_info_bytes,
     is_version_or_audio_path, FileInfoCompare, FileInfoSummary,
+};
+pub use gallery::{
+    compare_image_folders_gallery, export_image_gallery_html, export_image_gallery_html_localized,
+    ImageGalleryItem, ImageGalleryItemStatus, ImageGalleryReport, DEFAULT_GALLERY_MAX_IMAGES,
+    DEFAULT_GALLERY_THUMB_DIM, MAX_GALLERY_IMAGES, MAX_GALLERY_THUMB_DIM, MIN_GALLERY_THUMB_DIM,
 };
 pub use psd_heif::{
     decode_psd_bytes, decode_psd_layers_only, detect_heif_avif_format, is_psd_bytes,

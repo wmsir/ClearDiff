@@ -363,6 +363,19 @@ const splitWorkbenchActive = ref(false);
 const splitSecondaryTabId = ref<string | null>(null);
 const splitRatio = ref(50);
 let splitResizeCleanup: (() => void) | null = null;
+const DIALOG_LIGHT_DISMISS_ATTRS: Record<string, string> = { closedby: 'any' };
+const compareTwoTabsOpen = ref(false);
+const compareTabsDialogRef = ref<HTMLDialogElement | null>(null);
+const compareTabASelectRef = ref<HTMLSelectElement | null>(null);
+const compareTabAId = ref('');
+const compareTabBId = ref('');
+const compareTabASide = ref<'primary' | 'right'>('primary');
+const compareTabBSide = ref<'primary' | 'right'>('primary');
+let compareDialogPressedOutside = false;
+const paletteQuery = ref('');
+const activeCmdIndex = ref(0);
+const paletteInputRef = ref<HTMLInputElement | null>(null);
+const cmdListRef = ref<HTMLDivElement | null>(null);
 const statusText = ref('');
 const activeModal = ref<ActiveModal>(null);
 const feedbackOpen = ref(false);
@@ -1226,6 +1239,257 @@ function closeSplitWorkbench() {
   splitSecondaryTabId.value = null;
 }
 
+const FOLDER_TAB_KINDS = new Set<WorkbenchTab['kind']>([
+  'folderCompare',
+  'folderSync',
+  'folderMerge',
+  'gitCompare',
+]);
+
+interface ExtractedTabSource {
+  tab: WorkbenchTab;
+  path: string;
+  inlineText?: string;
+  label: string;
+  isFolder: boolean;
+  hasAlternateRight: boolean;
+}
+
+function extractTabCompareSource(
+  tab: WorkbenchTab | undefined,
+  side: 'primary' | 'right' = 'primary',
+): ExtractedTabSource | null {
+  if (!tab || tab.kind === 'home') return null;
+  const left = tab.leftPath.trim();
+  const right = tab.rightPath.trim();
+  const hasDualPaths = Boolean(left && right && left !== right);
+  const hasDualInline =
+    !left &&
+    !right &&
+    tab.initialLeftText !== undefined &&
+    tab.initialRightText !== undefined &&
+    tab.initialRightText.length > 0;
+  const hasAlternateRight = hasDualPaths || hasDualInline;
+  const useRight = side === 'right' && hasAlternateRight;
+  const chosenPath = useRight && hasDualPaths ? right : left || right;
+  const chosenInline = !chosenPath
+    ? useRight && hasDualInline
+      ? tab.initialRightText
+      : (tab.initialLeftText ?? tab.initialRightText)
+    : undefined;
+  const label = chosenPath
+    ? basename(chosenPath) || chosenPath
+    : useRight
+      ? (tab.initialRightLabel || tab.title || sessionKindLabel(tab.kind))
+      : (tab.initialLeftLabel || tab.initialRightLabel || tab.title || sessionKindLabel(tab.kind));
+  return {
+    tab,
+    path: chosenPath,
+    inlineText: chosenInline,
+    label,
+    isFolder: FOLDER_TAB_KINDS.has(tab.kind),
+    hasAlternateRight,
+  };
+}
+
+const compareTabASource = computed(() =>
+  extractTabCompareSource(
+    nonHomeTabs.value.find((tb) => tb.id === compareTabAId.value),
+    compareTabASide.value,
+  ),
+);
+
+const compareTabBSource = computed(() =>
+  extractTabCompareSource(
+    nonHomeTabs.value.find((tb) => tb.id === compareTabBId.value),
+    compareTabBSide.value,
+  ),
+);
+
+const compareTwoTabsTargetKind = computed<'folderCompare' | 'textCompare'>(() =>
+  compareTabASource.value?.isFolder && compareTabBSource.value?.isFolder
+    ? 'folderCompare'
+    : 'textCompare',
+);
+
+const compareTwoTabsSameSelection = computed(
+  () =>
+    Boolean(compareTabAId.value && compareTabAId.value === compareTabBId.value) &&
+    compareTabASide.value === compareTabBSide.value,
+);
+
+watch(compareTabAId, () => {
+  compareTabASide.value = 'primary';
+});
+
+watch(compareTabBId, () => {
+  compareTabBSide.value = 'primary';
+});
+
+watch(
+  () => nonHomeTabs.value.map((tb) => tb.id).join(','),
+  () => {
+    if (!compareTwoTabsOpen.value) return;
+    const eligible = nonHomeTabs.value;
+    if (!eligible.some((tb) => tb.id === compareTabAId.value)) {
+      compareTabAId.value = eligible[0]?.id ?? '';
+    }
+    if (!eligible.some((tb) => tb.id === compareTabBId.value)) {
+      compareTabBId.value =
+        eligible.find((tb) => tb.id !== compareTabAId.value)?.id ?? eligible[0]?.id ?? '';
+    }
+  },
+);
+
+function openCompareTwoTabsModal(preferredTabAId?: string) {
+  tabCtxMenu.value = null;
+  toolsMenuOpen.value = false;
+  localeMenuOpen.value = false;
+  const eligible = nonHomeTabs.value;
+  const chosenA =
+    (preferredTabAId && eligible.some((tb) => tb.id === preferredTabAId) ? preferredTabAId : '') ||
+    (activeTabId.value !== 'home' && eligible.some((tb) => tb.id === activeTabId.value)
+      ? activeTabId.value
+      : '') ||
+    eligible[0]?.id ||
+    '';
+  const chosenB =
+    (splitSecondaryTabId.value &&
+    splitSecondaryTabId.value !== chosenA &&
+    eligible.some((tb) => tb.id === splitSecondaryTabId.value)
+      ? splitSecondaryTabId.value
+      : '') ||
+    eligible.find((tb) => tb.id !== chosenA)?.id ||
+    eligible[0]?.id ||
+    '';
+  compareTabAId.value = chosenA;
+  compareTabBId.value = chosenB;
+  compareTabASide.value = 'primary';
+  compareTabBSide.value = 'primary';
+  compareTwoTabsOpen.value = true;
+}
+
+function closeCompareTwoTabsModal() {
+  const el = compareTabsDialogRef.value;
+  if (el && el.open) {
+    try {
+      el.close();
+    } catch {
+      el.removeAttribute('open');
+    }
+  }
+  compareTwoTabsOpen.value = false;
+}
+
+function onCompareTabsDialogClose() {
+  const el = compareTabsDialogRef.value;
+  if (el) el.returnValue = '';
+  compareTwoTabsOpen.value = false;
+}
+
+function isPointerOutsideDialog(ev: PointerEvent, dialog: HTMLDialogElement): boolean {
+  const rect = dialog.getBoundingClientRect();
+  return (
+    ev.clientX < rect.left ||
+    ev.clientX > rect.right ||
+    ev.clientY < rect.top ||
+    ev.clientY > rect.bottom
+  );
+}
+
+function onCompareTabsPointerDown(ev: PointerEvent) {
+  if (typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype) return;
+  const el = compareTabsDialogRef.value;
+  if (!el || !el.open) return;
+  compareDialogPressedOutside = isPointerOutsideDialog(ev, el);
+}
+
+function onCompareTabsPointerUp(ev: PointerEvent) {
+  if (typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype) return;
+  const el = compareTabsDialogRef.value;
+  if (!el || !el.open) return;
+  const shouldClose = compareDialogPressedOutside && isPointerOutsideDialog(ev, el);
+  compareDialogPressedOutside = false;
+  if (shouldClose) {
+    closeCompareTwoTabsModal();
+  }
+}
+
+function swapCompareTwoTabsSelection() {
+  const prevA = compareTabAId.value;
+  const prevASide = compareTabASide.value;
+  const prevB = compareTabBId.value;
+  const prevBSide = compareTabBSide.value;
+  compareTabAId.value = prevB;
+  compareTabBId.value = prevA;
+  void nextTick(() => {
+    compareTabASide.value = prevBSide;
+    compareTabBSide.value = prevASide;
+  });
+}
+
+function describeTabCompareSource(src: ExtractedTabSource | null): string {
+  if (!src) return tr('未选择标签页', 'No tab selected');
+  if (src.path) return src.path;
+  if (src.inlineText !== undefined) {
+    return `${tr('内联草稿文本', 'Inline scratchpad')} (${src.inlineText.length})`;
+  }
+  return tr('空会话（打开后可继续输入或拖入目标）', 'Empty session (ready to pick or drop target)');
+}
+
+function launchCompareTwoTabs() {
+  const srcA = compareTabASource.value;
+  const srcB = compareTabBSource.value;
+  if (!srcA || !srcB || nonHomeTabs.value.length < 2) {
+    notify(
+      tr('请先打开至少 2 个会话标签页以直接对比', 'Open at least 2 session tabs to compare directly'),
+      'info',
+    );
+    return;
+  }
+  const targetKind = compareTwoTabsTargetKind.value;
+  const title = `${srcA.label} ⇄ ${srcB.label}`;
+  closeCompareTwoTabsModal();
+  if (targetKind === 'folderCompare') {
+    openTab('folderCompare', srcA.path, srcB.path, title);
+  } else {
+    openTab('textCompare', srcA.path, srcB.path, title, undefined, undefined, {
+      initialLeftText: srcA.path ? undefined : srcA.inlineText,
+      initialRightText: srcB.path ? undefined : srcB.inlineText,
+      initialLeftLabel: srcA.path ? undefined : srcA.label,
+      initialRightLabel: srcB.path ? undefined : srcB.label,
+    });
+  }
+  notify(`${tr('已打开标签直接对比', 'Opened direct tab comparison')}: ${title}`, 'success');
+}
+
+watch(compareTwoTabsOpen, async (open) => {
+  if (!open) return;
+  await nextTick();
+  const el = compareTabsDialogRef.value;
+  if (el && !el.open) {
+    if (typeof el.showModal === 'function') {
+      try {
+        el.showModal();
+      } catch {
+        el.setAttribute('open', '');
+      }
+    } else {
+      el.setAttribute('open', '');
+    }
+  }
+  compareTabASelectRef.value?.focus();
+});
+
+watch(activeModal, async (next) => {
+  if (next === 'palette') {
+    paletteQuery.value = '';
+    activeCmdIndex.value = 0;
+    await nextTick();
+    paletteInputRef.value?.focus();
+  }
+});
+
 function startSplitResize(ev: PointerEvent) {
   if (!isSplitViewRendered.value) return;
   const mainEl = (ev.currentTarget as HTMLElement | null)?.parentElement;
@@ -1949,11 +2213,514 @@ async function handleSkipUpdateVersion() {
   await updatePrefs({ ...store.value.preferences, skippedUpdateVersion: ver }, true);
 }
 
+interface PaletteCommandDef {
+  id: string;
+  label: string;
+  subtitle?: string;
+  icon: string;
+  badge?: string;
+  kbd?: string;
+  keywords?: string;
+}
+
+type WorkbenchPaletteEntry =
+  | {
+      kind: 'command';
+      key: string;
+      id: string;
+      label: string;
+      subtitle?: string;
+      icon: string;
+      badge?: string;
+      kbd?: string;
+      keywords: string;
+    }
+  | {
+      kind: 'openTab';
+      key: string;
+      tab: WorkbenchTab;
+      label: string;
+      subtitle: string;
+      icon: string;
+      badge: string;
+      kbd?: string;
+      keywords: string;
+    }
+  | {
+      kind: 'saved';
+      key: string;
+      session: SavedSession;
+      label: string;
+      subtitle: string;
+      icon: string;
+      badge: string;
+      kbd?: string;
+      keywords: string;
+    }
+  | {
+      kind: 'recent';
+      key: string;
+      recent: RecentComparison;
+      label: string;
+      subtitle: string;
+      icon: string;
+      badge: string;
+      kbd?: string;
+      keywords: string;
+    };
+
+const paletteCommands = computed<PaletteCommandDef[]>(() => {
+  const openCount = nonHomeTabs.value.length;
+  const activeSession = activeTab.value && activeTab.value.kind !== 'home' ? activeTab.value : null;
+  const list: PaletteCommandDef[] = [
+    // High-value v1.11–v1.13 Workbench Power Actions
+    {
+      id: 'action:compareTwoTabs',
+      label: tr('对比两个已打开标签', 'Compare Two Open Tabs'),
+      subtitle:
+        openCount >= 2
+          ? tr('从当前已打开标签中任选两个直接发起文本或文件夹对比', 'Pick any two open tabs to compare directly as text or folders')
+          : tr('打开至少 2 个会话标签页后可直接交叉对比', 'Open at least 2 session tabs to compare them directly'),
+      icon: 'swap',
+      badge: tr('工作台', 'Workbench'),
+      keywords: 'compareTwoTabs compare two open tabs cross tab diff 对比 两个 已打开 标签',
+    },
+    {
+      id: 'action:toggleSplitWorkbench',
+      label: tr('切换双会话分屏对照', 'Toggle Dual-Session Split Workbench'),
+      subtitle: isSplitViewRendered.value
+        ? tr('当前处于双窗格分屏对照，点击恢复单窗格', 'Split workbench is active — toggle off to single pane')
+        : tr('在同一窗口左右并排对照查看两个独立会话', 'Compare two independent sessions side by side in one window'),
+      icon: 'textCompare',
+      badge: isSplitViewRendered.value ? tr('已开启', 'ON') : tr('分屏', 'Split'),
+      keywords: 'toggleSplitWorkbench split workbench dual session pane 分屏 双会话 对照 并排',
+    },
+    ...(!isHarmony.value
+      ? [
+          {
+            id: 'action:detachActiveTab',
+            label: tr('分离当前标签到独立窗口', 'Detach Current Tab to New Window'),
+            subtitle: activeSession
+              ? activeSession.title
+              : tr('将当前活跃对比标签页拆分为独立窗口查看', 'Tear off the active session tab into its own window'),
+            icon: 'externalLink',
+            badge: tr('窗口', 'Window'),
+            keywords: 'detachActiveTab detach tear off tab new window 分离 当前 标签 独立窗口 新窗口',
+          },
+        ]
+      : []),
+    {
+      id: 'new:tableCompare',
+      label: tr('打开 SQLite / Parquet / 在线数据库表格对比', 'Open SQLite / Parquet / Live Database Table Compare'),
+      subtitle: tr(
+        '支持 .sqlite / .db / .parquet / Excel / CSV 与 PostgreSQL / MySQL 库结构及表数据对比',
+        'Compare .sqlite / .db / .parquet / Excel / CSV sheets and live PostgreSQL / MySQL schemas & tables',
+      ),
+      icon: 'tableCompare',
+      badge: tr('数据表', 'Table / DB'),
+      keywords: 'tableCompare sqlite parquet live database db postgres mysql table sql xlsx csv jsonl 表格 在线数据库 库结构',
+    },
+    {
+      id: 'new:pictureCompare',
+      label: tr('打开视频 / 音频 / 图片视觉对比', 'Open Video / Audio / Image Visual Compare'),
+      subtitle: tr(
+        '支持 MP4 / WebM 逐帧差异、WAV 音频波形、像素容差图与色盲视觉模拟',
+        'Frame-by-frame MP4 / WebM video diff, WAV audio waveform, pixel tolerance & vision filter',
+      ),
+      icon: 'pictureCompare',
+      badge: tr('音视频/图', 'Media'),
+      keywords: 'pictureCompare video audio image visual picture mp4 webm mov wav png svg tiff gif colorblind 视频 音频 图片 视觉 逐帧 波形',
+    },
+    {
+      id: 'new:registryCompare',
+      label: tr('打开注册表对比 (.reg / 实时分支)', 'Open Registry Compare (.reg / Live Hive)'),
+      subtitle: tr(
+        '对比 .reg 导出文件或本地注册表分支，支持键值编辑与双向同步',
+        'Compare .reg export files or live registry hives with typed value editing and sync',
+      ),
+      icon: 'sliders',
+      badge: tr('系统', 'Registry'),
+      keywords: 'registryCompare registry reg hive key value 注册表 对比 实时分支 键值',
+    },
+    {
+      id: 'new:hexCompare',
+      label: tr('打开十六进制 / 三方二进制对比与字节检视', 'Open 3-Way Hex & Binary Inspector Compare'),
+      subtitle: tr(
+        '分页字节对比、三方二进制合并、通配符搜索、高级数据检视与 IPS/BPS 补丁',
+        'Paged byte diff, 3-way hex merge, wildcard search, extended inspector & IPS/BPS patches',
+      ),
+      icon: 'hexCompare',
+      badge: tr('二进制', '3-Way Hex'),
+      keywords: 'hexCompare hex 3-way three way binary bytes wildcard inspector ips bps 十六进制 三方 二进制 字节 检视',
+    },
+    ...(!isMacAppStore.value
+      ? [
+          {
+            id: 'new:gitCompare',
+            label: tr('打开 Git 审查工作台（二分排错 / 标签 / 补丁）', 'Open Git Workbench (Bisect / Tags / Patches)'),
+            subtitle: tr(
+              '分支提交差异树、Git Bisect 二分排错、标签管理、Worktree 与三方冲突消解',
+              'Branch/commit diff tree, Git Bisect, Tag manager, Worktrees & 3-way conflict resolution',
+            ),
+            icon: 'gitCompare',
+            badge: 'Git',
+            keywords: 'gitCompare git workbench branch commit bisect tag stash blame worktree format-patch 工作台 分支 二分 标签 补丁',
+          },
+        ]
+      : []),
+    {
+      id: 'new:patchApply',
+      label: tr('打开补丁预览与应用 (Unified / 目录补丁)', 'Open Patch Apply & Preview (Unified / Directory)'),
+      subtitle: tr(
+        '模糊上下文对齐、差异块预览、反向撤销与原子目录补丁应用',
+        'Fuzz context matching, hunk preview, reverse mode & atomic directory patch apply',
+      ),
+      icon: 'patchApply',
+      badge: tr('补丁', 'Patch'),
+      keywords: 'patchApply patch apply diff unified directory hunk fuzz 补丁 应用 预览',
+    },
+    ...(!isHarmony.value && isTauriRuntime()
+      ? [
+          {
+            id: 'action:remoteConnect',
+            label: tr('打开远程对比连接 (FTP / SFTP / WebDAV / S3)', 'Open Remote Compare (FTP / SFTP / WebDAV / S3)'),
+            subtitle: tr('直连远程服务器或网盘进行文件夹比对与断点续传同步', 'Connect directly to remote servers or drives for diff & resumable sync'),
+            icon: 'globe',
+            badge: tr('远程', 'Remote'),
+            keywords: 'remoteConnect remote ftp ftps sftp webdav s3 smb svn 远程 连接 同步',
+          },
+        ]
+      : []),
+    // Core Session Launchers
+    {
+      id: 'new:folderCompare',
+      label: `${t('cmdNewPrefix')}${t('folderCompare')}`,
+      subtitle: tr('支持 .gitignore 过滤、压缩包内对比、视觉回归画廊与摘要导出', 'Supports .gitignore rules, archives, image regression gallery & summaries'),
+      icon: 'folderCompare',
+      keywords: 'folderCompare folder dir archive zip gitignore gallery 文件夹 目录 对比',
+    },
+    {
+      id: 'new:folderSync',
+      label: `${t('cmdNewPrefix')}${t('folderSync')}`,
+      subtitle: tr('单向/镜像/双向同步，支持冲突自动策略与双副本保留', 'Update, mirror, or two-way sync with conflict auto-resolution policies'),
+      icon: 'folderSync',
+      keywords: 'folderSync sync mirror conflict policy 文件夹 同步 冲突',
+    },
+    {
+      id: 'new:folderMerge',
+      label: `${t('cmdNewPrefix')}${t('folderMerge')}`,
+      icon: 'folderMerge',
+      keywords: 'folderMerge 3-way three way merge 文件夹 三方 合并',
+    },
+    {
+      id: 'new:textCompare',
+      label: `${t('cmdNewPrefix')}${t('textCompare')}`,
+      subtitle: tr('行/词级高亮、跨格式 JSON/YAML/TOML/INI 配置对比与文档结构对比', 'Line/word diff, cross-format JSON/YAML/TOML/INI compare & document structure diff'),
+      icon: 'textCompare',
+      keywords: 'textCompare text code json yaml toml ini docx pdf ofd epub cross format 文本 代码 跨格式 文档',
+    },
+    {
+      id: 'new:textEdit',
+      label: `${t('cmdNewPrefix')}${tr('单文件编辑', 'Text Edit')}`,
+      icon: 'edit',
+      keywords: 'textEdit edit standalone editor 单文件 编辑',
+    },
+    {
+      id: 'new:textMerge',
+      label: `${t('cmdNewPrefix')}${t('textMerge')}`,
+      subtitle: tr('三路代码合并，支持仅看冲突块与正则自动消解规则', '3-way text merge with only-conflicts filter & regex auto-resolve rules'),
+      icon: 'textMerge',
+      keywords: 'textMerge 3-way three way merge conflict regex 三方 文本 合并 冲突',
+    },
+    {
+      id: 'action:clipboardCompare',
+      label: t('clipboardCompare'),
+      icon: 'clipboard',
+      kbd: 'Ctrl+Shift+V',
+      keywords: 'clipboardCompare clipboard paste scratchpad 剪贴板 快速 对比',
+    },
+    {
+      id: 'modal:duplicates',
+      label: `${t('cmdToolPrefix')}${t('duplicateFinder')} (SHA-256)`,
+      icon: 'duplicate',
+      keywords: 'duplicates duplicate finder sha256 重复 文件 扫描',
+    },
+    // Tab & Workspace Management
+    { id: 'tab:home', label: t('cmdGoHome'), icon: 'home', keywords: 'home start 首页' },
+    { id: 'tab:reopenClosed', label: t('cmdReopenClosed'), icon: 'refresh', kbd: 'Ctrl+Shift+T', keywords: 'reopen closed tab 恢复 关闭 标签' },
+    { id: 'tab:duplicateActive', label: t('cmdDuplicateTab'), icon: 'copy', keywords: 'duplicate tab 复制 标签' },
+    { id: 'tab:closeActive', label: t('cmdCloseActive'), icon: 'close', kbd: 'Ctrl+W', keywords: 'close tab 关闭 当前 标签' },
+    { id: 'tab:closeOthers', label: t('cmdCloseOthers'), icon: 'close', keywords: 'close others 关闭 其他 标签' },
+    { id: 'tab:closeAll', label: t('cmdCloseAll'), icon: 'close', keywords: 'close all 关闭 全部 标签' },
+    { id: 'sessions:export', label: t('cmdExportSessions'), icon: 'download', keywords: 'export sessions json 导出 会话' },
+    { id: 'sessions:import', label: t('cmdImportSessions'), icon: 'folder', keywords: 'import sessions json 导入 会话' },
+    // Built-in Demos
+    { id: 'demo:folderCompare', label: `${t('cmdDemoPrefix')}${t('folderCompare')}`, icon: 'sparkle', keywords: 'demo folderCompare 演示 文件夹' },
+    { id: 'demo:folderMerge', label: `${t('cmdDemoPrefix')}${t('folderMerge')}`, icon: 'sparkle', keywords: 'demo folderMerge 演示 三方文件夹' },
+    { id: 'demo:textCompare', label: `${t('cmdDemoPrefix')}${t('textCompare')}`, icon: 'sparkle', keywords: 'demo textCompare 演示 文本' },
+    { id: 'demo:textMerge', label: `${t('cmdDemoPrefix')}${t('textMerge')}`, icon: 'sparkle', keywords: 'demo textMerge 演示 三方文本' },
+    { id: 'demo:patchApply', label: `${t('cmdDemoPrefix')}${t('patchApply')}`, icon: 'sparkle', keywords: 'demo patchApply 演示 补丁' },
+    { id: 'demo:tableCompare', label: `${t('cmdDemoPrefix')}${t('tableCompare')}`, icon: 'sparkle', keywords: 'demo tableCompare 演示 表格' },
+    { id: 'demo:hexCompare', label: `${t('cmdDemoPrefix')}${t('hexCompare')}`, icon: 'sparkle', keywords: 'demo hexCompare 演示 十六进制' },
+    { id: 'demo:pictureCompare', label: `${t('cmdDemoPrefix')}${t('pictureCompare')}`, icon: 'sparkle', keywords: 'demo pictureCompare 演示 图片' },
+    ...(!isMacAppStore.value
+      ? [{ id: 'demo:gitCompare', label: `${t('cmdDemoPrefix')}${t('gitCompare')}`, icon: 'sparkle', keywords: 'demo gitCompare 演示 git' }]
+      : []),
+    // Appearance & Preferences
+    { id: 'theme:auto', label: `${t('cmdThemePrefix')}${t('themeAuto')}`, icon: 'sun', keywords: 'theme auto system 主题 跟随系统' },
+    { id: 'theme:light', label: `${t('cmdThemePrefix')}${t('themeLight')}`, icon: 'sun', keywords: 'theme light 主题 浅色' },
+    { id: 'theme:dark', label: `${t('cmdThemePrefix')}${t('themeDark')}`, icon: 'moon', keywords: 'theme dark 主题 深色' },
+    { id: 'theme:eyecare', label: `${t('cmdThemePrefix')}${t('themeEyecare')}`, icon: 'leaf', keywords: 'theme eyecare green 主题 护眼' },
+    { id: 'lang:toggle', label: t('cmdToggleLang'), icon: 'globe', keywords: 'language locale 切换 语言' },
+    { id: 'modal:preferences', label: t('cmdOpenPrefs'), icon: 'settings', kbd: 'Ctrl+,', keywords: 'preferences settings 偏好 设置' },
+    { id: 'modal:shortcuts', label: t('cmdOpenShortcuts'), icon: 'keyboard', kbd: 'F1', keywords: 'shortcuts keybindings 快捷键' },
+    { id: 'modal:about', label: isHarmony.value ? t('privacyAndAbout') : t('about'), icon: 'check', keywords: 'about license privacy 关于 授权 隐私' },
+  ];
+  if (!isHarmony.value) {
+    if (!isMacAppStore.value) {
+      list.push({ id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update', keywords: 'check updates version 检查 更新' });
+    }
+    list.push({ id: 'action:exportDiagnostics', label: t('cmdExportDiagnostics'), icon: 'download', keywords: 'export diagnostics logs 导出 诊断' });
+  }
+  return list;
+});
+
+const paletteEntries = computed<WorkbenchPaletteEntry[]>(() => {
+  const entries: WorkbenchPaletteEntry[] = paletteCommands.value.map((c) => ({
+    kind: 'command',
+    key: `cmd:${c.id}`,
+    id: c.id,
+    label: c.label,
+    subtitle: c.subtitle,
+    icon: c.icon,
+    badge: c.badge,
+    kbd: c.kbd,
+    keywords: c.keywords ?? '',
+  }));
+
+  for (const tb of nonHomeTabs.value) {
+    const pair = [tb.leftPath, tb.rightPath].filter(Boolean).join(' ⇄ ');
+    entries.push({
+      kind: 'openTab',
+      key: `open:${tb.id}`,
+      tab: tb,
+      label: tb.title || sessionKindLabel(tb.kind),
+      subtitle: pair || sessionKindLabel(tb.kind),
+      icon: sessionIconName(tb.kind),
+      badge: tr('已打开', 'Open Tab'),
+      keywords: `${tb.kind} ${sessionKindLabel(tb.kind)} ${tb.title} ${tb.leftPath} ${tb.rightPath}`,
+    });
+  }
+
+  for (const s of store.value.sessions ?? []) {
+    if (isMacAppStore.value && s.kind === 'gitCompare') continue;
+    const pair = [s.leftPath, s.rightPath].filter(Boolean).join(' ⇄ ');
+    const subtitle = s.folder ? `${s.folder} · ${pair}` : pair;
+    entries.push({
+      kind: 'saved',
+      key: `saved:${s.id}`,
+      session: s,
+      label: s.name || pair || sessionKindLabel(s.kind),
+      subtitle,
+      icon: sessionIconName(s.kind),
+      badge: t('cmdSavedBadge'),
+      keywords: `${s.name} ${s.folder} ${s.notes} ${s.kind} ${sessionKindLabel(s.kind)} ${s.leftPath} ${s.rightPath} ${s.basePath ?? ''}`,
+    });
+  }
+
+  for (const r of store.value.recents ?? []) {
+    if (isMacAppStore.value && r.kind === 'gitCompare') continue;
+    const leftName = basename(r.leftPath) || r.leftPath;
+    const rightName = basename(r.rightPath) || r.rightPath;
+    const label = [leftName, rightName].filter(Boolean).join(' ⇄ ') || sessionKindLabel(r.kind);
+    const subtitle = [r.leftPath, r.rightPath].filter(Boolean).join(' ⇄ ');
+    entries.push({
+      kind: 'recent',
+      key: `recent:${r.id}`,
+      recent: r,
+      label,
+      subtitle,
+      icon: sessionIconName(r.kind),
+      badge: t('cmdRecentBadge'),
+      keywords: `${r.kind} ${sessionKindLabel(r.kind)} ${r.leftPath} ${r.rightPath} ${r.basePath ?? ''}`,
+    });
+  }
+
+  return entries;
+});
+
+function fuzzySubsequenceScore(needleLower: string, haystackRaw: string): number {
+  if (!needleLower || !haystackRaw || needleLower.length > haystackRaw.length) return 0;
+  let ni = 0;
+  let score = 0;
+  let consecutive = 0;
+  let firstIdx = -1;
+  let lastIdx = -1;
+  for (let hi = 0; hi < haystackRaw.length && ni < needleLower.length; hi++) {
+    const hc = haystackRaw[hi];
+    if (hc.toLowerCase() === needleLower[ni]) {
+      if (firstIdx < 0) firstIdx = hi;
+      const prev = hi > 0 ? haystackRaw[hi - 1] : '';
+      const isBoundary =
+        hi === 0 ||
+        prev === ' ' ||
+        prev === '/' ||
+        prev === '-' ||
+        prev === '_' ||
+        prev === ':' ||
+        prev === '.' ||
+        (prev >= 'a' && prev <= 'z' && hc >= 'A' && hc <= 'Z');
+      consecutive = lastIdx === hi - 1 ? consecutive + 1 : 1;
+      score += 10 + (consecutive > 1 ? consecutive * 8 : 0) + (isBoundary ? 14 : 0);
+      lastIdx = hi;
+      ni++;
+    }
+  }
+  if (ni < needleLower.length) return 0;
+  const span = lastIdx - firstIdx + 1;
+  if (needleLower.length >= 2 && span > Math.max(needleLower.length * 4, 24) && score < needleLower.length * 20) {
+    return 0;
+  }
+  return Math.max(1, score - Math.max(0, span - needleLower.length));
+}
+
+function scorePaletteToken(tok: string, entry: WorkbenchPaletteEntry): number {
+  let best = 0;
+  if (entry.kind === 'command') {
+    const idLower = entry.id.toLowerCase();
+    if (idLower === tok) return 1200;
+    if (idLower.includes(tok)) best = Math.max(best, 720);
+    else if (tok.length >= 2) {
+      const idFuzzy = fuzzySubsequenceScore(tok, entry.id);
+      if (idFuzzy > 0) best = Math.max(best, 140 + idFuzzy);
+    }
+  }
+  const labelLower = entry.label.toLowerCase();
+  if (labelLower === tok) return Math.max(best, 1000);
+  if (labelLower.startsWith(tok)) best = Math.max(best, 600);
+  else if (labelLower.includes(tok)) best = Math.max(best, 420);
+  else if (tok.length >= 2) {
+    const labelFuzzy = fuzzySubsequenceScore(tok, entry.label);
+    if (labelFuzzy > 0) best = Math.max(best, 120 + labelFuzzy);
+  }
+  if (entry.subtitle) {
+    const subLower = entry.subtitle.toLowerCase();
+    if (subLower.includes(tok)) best = Math.max(best, 260);
+  }
+  if (entry.keywords) {
+    const kwLower = entry.keywords.toLowerCase();
+    if (kwLower.includes(tok)) best = Math.max(best, 220);
+    else if (tok.length >= 2) {
+      for (const word of entry.keywords.split(/\s+/)) {
+        const wf = fuzzySubsequenceScore(tok, word);
+        if (wf > 0) {
+          best = Math.max(best, 80 + wf);
+          break;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+const filteredPaletteEntries = computed<WorkbenchPaletteEntry[]>(() => {
+  const q = paletteQuery.value.trim().toLowerCase();
+  if (!q) {
+    const cmds = paletteEntries.value.filter((item) => item.kind === 'command');
+    const open = paletteEntries.value.filter((item) => item.kind === 'openTab').slice(0, 4);
+    const saved = paletteEntries.value.filter((item) => item.kind === 'saved').slice(0, 6);
+    const recents = paletteEntries.value.filter((item) => item.kind === 'recent').slice(0, 6);
+    return [...cmds, ...open, ...saved, ...recents];
+  }
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const scored: Array<{ entry: WorkbenchPaletteEntry; score: number; idx: number }> = [];
+  paletteEntries.value.forEach((entry, idx) => {
+    let total = 0;
+    for (const tok of tokens) {
+      const s = scorePaletteToken(tok, entry);
+      if (s <= 0) return;
+      total += s;
+    }
+    scored.push({ entry, score: total, idx });
+  });
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return scored.map((item) => item.entry);
+});
+
+watch(filteredPaletteEntries, (list) => {
+  if (activeCmdIndex.value >= list.length) {
+    activeCmdIndex.value = Math.max(0, list.length - 1);
+  }
+});
+
+function scrollActiveCmdIntoView() {
+  void nextTick(() => {
+    const el = cmdListRef.value?.querySelector<HTMLElement>('.cmd-item.selected');
+    el?.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function executePaletteEntry(entry: WorkbenchPaletteEntry) {
+  activeModal.value = null;
+  if (entry.kind === 'command') {
+    handleCommand(entry.id);
+  } else if (entry.kind === 'openTab') {
+    selectTab(entry.tab.id);
+  } else if (entry.kind === 'saved') {
+    openSavedSession(entry.session);
+  } else {
+    openRecentSession(entry.recent);
+  }
+}
+
+function handlePaletteKeydown(ev: KeyboardEvent) {
+  const len = filteredPaletteEntries.value.length;
+  if (len === 0) return;
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    activeCmdIndex.value = (activeCmdIndex.value + 1) % len;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    activeCmdIndex.value = (activeCmdIndex.value - 1 + len) % len;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'Home') {
+    ev.preventDefault();
+    activeCmdIndex.value = 0;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'End') {
+    ev.preventDefault();
+    activeCmdIndex.value = len - 1;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    const chosen = filteredPaletteEntries.value[activeCmdIndex.value];
+    if (chosen) {
+      executePaletteEntry(chosen);
+    }
+  }
+}
+
 function handleCommand(cmdId: string) {
   if (cmdId.startsWith('new:')) {
     openTab(cmdId.slice(4) as SessionKind);
   } else if (cmdId.startsWith('demo:')) {
     void launchDemo(cmdId.slice(5) as SessionKind);
+  } else if (cmdId === 'action:compareTwoTabs') {
+    openCompareTwoTabsModal();
+  } else if (cmdId === 'action:toggleSplitWorkbench') {
+    toggleSplitWorkbench();
+  } else if (cmdId === 'action:detachActiveTab') {
+    if (activeTabId.value !== 'home') {
+      void detachTabToWindow(activeTabId.value);
+    } else {
+      notify(
+        tr('请先切换到一个对比标签页再分离到独立窗口', 'Switch to a comparison tab first to detach it into a new window'),
+        'info',
+      );
+    }
+  } else if (cmdId === 'action:remoteConnect') {
+    remoteModalOpen.value = true;
   } else if (cmdId === 'action:clipboardCompare') {
     void launchClipboardCompare();
   } else if (cmdId === 'action:checkUpdates') {
@@ -2651,6 +3418,7 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
   const anyModalOpen = Boolean(
     hasAppDialog ||
       activeModal.value ||
+      compareTwoTabsOpen.value ||
       checkoutModalOpen.value ||
       feedbackOpen.value ||
       remoteModalOpen.value,
@@ -2661,6 +3429,7 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
     if (toolsMenuOpen.value) toolsMenuOpen.value = false;
     else if (localeMenuOpen.value) localeMenuOpen.value = false;
     else if (tabCtxMenu.value) tabCtxMenu.value = null;
+    else if (compareTwoTabsOpen.value) closeCompareTwoTabsModal();
     else if (checkoutModalOpen.value) checkoutModalOpen.value = false;
     else if (feedbackOpen.value) feedbackOpen.value = false;
     else if (remoteModalOpen.value) remoteModalOpen.value = false;
@@ -4038,6 +4807,19 @@ onBeforeUnmount(() => {
         <Icon name="plus" :size="13" />
       </button>
       <button
+        v-if="nonHomeTabs.length >= 2"
+        type="button"
+        class="btn ghost sm wb-compare-tabs-btn"
+        data-testid="btn-compare-two-tabs"
+        style="margin-bottom: 3px"
+        :title="tr('对比两个已打开标签', 'Compare Two Open Tabs')"
+        :aria-label="tr('对比两个已打开标签', 'Compare Two Open Tabs')"
+        @click="openCompareTwoTabsModal()"
+      >
+        <Icon name="swap" :size="12" />
+        <span>{{ tr('对比两个标签', 'Compare Two Tabs') }}</span>
+      </button>
+      <button
         v-if="nonHomeTabs.length >= 2 || splitWorkbenchActive"
         type="button"
         class="btn ghost sm wb-split-toggle-btn"
@@ -4087,6 +4869,15 @@ onBeforeUnmount(() => {
         @click="detachTabToWindow(tabCtxMenu.tabId); tabCtxMenu = null"
       >
         <span>{{ tr('分离到独立窗口', 'Detach to Window') }}</span>
+      </button>
+      <button
+        v-if="nonHomeTabs.length >= 2"
+        type="button"
+        class="wb-tab-ctx-item"
+        :disabled="tabCtxMenu.tabId === 'home'"
+        @click="openCompareTwoTabsModal(tabCtxMenu.tabId); tabCtxMenu = null"
+      >
+        <span>{{ tr('对比两个已打开标签…', 'Compare Two Open Tabs…') }}</span>
       </button>
       <button
         v-if="nonHomeTabs.length >= 2"
@@ -4524,9 +5315,252 @@ onBeforeUnmount(() => {
       </div>
     </footer>
 
+    <!-- Expanded Ctrl+K Command Palette (instant fuzzy filtering across v1.11–v1.13 power workflows, tabs & sessions) -->
+    <div
+      v-if="activeModal === 'palette'"
+      class="modal-backdrop"
+      @mousedown.self="activeModal = null"
+    >
+      <div
+        class="modal-card wb-palette-card"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="t('commandPalette')"
+        data-testid="command-palette-modal"
+      >
+        <div class="modal-header">
+          <span class="wb-palette-head-title">
+            <Icon name="search" :size="15" />
+            <span>{{ t('commandPalette') }} (Ctrl+K)</span>
+          </span>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :title="t('close')"
+            :aria-label="t('close')"
+            @click="activeModal = null"
+          >
+            <Icon name="close" :size="14" />
+          </button>
+        </div>
+        <div class="modal-body wb-palette-body">
+          <input
+            ref="paletteInputRef"
+            v-model="paletteQuery"
+            class="input wb-palette-input"
+            data-testid="input-command-palette"
+            :placeholder="tr('模糊搜索命令、工作流、已打开标签或会话路径…', 'Fuzzy search commands, workflows, open tabs, or sessions…')"
+            :aria-label="t('commandPalette')"
+            @keydown="handlePaletteKeydown"
+          />
+          <div ref="cmdListRef" class="cmd-list" role="listbox">
+            <button
+              v-for="(c, idx) in filteredPaletteEntries"
+              :key="c.key"
+              type="button"
+              class="cmd-item"
+              :class="{ selected: idx === activeCmdIndex }"
+              :data-cmd-id="c.kind === 'command' ? c.id : undefined"
+              role="option"
+              :aria-selected="idx === activeCmdIndex"
+              @mouseenter="activeCmdIndex = idx"
+              @click="executePaletteEntry(c)"
+            >
+              <Icon :name="c.icon" :size="14" style="flex-shrink: 0" />
+              <span class="cmd-main">
+                <span class="cmd-title">{{ c.label }}</span>
+                <span v-if="c.subtitle" class="cmd-sub mono">{{ c.subtitle }}</span>
+              </span>
+              <span v-if="c.badge" class="cmd-badge" :class="c.kind">{{ c.badge }}</span>
+              <kbd v-if="c.kbd" class="cmd-kbd">{{ c.kbd }}</kbd>
+            </button>
+            <div v-if="filteredPaletteEntries.length === 0" class="cmd-empty">{{ t('cmdNoMatches') }}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Compare Two Open Tabs Native Modal Dialog (supports light dismiss & Esc) -->
+    <dialog
+      v-if="compareTwoTabsOpen"
+      ref="compareTabsDialogRef"
+      class="modal-card wb-native-dialog wb-compare-tabs-dialog"
+      data-testid="compare-two-tabs-modal"
+      v-bind="DIALOG_LIGHT_DISMISS_ATTRS"
+      aria-labelledby="compare-two-tabs-title"
+      @close="onCompareTabsDialogClose"
+      @pointerdown="onCompareTabsPointerDown"
+      @pointerup="onCompareTabsPointerUp"
+    >
+      <div class="modal-header">
+        <h1 id="compare-two-tabs-title" class="wb-dialog-heading">
+          <Icon name="swap" :size="15" />
+          <span>{{ tr('对比两个已打开标签', 'Compare Two Open Tabs') }}</span>
+        </h1>
+        <button
+          type="button"
+          class="btn ghost sm"
+          :title="t('close')"
+          :aria-label="t('close')"
+          @click="closeCompareTwoTabsModal"
+        >
+          <Icon name="close" :size="14" />
+        </button>
+      </div>
+      <form class="modal-body wb-ct-body" @submit.prevent="launchCompareTwoTabs">
+        <div v-if="nonHomeTabs.length < 2" class="wb-ct-empty-notice">
+          <Icon name="textCompare" :size="18" />
+          <span>
+            {{
+              tr(
+                '当前打开的会话标签页少于 2 个。请先打开至少两个文件或文件夹标签页，再使用此功能直接交叉对比。',
+                'Fewer than 2 session tabs are currently open. Open at least two file or folder tabs to compare them directly.',
+              )
+            }}
+          </span>
+        </div>
+
+        <template v-else>
+          <p class="wb-ct-hint">
+            {{
+              tr(
+                '从当前已打开的标签页中分别指定左侧与右侧目标，自动提取其主路径或草稿文本并打开全新对比会话。',
+                'Choose two currently open tabs to extract their primary paths or inline scratchpad text into a fresh comparison session.',
+              )
+            }}
+          </p>
+
+          <div class="wb-ct-picker-card">
+            <div class="wb-ct-label-row">
+              <label class="wb-ct-label" for="wb-compare-tab-a">
+                <span class="side-pill left">A</span>
+                <span>{{ tr('左侧标签', 'Tab A (Left)') }}</span>
+              </label>
+              <div v-if="compareTabASource?.hasAlternateRight" class="wb-ct-side-switch">
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :class="{ active: compareTabASide === 'primary' }"
+                  @click="compareTabASide = 'primary'"
+                >
+                  {{ tr('取左侧', 'Left') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :class="{ active: compareTabASide === 'right' }"
+                  @click="compareTabASide = 'right'"
+                >
+                  {{ tr('取右侧', 'Right') }}
+                </button>
+              </div>
+            </div>
+            <select
+              id="wb-compare-tab-a"
+              ref="compareTabASelectRef"
+              v-model="compareTabAId"
+              class="select wb-ct-select"
+              data-testid="select-compare-tab-a"
+              autofocus
+            >
+              <option v-for="tb in nonHomeTabs" :key="tb.id" :value="tb.id">
+                [{{ sessionKindLabel(tb.kind) }}] {{ tb.title || sessionKindLabel(tb.kind) }}
+              </option>
+            </select>
+            <div class="wb-ct-preview mono" :title="describeTabCompareSource(compareTabASource)">
+              {{ describeTabCompareSource(compareTabASource) }}
+            </div>
+          </div>
+
+          <div class="wb-ct-mid-bar">
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="btn-compare-tabs-swap"
+              :title="tr('互换标签 A 与标签 B', 'Swap Tab A and Tab B')"
+              @click="swapCompareTwoTabsSelection"
+            >
+              <Icon name="swap" :size="12" />
+              <span>{{ tr('互换左右', 'Swap Sides') }}</span>
+            </button>
+            <span class="stat-pill blue" data-testid="compare-tabs-target-kind">
+              <Icon :name="compareTwoTabsTargetKind" :size="12" />
+              <span>
+                {{
+                  compareTwoTabsTargetKind === 'folderCompare'
+                    ? tr('将打开：文件夹对比', 'Mode: Folder Compare')
+                    : tr('将打开：文本对比', 'Mode: Text Compare')
+                }}
+              </span>
+            </span>
+          </div>
+
+          <div class="wb-ct-picker-card">
+            <div class="wb-ct-label-row">
+              <label class="wb-ct-label" for="wb-compare-tab-b">
+                <span class="side-pill right">B</span>
+                <span>{{ tr('右侧标签', 'Tab B (Right)') }}</span>
+              </label>
+              <div v-if="compareTabBSource?.hasAlternateRight" class="wb-ct-side-switch">
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :class="{ active: compareTabBSide === 'primary' }"
+                  @click="compareTabBSide = 'primary'"
+                >
+                  {{ tr('取左侧', 'Left') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :class="{ active: compareTabBSide === 'right' }"
+                  @click="compareTabBSide = 'right'"
+                >
+                  {{ tr('取右侧', 'Right') }}
+                </button>
+              </div>
+            </div>
+            <select
+              id="wb-compare-tab-b"
+              v-model="compareTabBId"
+              class="select wb-ct-select"
+              data-testid="select-compare-tab-b"
+            >
+              <option v-for="tb in nonHomeTabs" :key="tb.id" :value="tb.id">
+                [{{ sessionKindLabel(tb.kind) }}] {{ tb.title || sessionKindLabel(tb.kind) }}
+              </option>
+            </select>
+            <div class="wb-ct-preview mono" :title="describeTabCompareSource(compareTabBSource)">
+              {{ describeTabCompareSource(compareTabBSource) }}
+            </div>
+          </div>
+
+          <div v-if="compareTwoTabsSameSelection" class="wb-ct-warn">
+            {{ tr('提示：两侧当前指向同一标签的同一侧目标。', 'Note: Both sides currently point to the same tab source.') }}
+          </div>
+        </template>
+
+        <div class="modal-footer wb-ct-footer">
+          <button type="button" class="btn" @click="closeCompareTwoTabsModal">
+            {{ t('cancel') }}
+          </button>
+          <button
+            type="button"
+            class="btn primary"
+            data-testid="btn-compare-tabs-confirm"
+            :disabled="nonHomeTabs.length < 2 || !compareTabASource || !compareTabBSource"
+            @click="launchCompareTwoTabs"
+          >
+            <Icon :name="compareTwoTabsTargetKind" :size="13" />
+            <span>{{ tr('立即发起对比', 'Compare Now') }}</span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- Modals (lazy-mounted only when opened to minimize cold-boot memory & parse cost) -->
     <Modals
-      v-if="activeModal !== null"
+      v-if="activeModal !== null && activeModal !== 'palette'"
       :modal="activeModal"
       :preferences="store.preferences"
       :app-info="appInfo"
@@ -4668,8 +5702,219 @@ onBeforeUnmount(() => {
   line-height: 1;
   flex-shrink: 0;
 }
-.wb-split-toggle-btn {
+.wb-split-toggle-btn,
+.wb-compare-tabs-btn {
   flex-shrink: 0;
+}
+.wb-palette-card {
+  width: 620px;
+}
+.wb-palette-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.wb-palette-body {
+  padding: 12px;
+}
+.wb-palette-input {
+  width: 100%;
+  height: 32px;
+  margin-bottom: 10px;
+}
+.cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 380px;
+  overflow-y: auto;
+}
+.cmd-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 6px;
+  text-align: start;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12.5px;
+}
+.cmd-item:hover,
+.cmd-item.selected {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.cmd-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cmd-title {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmd-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmd-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.cmd-badge.saved,
+.cmd-badge.openTab {
+  color: var(--accent-text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.cmd-kbd {
+  margin-inline-start: auto;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.82;
+  flex-shrink: 0;
+}
+.cmd-empty {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+dialog.wb-native-dialog:not([open]) {
+  display: none;
+}
+dialog.wb-native-dialog[open] {
+  display: flex;
+  padding: 0;
+  margin: auto;
+  color: var(--text-primary);
+}
+dialog.wb-native-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.wb-native-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+:global(:root[data-theme='dark']) dialog.wb-native-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.56);
+}
+.wb-compare-tabs-dialog {
+  width: 540px;
+}
+.wb-dialog-heading {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.wb-ct-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wb-ct-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.wb-ct-empty-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12.2px;
+  line-height: 1.55;
+}
+.wb-ct-picker-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+.wb-ct-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wb-ct-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.wb-ct-side-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.wb-ct-select {
+  width: 100%;
+  height: 30px;
+  font-size: 12px;
+}
+.wb-ct-preview {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-ct-mid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wb-ct-warn {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  font-size: 11.5px;
+}
+.wb-ct-footer {
+  margin: 4px -16px -16px;
 }
 .wb-split-bar {
   display: flex;

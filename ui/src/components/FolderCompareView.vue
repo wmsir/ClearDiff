@@ -7,6 +7,7 @@ import NestedArchiveModal, { type NestedArchiveModalState } from './folder/Neste
 import FolderInsightsModal from './folder/FolderInsightsModal.vue';
 import BatchScriptModal from './folder/BatchScriptModal.vue';
 import ChecksumManifestModal from './folder/ChecksumManifestModal.vue';
+import ImageGalleryModal from './folder/ImageGalleryModal.vue';
 import { localeTag, t, tr } from '../i18n';
 import { usePathAutocomplete } from '../composables/usePathAutocomplete';
 import {
@@ -25,6 +26,8 @@ import {
   diffTexts,
   exportFolderDiffCsv,
   exportFolderDiffHtml,
+  exportFolderDiffJsonSummary,
+  exportFolderDiffMarkdown,
   exportFolderDiffPatch,
   exportLinkedFolderHtmlReport,
   isHarmonyRuntime,
@@ -394,6 +397,7 @@ const normalizeUnicodeFilenames = ref(readBoolOpt('folderCompare.normalizeUnicod
 const ignoreFolderStructure = ref(readBoolOpt('folderCompare.ignoreFolderStructure', false));
 const compareExtendedAttrs = ref(readBoolOpt('folderCompare.compareExtendedAttrs', false));
 const compareWinAttributes = ref(readBoolOpt('folderCompare.compareWinAttributes', false));
+const respectGitignore = ref(readBoolOpt('folderCompare.respectGitignore', false));
 const ignoreDstOneHour = ref(readBoolOpt('folderCompare.ignoreDstOneHour', false));
 const timezoneOffsetHours = ref(readIntOpt('folderCompare.timezoneOffsetHours', -24, 24, 0));
 const archiveCompareMode = ref<ArchiveCompareMode>(readArchiveCompareModeOpt());
@@ -408,6 +412,8 @@ const ignoredRelPaths = ref<string[]>([]);
 const insightsModalOpen = ref(false);
 const batchScriptModalOpen = ref(false);
 const checksumModalOpen = ref(false);
+const imageGalleryModalOpen = ref(false);
+const copySummaryBusy = ref(false);
 const structureMenuOpen = ref(false);
 const copyStructureBusy = ref(false);
 
@@ -417,6 +423,7 @@ const activeRuleBadgeCount = computed(() => {
   if (ignoreFolderStructure.value) count++;
   if (compareExtendedAttrs.value) count++;
   if (compareWinAttributes.value) count++;
+  if (respectGitignore.value) count++;
   if (ignoreDstOneHour.value) count++;
   if (timezoneOffsetHours.value !== 0) count++;
   if (archiveCompareMode.value !== 'expand') count++;
@@ -756,6 +763,7 @@ const selectedRels = shallowRef<Set<string>>(new Set());
 const activeRel = ref<string | null>(null);
 const hoveredRel = ref<string | null>(null);
 const ctxMenu = ref<{ x: number; y: number; entry: ExtFolderEntryNode } | null>(null);
+let ctxMenuOpenedAt = 0;
 
 // Filter presets state
 const savedPresets = ref<FolderFilterPreset[]>([]);
@@ -859,6 +867,7 @@ function persistOptions() {
     'folderCompare.ignoreFolderStructure': ignoreFolderStructure.value,
     'folderCompare.compareExtendedAttrs': compareExtendedAttrs.value,
     'folderCompare.compareWinAttributes': compareWinAttributes.value,
+    'folderCompare.respectGitignore': respectGitignore.value,
     'folderCompare.ignoreDstOneHour': ignoreDstOneHour.value,
     'folderCompare.timezoneOffsetHours': timezoneOffsetHours.value,
     'folderCompare.archiveCompareMode': archiveCompareMode.value,
@@ -1370,6 +1379,7 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
       comparePermissions: comparePermissions.value,
       compareExtendedAttrs: compareExtendedAttrs.value,
       compareWinAttributes: compareWinAttributes.value,
+      respectGitignore: respectGitignore.value,
       compareSymlinks: compareSymlinks.value,
       archivePassword: archivePassword.value,
       minSizeBytes: attrBounds.minSizeBytes,
@@ -1554,6 +1564,7 @@ async function saveSideSnapshot(side: 'left' | 'right') {
       comparePermissions: comparePermissions.value,
       compareExtendedAttrs: compareExtendedAttrs.value,
       compareWinAttributes: compareWinAttributes.value,
+      respectGitignore: respectGitignore.value,
       compareSymlinks: compareSymlinks.value,
       ignoreDstOneHour: ignoreDstOneHour.value,
       timezoneOffsetHours: timezoneOffsetHours.value,
@@ -1730,41 +1741,45 @@ async function createSubfolderOnSide(entry: ExtFolderEntryNode, side: 'left' | '
   }
 }
 
-async function copyDiffSummaryToClipboard() {
-  if (!result.value) return;
-  const r = result.value;
-  const changed = r.entries.filter((e) => !isPureDir(e) && e.status !== 'same');
-  const lines: string[] = [
-    `# ClearDiff ${tr('文件夹对比摘要', 'Folder Compare Summary')}`,
-    `- ${tr('左侧', 'Left')}: \`${r.leftRoot}\``,
-    `- ${tr('右侧', 'Right')}: \`${r.rightRoot}\``,
-    `- ${tr('统计', 'Stats')}: ${tr('总文件', 'Total')} ${r.stats.totalItems} | ${tr('内容差异', 'Content Diff')} ${contentDiffCount.value} | ${tr('仅左侧', 'Left Only')} ${r.stats.leftOrphanFiles} | ${tr('仅右侧', 'Right Only')} ${r.stats.rightOrphanFiles} | ${tr('相同', 'Same')} ${r.stats.sameFiles}`,
-    '',
-  ];
-  if (changed.length === 0) {
-    lines.push(tr('✅ 两侧文件夹内容完全一致。', '✅ Both folders are completely identical.'));
-  } else {
-    lines.push(`| ${tr('状态', 'Status')} | ${tr('相对路径', 'Relative Path')} | ${tr('左侧大小', 'Left Size')} | ${tr('右侧大小', 'Right Size')} |`);
-    lines.push('| --- | --- | ---: | ---: |');
-    for (const e of changed.slice(0, 500)) {
-      const ls = e.left && !e.left.isDir ? formatBytes(e.left.size) : '—';
-      const rs = e.right && !e.right.isDir ? formatBytes(e.right.size) : '—';
-      lines.push(`| ${formatEntryBadge(e)} | \`${e.relPath}\` | ${ls} | ${rs} |`);
-    }
-    if (changed.length > 500) {
-      lines.push('', t('msg.folder.moreItemsOmitted', { count: changed.length - 500 }));
-    }
-  }
+async function copyMarkdownSummary() {
+  if (!result.value || copySummaryBusy.value) return;
+  copySummaryBusy.value = true;
   try {
-    await writeClipboardText(lines.join('\n'));
+    const md = await exportFolderDiffMarkdown(result.value as unknown as FolderCompareResult);
+    await writeClipboardText(md);
     emit(
       'notify',
-      t('msg.folder.copiedMarkdownSummary', { count: changed.length }),
+      tr('已复制 Markdown 对比摘要到剪贴板', 'Copied Markdown diff summary to clipboard'),
       'success',
     );
   } catch (err) {
     emit('notify', String(err), 'error');
+  } finally {
+    copySummaryBusy.value = false;
   }
+}
+
+async function copyJsonSummary() {
+  if (!result.value || copySummaryBusy.value) return;
+  copySummaryBusy.value = true;
+  try {
+    const json = await exportFolderDiffJsonSummary(result.value as unknown as FolderCompareResult);
+    await writeClipboardText(json);
+    emit(
+      'notify',
+      tr('已复制 JSON 对比摘要到剪贴板', 'Copied JSON diff summary to clipboard'),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    copySummaryBusy.value = false;
+  }
+}
+
+function onOpenGalleryImageDiff(leftPath: string, rightPath: string, title: string) {
+  imageGalleryModalOpen.value = false;
+  emit('open-tab', 'pictureCompare', leftPath, rightPath, title);
 }
 
 function toggleSort(key: Exclude<SortKey, 'default'>) {
@@ -1907,7 +1922,9 @@ watch(
 );
 
 function onTableScroll() {
-  if (ctxMenu.value) ctxMenu.value = null;
+  if (ctxMenu.value && Date.now() - ctxMenuOpenedAt > 180) {
+    ctxMenu.value = null;
+  }
   if (tableScrollRafId !== null) return;
   tableScrollRafId = window.requestAnimationFrame(() => {
     tableScrollRafId = null;
@@ -2888,6 +2905,7 @@ function openContextMenu(entry: ExtFolderEntryNode, ev: MouseEvent) {
   const estH = Math.min(560, window.innerHeight - 16);
   const x = Math.max(8, Math.min(ev.clientX, window.innerWidth - menuW - 8));
   const y = Math.max(8, Math.min(ev.clientY, window.innerHeight - estH - 8));
+  ctxMenuOpenedAt = Date.now();
   ctxMenu.value = { x, y, entry };
   void nextTick(() => {
     const el = document.querySelector<HTMLElement>('.fc-ctx-menu');
@@ -3161,6 +3179,7 @@ onBeforeUnmount(() => {
         v-model:ignore-folder-structure="ignoreFolderStructure"
         v-model:compare-extended-attrs="compareExtendedAttrs"
         v-model:compare-win-attributes="compareWinAttributes"
+        v-model:respect-gitignore="respectGitignore"
         v-model:ignore-dst-one-hour="ignoreDstOneHour"
         v-model:timezone-offset-hours="timezoneOffsetHours"
         v-model:archive-compare-mode="archiveCompareMode"
@@ -3426,6 +3445,18 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="btn sm"
+        data-testid="btn-fc-image-gallery"
+        :disabled="!leftInput || !rightInput"
+        :title="tr('批量扫描两侧目录中的图片，生成视觉回归缩略图画廊与 HTML 报告', 'Scan both folders for images in a batch visual regression thumbnail gallery')"
+        @click="imageGalleryModalOpen = true"
+      >
+        <Icon name="pictureCompare" :size="12" />
+        {{ tr('视觉回归画廊', 'Image Gallery') }}
+      </button>
+
+      <button
+        type="button"
+        class="btn sm"
         data-testid="btn-fc-checksum-manifest"
         :title="tr('生成或核验目录校验清单 (SHA-256 / MD5 / CRC32)', 'Generate or verify folder checksum manifests (SHA-256 / MD5 / CRC32)')"
         @click="checksumModalOpen = true"
@@ -3443,16 +3474,6 @@ onBeforeUnmount(() => {
       >
         <Icon name="play" :size="11" />
         {{ tr('批处理脚本', 'Batch Script') }}
-      </button>
-
-      <button
-        class="btn sm"
-        :disabled="!result"
-        :title="tr('复制 Markdown 格式的差异文件清单到剪贴板', 'Copy Markdown diff file list summary to clipboard')"
-        @click="copyDiffSummaryToClipboard"
-      >
-        <Icon name="clipboard" :size="12" />
-        {{ tr('复制清单', 'Copy List') }}
       </button>
 
       <button
@@ -3482,6 +3503,28 @@ onBeforeUnmount(() => {
       >
         <Icon name="archive" :size="12" />
         {{ hasRemoteRoot ? t('folder.adv.remoteSnapshot') : tr('保存快照', 'Snapshot') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-fc-copy-md"
+        :disabled="!result || copySummaryBusy"
+        :title="tr('复制 Markdown 格式的文件夹对比摘要到剪贴板', 'Copy folder diff summary as Markdown to clipboard')"
+        @click="copyMarkdownSummary"
+      >
+        <Icon name="clipboard" :size="12" />
+        {{ tr('复制 Markdown 摘要', 'Copy Markdown Summary') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-fc-copy-json"
+        :disabled="!result || copySummaryBusy"
+        :title="tr('复制 JSON 格式的文件夹对比摘要到剪贴板', 'Copy folder diff summary as JSON to clipboard')"
+        @click="copyJsonSummary"
+      >
+        <Icon name="copy" :size="12" />
+        {{ tr('复制 JSON 摘要', 'Copy JSON Summary') }}
       </button>
       <button class="btn sm" :disabled="!result" @click="exportPatchReport">
         <Icon name="download" :size="13" />
@@ -4514,6 +4557,16 @@ onBeforeUnmount(() => {
       :left-path="leftInput.trim()"
       :right-path="rightInput.trim()"
       @close="checksumModalOpen = false"
+      @notify="(msg, lv) => emit('notify', msg, lv)"
+    />
+
+    <!-- Batch Visual Image Regression Gallery Modal -->
+    <ImageGalleryModal
+      :open="imageGalleryModalOpen"
+      :left-path="leftInput.trim()"
+      :right-path="rightInput.trim()"
+      @close="imageGalleryModalOpen = false"
+      @open-image-diff="onOpenGalleryImageDiff"
       @notify="(msg, lv) => emit('notify', msg, lv)"
     />
 

@@ -18,19 +18,21 @@ use std::path::{Component, Path, PathBuf};
 use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
 use cleardiff_core::{
     apply_document_extraction_with_options, atomic_write_bytes, clean_display_path,
-    compare_registry_sources, decode_bytes_raw, detect_language_from_path, detect_session_kind,
-    document_format_of_path, export_docx_redline_file, install_license, is_live_registry_path,
-    load_enterprise_policy, load_license_status, read_text_file, read_text_file_with_options,
-    resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf, validate_path,
-    DocumentExtractOptions, EffectivePolicyDto, LineEnding, OcrOptions, RegDiffStatus, SessionKind,
-    SessionStoreData, TextFileDocument, TextReadOptions,
+    compare_document_structures, compare_registry_sources, decode_bytes_raw,
+    detect_language_from_path, detect_session_kind, document_format_of_path,
+    export_docx_redline_file, install_license, is_live_registry_path, load_enterprise_policy,
+    load_license_status, read_text_file, read_text_file_with_options, resolve_user_path,
+    run_local_ocr_on_image, run_local_ocr_on_pdf, validate_path, DocumentExtractOptions,
+    EffectivePolicyDto, LineEnding, OcrOptions, RegDiffStatus, SessionKind, SessionStoreData,
+    TextFileDocument, TextReadOptions,
 };
 use cleardiff_diff::{
-    apply_patch_text, apply_patch_to_directory, compare_semantic, diff_texts,
-    export_document_redline_html_localized, export_text_diff_html, export_unified_patch,
-    merge_three_way_structured, merge_three_way_with_options, DiffAlgorithmKind, DiffRowKind,
-    DirectoryPatchAction, MergeHunkKind, MergeOptions, PatchApplyOptions, SemanticChangeKind,
-    StructuredFormat, TextDiffOptions, WhitespaceRule,
+    apply_patch_text, apply_patch_to_directory, compare_cross_format_configs, compare_semantic,
+    diff_texts, export_document_redline_html_localized, export_text_diff_html,
+    export_unified_patch, merge_three_way_structured, merge_three_way_with_options,
+    CrossFormatChangeKind, DiffAlgorithmKind, DiffRowKind, DirectoryPatchAction, MergeHunkKind,
+    MergeOptions, PatchApplyOptions, SemanticChangeKind, StructuredFormat, TextDiffOptions,
+    WhitespaceRule,
 };
 use cleardiff_fs::{
     build_sync_state_db_from_compare, compare_folders, compare_folders_three_way,
@@ -40,7 +42,8 @@ use cleardiff_fs::{
     list_portable_devices, load_sync_state_db, plan_folder_sync, plan_stateful_two_way_sync,
     save_folder_snapshot, save_sync_state_db, verify_checksum_manifest, AlignmentOverrideRule,
     CompareCriteria, FolderCompareOptions, FolderCompareResult, FolderDiffStatus,
-    FolderMergeAction, SyncActionKind, SyncExecutionReport, SyncOptions, SyncPlan, SyncPreset,
+    FolderMergeAction, SyncActionKind, SyncConflictPolicy, SyncExecutionReport, SyncOptions,
+    SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
@@ -48,8 +51,8 @@ use cleardiff_git::{
 };
 use cleardiff_hex::{apply_binary_patch, export_binary_patch, scan_hex_diff};
 use cleardiff_media::{
-    compare_file_info, compare_image_metadata, compare_images, export_image_diff_html_localized,
-    is_version_or_audio_path,
+    compare_file_info, compare_image_folders_gallery, compare_image_metadata, compare_images,
+    export_image_diff_html_localized, export_image_gallery_html_localized, is_version_or_audio_path,
 };
 use cleardiff_remote::{
     compare_sides_with_remote_cancellable, execute_remote_folder_sync, is_remote_uri,
@@ -468,6 +471,16 @@ pub struct CliOptions {
     pub schema_diff: bool,
     /// Generate or apply an IPS/BPS binary patch (`--binary-patch <ips|bps>`).
     pub binary_patch: Option<String>,
+    /// Respect root and nested `.gitignore` files during folder compare and sync (`--respect-gitignore`).
+    pub respect_gitignore: bool,
+    /// Bidirectional folder sync conflict auto-resolution policy (`--sync-conflict <skip|keep-newer|keep-larger|rename-both>`).
+    pub sync_conflict: Option<SyncConflictPolicy>,
+    /// Compare structured configuration files across JSON, YAML, TOML, and INI formats (`--cross-format`).
+    pub cross_format: bool,
+    /// Compare two image folders and export a visual regression gallery HTML report (`--image-gallery <out.html>`).
+    pub image_gallery: Option<String>,
+    /// Compare structural metadata between two documents (`--doc-struct`).
+    pub doc_struct: bool,
     /// Conflict resolution strategy for headless `--merge` (`markers|ours|theirs|fail`).
     pub conflict_policy: Option<String>,
     /// 1-based inclusive text column ranges to ignore (`--ignore-columns 1-23,80-100`).
@@ -535,6 +548,9 @@ const HEADLESS_FLAGS: &[&str] = &[
     "--verify-manifest",
     "--schema-diff",
     "--binary-patch",
+    "--cross-format",
+    "--image-gallery",
+    "--doc-struct",
     "--script",
     "--session",
     "--snapshot",
@@ -669,6 +685,18 @@ fn parse_fixed_widths(raw: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
+fn parse_sync_conflict_policy(raw: &str) -> Result<SyncConflictPolicy, String> {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "skip" => Ok(SyncConflictPolicy::Skip),
+        "keep-newer" | "keepnewer" => Ok(SyncConflictPolicy::KeepNewer),
+        "keep-larger" | "keeplarger" => Ok(SyncConflictPolicy::KeepLarger),
+        "rename-both" | "renameboth" => Ok(SyncConflictPolicy::RenameBoth),
+        other => Err(format!(
+            "unsupported --sync-conflict '{other}' (expected skip|keep-newer|keep-larger|rename-both)"
+        )),
+    }
+}
+
 /// Parses headless arguments (excluding argv[0]).
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
@@ -746,6 +774,14 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 opts.binary_patch = Some(norm);
             }
+            "--respect-gitignore" => opts.respect_gitignore = true,
+            "--sync-conflict" => {
+                let raw_pol = take_value("--sync-conflict")?;
+                opts.sync_conflict = Some(parse_sync_conflict_policy(&raw_pol)?);
+            }
+            "--cross-format" => opts.cross_format = true,
+            "--image-gallery" => opts.image_gallery = Some(take_value("--image-gallery")?),
+            "--doc-struct" => opts.doc_struct = true,
             "--conflict-policy" => opts.conflict_policy = Some(take_value("--conflict-policy")?),
             "--ignore-columns" => {
                 let raw_cols = take_value("--ignore-columns")?;
@@ -1439,6 +1475,7 @@ fn build_folder_compare_options(
         compare_win_attributes: opts_cli.win_attrs,
         ignore_dst_one_hour: opts_cli.ignore_dst_one_hour,
         timezone_offset_hours: opts_cli.timezone_offset_hours,
+        respect_gitignore: opts_cli.respect_gitignore,
         ..Default::default()
     };
     if let Some(c) = rules.criteria {
@@ -2156,6 +2193,7 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             report: None,
         });
     }
+    let conflict_policy = opts.sync_conflict.unwrap_or_default();
     let sync_opts = SyncOptions {
         permanent_delete: perm,
         backup_dir: None,
@@ -2164,6 +2202,7 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         max_bytes_per_sec: opts.max_bps,
         max_parallel_jobs: None,
         sync_win_attributes: opts.win_attrs,
+        conflict_policy,
     };
     let exec = execute_folder_sync_with_config(&left, &right, &plan.items, &sync_opts)
         .map_err(|e| e.to_string())?;
@@ -2191,9 +2230,14 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     } else {
         String::new()
     };
+    let conflict_suffix = if exec.conflict_copies_created > 0 {
+        format!(", conflict_copies {}", exec.conflict_copies_created)
+    } else {
+        String::new()
+    };
     let stateful_suffix = if use_stateful { ", stateful=true" } else { "" };
     let summary = format!(
-        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}{verify_suffix}{stateful_suffix}",
+        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}{conflict_suffix}{verify_suffix}{stateful_suffix}",
         exec.copied_files,
         exec.bytes_transferred,
         exec.deleted_items,
@@ -2201,7 +2245,7 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         plan.conflict_count
     );
     Ok(HeadlessOutcome {
-        identical: plan.conflict_count == 0,
+        identical: plan.conflict_count == 0 || conflict_policy != SyncConflictPolicy::Skip,
         summary,
         report: None,
     })
@@ -3192,6 +3236,7 @@ fn execute_batch_script_text_inner(
                         max_bytes_per_sec: None,
                         max_parallel_jobs: None,
                         sync_win_attributes: false,
+                        conflict_policy: SyncConflictPolicy::Skip,
                     };
                     let exec =
                         execute_folder_sync_with_config(&lp, &rp, &plan.items, &sync_opts)
@@ -4018,6 +4063,398 @@ fn run_headless_binary_patch(opts: &CliOptions) -> Result<HeadlessOutcome, Strin
     })
 }
 
+fn cross_format_change_label(kind: CrossFormatChangeKind) -> &'static str {
+    match kind {
+        CrossFormatChangeKind::Equal => "equal",
+        CrossFormatChangeKind::Added => "added",
+        CrossFormatChangeKind::Removed => "removed",
+        CrossFormatChangeKind::Modified => "modified",
+        CrossFormatChangeKind::TypeChanged => "typeChanged",
+    }
+}
+
+fn run_headless_cross_format(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.positional.len() < 2 {
+        return Err("--cross-format expects <leftConfig> <rightConfig>".into());
+    }
+    let left = resolve_cli_path(&opts.positional[0])?;
+    let right = resolve_cli_path(&opts.positional[1])?;
+    if !left.is_file() {
+        return Err(format!("left config file not found: {}", opts.positional[0]));
+    }
+    if !right.is_file() {
+        return Err(format!("right config file not found: {}", opts.positional[1]));
+    }
+    let l_disp = display(&left);
+    let r_disp = display(&right);
+    let left_text = read_text(&left)?;
+    let right_text = read_text(&right)?;
+    let res = compare_cross_format_configs(
+        &left_text,
+        &right_text,
+        None,
+        None,
+        Some(&l_disp),
+        Some(&r_disp),
+    )?;
+    let identical = res.added_count == 0
+        && res.removed_count == 0
+        && res.modified_count == 0
+        && res.type_changed_count == 0;
+    let summary = format!(
+        "[cross-format] {} vs {}: {} equal, {} added, {} removed, {} modified, {} type-changed",
+        res.left_format,
+        res.right_format,
+        res.equal_count,
+        res.added_count,
+        res.removed_count,
+        res.modified_count,
+        res.type_changed_count
+    );
+    let format = resolve_report_format(opts)?;
+    let written = match format {
+        Some(ReportFormat::Json) => {
+            let mut body = serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?;
+            body.push('\n');
+            write_cli_report_output(opts, &body)?
+        }
+        Some(f @ (ReportFormat::Junit | ReportFormat::Sarif)) => {
+            let findings: Vec<CliFinding> = res
+                .entries
+                .iter()
+                .filter(|e| e.kind != CrossFormatChangeKind::Equal)
+                .take(MAX_STRUCTURED_FINDINGS)
+                .map(|e| {
+                    let kind_str = cross_format_change_label(e.kind);
+                    CliFinding {
+                        rule_id: format!("cleardiff.cross_format.{kind_str}"),
+                        level: "warning".to_string(),
+                        path: e.path.clone(),
+                        line: None,
+                        message: format!(
+                            "{} ({kind_str}): {} -> {}",
+                            e.path,
+                            e.left_value.as_deref().unwrap_or("<none>"),
+                            e.right_value.as_deref().unwrap_or("<none>")
+                        ),
+                    }
+                })
+                .collect();
+            let structured = CliStructuredSummary {
+                tool: "ClearDiff".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                kind: "cross-format".into(),
+                left: l_disp,
+                right: r_disp,
+                identical,
+                summary: summary.clone(),
+                finding_count: findings.len(),
+                findings,
+            };
+            let content = render_structured_report(f, &structured)?;
+            write_cli_report_output(opts, &content)?
+        }
+        Some(ReportFormat::Html) => {
+            let html = export_text_diff_html(
+                &format!(
+                    "ClearDiff Cross-Format Report ({} vs {}): {l_disp} ⇄ {r_disp}",
+                    res.left_format, res.right_format
+                ),
+                &l_disp,
+                &r_disp,
+                &res.text_diff,
+            );
+            write_cli_report_output(opts, &html)?
+        }
+        Some(ReportFormat::Patch) => {
+            let patch = export_unified_patch(
+                &l_disp,
+                &r_disp,
+                &res.canonical_left,
+                &res.canonical_right,
+                3,
+            );
+            write_cli_report_output(opts, &patch)?
+        }
+        Some(ReportFormat::Csv) => {
+            let mut out = csv_row(&[
+                "path".into(),
+                "kind".into(),
+                "left_type".into(),
+                "right_type".into(),
+                "left_value".into(),
+                "right_value".into(),
+            ]);
+            for e in res
+                .entries
+                .iter()
+                .filter(|e| e.kind != CrossFormatChangeKind::Equal)
+            {
+                out.push_str(&csv_row(&[
+                    e.path.clone(),
+                    cross_format_change_label(e.kind).into(),
+                    e.left_type.clone().unwrap_or_default(),
+                    e.right_type.clone().unwrap_or_default(),
+                    e.left_value.clone().unwrap_or_default(),
+                    e.right_value.clone().unwrap_or_default(),
+                ]));
+            }
+            write_cli_report_output(opts, &out)?
+        }
+        Some(ReportFormat::Redline) => {
+            return Err(
+                "--format redline is only supported for text and document comparisons".into(),
+            );
+        }
+        None => {
+            if let Some(out_raw) = opts.output.as_deref() {
+                let mut body = serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?;
+                body.push('\n');
+                if out_raw == "-" {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(body.as_bytes());
+                    let _ = out.flush();
+                    Some("-".to_string())
+                } else {
+                    let dest = resolve_cli_path(out_raw)?;
+                    atomic_write_bytes(&dest, body.as_bytes())
+                        .map_err(|e| format!("{out_raw}: {e}"))?;
+                    Some(display(&dest))
+                }
+            } else {
+                None
+            }
+        }
+    };
+    Ok(HeadlessOutcome {
+        identical,
+        summary,
+        report: written,
+    })
+}
+
+fn run_headless_image_gallery(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    let out_raw = opts
+        .image_gallery
+        .as_deref()
+        .ok_or("missing --image-gallery <out.html>")?;
+    if opts.positional.len() < 2 {
+        return Err("--image-gallery expects <leftDir> <rightDir>".into());
+    }
+    let left = resolve_cli_path(&opts.positional[0])?;
+    let right = resolve_cli_path(&opts.positional[1])?;
+    if !left.is_dir() || !right.is_dir() {
+        return Err("--image-gallery requires two existing directory paths".into());
+    }
+    let rules = parse_rules(&opts.rules)?;
+    let tol = rules.tolerance.unwrap_or(0.0).clamp(0.0, 255.0) as u8;
+    let l_disp = display(&left);
+    let r_disp = display(&right);
+    let gallery =
+        compare_image_folders_gallery(&l_disp, &r_disp, tol, rules.ignore_alpha, 0, 0)
+            .map_err(|e| e.to_string())?;
+    let html = export_image_gallery_html_localized(&gallery, "en");
+    let written = if out_raw == "-" {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(html.as_bytes());
+        let _ = out.flush();
+        "-".to_string()
+    } else {
+        let dest = resolve_cli_path(out_raw)?;
+        atomic_write_bytes(&dest, html.as_bytes()).map_err(|e| format!("{out_raw}: {e}"))?;
+        display(&dest)
+    };
+    let identical = gallery.different_count == 0
+        && gallery.left_only_count == 0
+        && gallery.right_only_count == 0
+        && gallery.error_count == 0;
+    let summary = format!(
+        "[image-gallery] {} item(s): {} identical, {} different, {} left-only, {} right-only, {} error(s)",
+        gallery.total_items,
+        gallery.identical_count,
+        gallery.different_count,
+        gallery.left_only_count,
+        gallery.right_only_count,
+        gallery.error_count
+    );
+    Ok(HeadlessOutcome {
+        identical,
+        summary,
+        report: Some(written),
+    })
+}
+
+fn run_headless_doc_struct(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.positional.len() < 2 {
+        return Err("--doc-struct expects <leftDoc> <rightDoc>".into());
+    }
+    let left = resolve_cli_path(&opts.positional[0])?;
+    let right = resolve_cli_path(&opts.positional[1])?;
+    if !left.is_file() {
+        return Err(format!("left document not found: {}", opts.positional[0]));
+    }
+    if !right.is_file() {
+        return Err(format!("right document not found: {}", opts.positional[1]));
+    }
+    let l_disp = display(&left);
+    let r_disp = display(&right);
+    let cmp = compare_document_structures(&l_disp, &r_disp).map_err(|e| e.to_string())?;
+    let changed_metrics = cmp.metrics.iter().filter(|m| m.changed).count();
+    let identical = changed_metrics == 0
+        && cmp.added_headings.is_empty()
+        && cmp.removed_headings.is_empty()
+        && cmp.added_links.is_empty()
+        && cmp.removed_links.is_empty()
+        && cmp.added_images.is_empty()
+        && cmp.removed_images.is_empty();
+    let summary = format!(
+        "[doc-struct] {} vs {}: {} changed metric(s), +{} / -{} heading(s), +{} / -{} link(s), +{} / -{} image(s)",
+        cmp.left.format,
+        cmp.right.format,
+        changed_metrics,
+        cmp.added_headings.len(),
+        cmp.removed_headings.len(),
+        cmp.added_links.len(),
+        cmp.removed_links.len(),
+        cmp.added_images.len(),
+        cmp.removed_images.len()
+    );
+    let format = resolve_report_format(opts)?;
+    let written = match format {
+        Some(ReportFormat::Json) => {
+            let mut body = serde_json::to_string_pretty(&cmp).map_err(|e| e.to_string())?;
+            body.push('\n');
+            write_cli_report_output(opts, &body)?
+        }
+        Some(f @ (ReportFormat::Junit | ReportFormat::Sarif)) => {
+            let mut findings = Vec::new();
+            for m in cmp.metrics.iter().filter(|m| m.changed) {
+                findings.push(CliFinding {
+                    rule_id: format!("cleardiff.doc_struct.metric.{}", m.key),
+                    level: "warning".into(),
+                    path: r_disp.clone(),
+                    line: None,
+                    message: format!("Metric '{}' changed: {} -> {}", m.key, m.left_value, m.right_value),
+                });
+            }
+            for h in &cmp.added_headings {
+                findings.push(CliFinding {
+                    rule_id: "cleardiff.doc_struct.heading.added".into(),
+                    level: "warning".into(),
+                    path: r_disp.clone(),
+                    line: None,
+                    message: format!("Added heading H{}: {}", h.level, h.text),
+                });
+            }
+            for h in &cmp.removed_headings {
+                findings.push(CliFinding {
+                    rule_id: "cleardiff.doc_struct.heading.removed".into(),
+                    level: "warning".into(),
+                    path: l_disp.clone(),
+                    line: None,
+                    message: format!("Removed heading H{}: {}", h.level, h.text),
+                });
+            }
+            findings.truncate(MAX_STRUCTURED_FINDINGS);
+            let structured = CliStructuredSummary {
+                tool: "ClearDiff".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                kind: "doc-struct".into(),
+                left: l_disp,
+                right: r_disp,
+                identical,
+                summary: summary.clone(),
+                finding_count: findings.len(),
+                findings,
+            };
+            let content = render_structured_report(f, &structured)?;
+            write_cli_report_output(opts, &content)?
+        }
+        Some(ReportFormat::Html) => {
+            let rows: Vec<Vec<String>> = cmp
+                .metrics
+                .iter()
+                .map(|m| {
+                    vec![
+                        m.key.clone(),
+                        m.left_value.clone(),
+                        m.right_value.clone(),
+                        if m.changed { "changed" } else { "same" }.to_string(),
+                    ]
+                })
+                .collect();
+            let html = simple_html(
+                &format!("ClearDiff Document Structure Diff: {l_disp} ⇄ {r_disp}"),
+                &summary,
+                &["Metric", "Left", "Right", "Status"],
+                &rows,
+            );
+            write_cli_report_output(opts, &html)?
+        }
+        Some(ReportFormat::Csv) => {
+            let mut out = csv_row(&[
+                "metric".into(),
+                "left".into(),
+                "right".into(),
+                "changed".into(),
+            ]);
+            for m in &cmp.metrics {
+                out.push_str(&csv_row(&[
+                    m.key.clone(),
+                    m.left_value.clone(),
+                    m.right_value.clone(),
+                    m.changed.to_string(),
+                ]));
+            }
+            write_cli_report_output(opts, &out)?
+        }
+        Some(ReportFormat::Patch) => {
+            let mut out = format!(
+                "# ClearDiff Document Structure Diff\n# Left:  {l_disp}\n# Right: {r_disp}\n# Summary: {summary}\n"
+            );
+            for m in cmp.metrics.iter().filter(|m| m.changed) {
+                let _ = writeln!(out, "~ {}: {} -> {}", m.key, m.left_value, m.right_value);
+            }
+            for h in &cmp.added_headings {
+                let _ = writeln!(out, "+ H{}: {}", h.level, h.text);
+            }
+            for h in &cmp.removed_headings {
+                let _ = writeln!(out, "- H{}: {}", h.level, h.text);
+            }
+            write_cli_report_output(opts, &out)?
+        }
+        Some(ReportFormat::Redline) => {
+            return Err(
+                "--format redline is only supported for text and document comparisons".into(),
+            );
+        }
+        None => {
+            if let Some(out_raw) = opts.output.as_deref() {
+                let mut body = serde_json::to_string_pretty(&cmp).map_err(|e| e.to_string())?;
+                body.push('\n');
+                if out_raw == "-" {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(body.as_bytes());
+                    let _ = out.flush();
+                    Some("-".to_string())
+                } else {
+                    let dest = resolve_cli_path(out_raw)?;
+                    atomic_write_bytes(&dest, body.as_bytes())
+                        .map_err(|e| format!("{out_raw}: {e}"))?;
+                    Some(display(&dest))
+                }
+            } else {
+                None
+            }
+        }
+    };
+    Ok(HeadlessOutcome {
+        identical,
+        summary,
+        report: written,
+    })
+}
+
 /// Runs one headless comparison and writes the report (if requested).
 pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     if opts.list_mtp {
@@ -4084,6 +4521,15 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
 
     if opts.sync_preset.is_some() {
         return run_headless_sync(opts);
+    }
+    if opts.cross_format {
+        return run_headless_cross_format(opts);
+    }
+    if opts.image_gallery.is_some() {
+        return run_headless_image_gallery(opts);
+    }
+    if opts.doc_struct {
+        return run_headless_doc_struct(opts);
     }
     if opts.merge || opts.semantic_merge || opts.word_merge {
         return run_headless_merge(opts);
@@ -4430,6 +4876,11 @@ Options:
   --verify-manifest <file>     verify <folder> against checksum manifest file
   --schema-diff           compare two SQLite database schemas and emit migration SQL
   --binary-patch <ips|bps>     create (or with --apply-patch, apply) IPS/BPS binary patch
+  --respect-gitignore     respect root and nested .gitignore rules during folder compare and sync
+  --sync-conflict <skip|keep-newer|keep-larger|rename-both>  bidirectional sync conflict policy
+  --cross-format          compare structured configs across JSON, YAML, TOML, and INI formats
+  --image-gallery <out.html>   compare two image folders and export visual regression gallery HTML
+  --doc-struct            compare document structural metadata (headings, counts, links, media)
   --ignore-columns <r>    ignore 1-based text column ranges (e.g. 1-23,80-100)
   --alignment-override <L=>R>  folder alignment rewrite pattern (repeatable, e.g. \"*.old=>*.new\")
   --ignore-folder-structure    flatten folder hierarchy and match files by basename
@@ -5800,6 +6251,232 @@ mod tests {
         .unwrap();
         assert!(sync_res.identical, "{}", sync_res.summary);
         assert!(sync_r.join("item.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_and_executes_v113_cli_flags_end_to_end() {
+        let s = |arr: &[&str]| arr.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // 1. Parse validation & wants_headless for all v1.13 flags
+        let parsed = parse_args(&s(&[
+            "--respect-gitignore",
+            "--sync-conflict",
+            "rename-both",
+            "--cross-format",
+            "--image-gallery",
+            "gallery.html",
+            "--doc-struct",
+            "left",
+            "right",
+        ]))
+        .unwrap();
+        assert!(parsed.respect_gitignore);
+        assert_eq!(parsed.sync_conflict, Some(SyncConflictPolicy::RenameBoth));
+        assert!(parsed.cross_format);
+        assert_eq!(parsed.image_gallery.as_deref(), Some("gallery.html"));
+        assert!(parsed.doc_struct);
+
+        assert_eq!(
+            parse_args(&s(&["--sync-conflict=skip"]))
+                .unwrap()
+                .sync_conflict,
+            Some(SyncConflictPolicy::Skip)
+        );
+        assert_eq!(
+            parse_args(&s(&["--sync-conflict=keep-newer"]))
+                .unwrap()
+                .sync_conflict,
+            Some(SyncConflictPolicy::KeepNewer)
+        );
+        assert_eq!(
+            parse_args(&s(&["--sync-conflict=keep-larger"]))
+                .unwrap()
+                .sync_conflict,
+            Some(SyncConflictPolicy::KeepLarger)
+        );
+        assert!(parse_args(&s(&["--sync-conflict", "invalid-mode"])).is_err());
+
+        assert!(wants_headless(&s(&["--cross-format", "a.yaml", "b.json"])));
+        assert!(wants_headless(&s(&["--image-gallery", "out.html", "l", "r"])));
+        assert!(wants_headless(&s(&["--doc-struct", "a.md", "b.md"])));
+
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_v113_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2. --respect-gitignore prunes ignored artifacts during folder compare
+        let gi_l = dir.join("gi_left");
+        let gi_r = dir.join("gi_right");
+        std::fs::create_dir_all(gi_l.join("dist")).unwrap();
+        std::fs::create_dir_all(gi_r.join("dist")).unwrap();
+        std::fs::write(gi_l.join(".gitignore"), "dist/\n*.log\n").unwrap();
+        std::fs::write(gi_r.join(".gitignore"), "dist/\n*.log\n").unwrap();
+        std::fs::write(gi_l.join("app.txt"), "same").unwrap();
+        std::fs::write(gi_r.join("app.txt"), "same").unwrap();
+        std::fs::write(gi_l.join("dist").join("bundle.js"), "left-only-ignored").unwrap();
+        std::fs::write(gi_r.join("debug.log"), "right-only-ignored").unwrap();
+
+        let without_gi = run_compare(&CliOptions {
+            kind: Some("folder".into()),
+            positional: vec![
+                gi_l.to_string_lossy().into_owned(),
+                gi_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!without_gi.identical, "without --respect-gitignore, ignored files differ");
+
+        let with_gi = run_compare(&CliOptions {
+            kind: Some("folder".into()),
+            respect_gitignore: true,
+            positional: vec![
+                gi_l.to_string_lossy().into_owned(),
+                gi_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_gi.identical, "expected identical with --respect-gitignore: {}", with_gi.summary);
+
+        // 3. --sync two-way --sync-conflict rename-both preserves both sides with zero loss
+        let sc_l = dir.join("sc_left");
+        let sc_r = dir.join("sc_right");
+        std::fs::create_dir_all(&sc_l).unwrap();
+        std::fs::create_dir_all(&sc_r).unwrap();
+        std::fs::write(sc_l.join("notes.txt"), "left version A").unwrap();
+        std::fs::write(sc_r.join("notes.txt"), "right version B").unwrap();
+
+        let sync_res = run_compare(&CliOptions {
+            sync_preset: Some("two-way".into()),
+            sync_conflict: Some(SyncConflictPolicy::RenameBoth),
+            rules: vec!["binary".into()],
+            positional: vec![
+                sc_l.to_string_lossy().into_owned(),
+                sc_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(sync_res.identical, "rename-both should resolve conflicts cleanly: {}", sync_res.summary);
+        assert!(sync_res.summary.contains("conflict_copies 2"), "{}", sync_res.summary);
+        assert!(sc_l.join("notes (conflict-right).txt").is_file());
+        assert!(sc_r.join("notes (conflict-left).txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(sc_l.join("notes (conflict-right).txt")).unwrap(),
+            "right version B"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sc_r.join("notes (conflict-left).txt")).unwrap(),
+            "left version A"
+        );
+
+        // 4. --cross-format compares YAML vs JSON semantically + emits JSON report
+        let cf_yaml = dir.join("config.yaml");
+        let cf_json = dir.join("config.json");
+        let cf_out = dir.join("cross_format.json");
+        std::fs::write(&cf_yaml, "server:\n  port: 8080\n  host: localhost\n").unwrap();
+        std::fs::write(
+            &cf_json,
+            "{\"server\": {\"host\": \"localhost\", \"port\": 9090}}\n",
+        )
+        .unwrap();
+
+        let cf_res = run_compare(&CliOptions {
+            cross_format: true,
+            report: Some(cf_out.to_string_lossy().into_owned()),
+            positional: vec![
+                cf_yaml.to_string_lossy().into_owned(),
+                cf_json.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!cf_res.identical, "{}", cf_res.summary);
+        assert!(cf_res.summary.contains("yaml vs json"), "{}", cf_res.summary);
+        assert!(cf_res.summary.contains("1 modified"), "{}", cf_res.summary);
+        let cf_json_text = std::fs::read_to_string(&cf_out).unwrap();
+        let cf_val: serde_json::Value = serde_json::from_str(&cf_json_text).unwrap();
+        assert_eq!(cf_val["leftFormat"], "yaml");
+        assert_eq!(cf_val["rightFormat"], "json");
+        assert_eq!(cf_val["modifiedCount"], 1);
+
+        // Equivalent TOML vs INI should be reported identical
+        let cf_toml = dir.join("app.toml");
+        let cf_ini = dir.join("app.ini");
+        std::fs::write(&cf_toml, "[db]\nport = 5432\n").unwrap();
+        std::fs::write(&cf_ini, "[db]\nport = 5432\n").unwrap();
+        let cf_same = run_compare(&CliOptions {
+            cross_format: true,
+            positional: vec![
+                cf_toml.to_string_lossy().into_owned(),
+                cf_ini.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cf_same.identical, "{}", cf_same.summary);
+
+        // 5. --image-gallery <out.html> compares image folders & writes HTML gallery
+        let gal_l = dir.join("gal_left");
+        let gal_r = dir.join("gal_right");
+        std::fs::create_dir_all(&gal_l).unwrap();
+        std::fs::create_dir_all(&gal_r).unwrap();
+        let img_a = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 80, 120, 255]));
+        let mut img_b = img_a.clone();
+        img_b.put_pixel(4, 4, image::Rgba([240, 30, 30, 255]));
+        img_a.save(gal_l.join("screen.png")).unwrap();
+        img_b.save(gal_r.join("screen.png")).unwrap();
+        img_a.save(gal_l.join("same.png")).unwrap();
+        img_a.save(gal_r.join("same.png")).unwrap();
+
+        let gal_html_path = dir.join("gallery.html");
+        let gal_res = run_compare(&CliOptions {
+            image_gallery: Some(gal_html_path.to_string_lossy().into_owned()),
+            positional: vec![
+                gal_l.to_string_lossy().into_owned(),
+                gal_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!gal_res.identical, "{}", gal_res.summary);
+        assert!(gal_res.summary.contains("2 item(s): 1 identical, 1 different"), "{}", gal_res.summary);
+        let gal_html = std::fs::read_to_string(&gal_html_path).unwrap();
+        assert!(gal_html.contains("<!DOCTYPE html>"));
+        assert!(gal_html.contains("screen.png"));
+        assert!(gal_html.contains("same.png"));
+
+        // 6. --doc-struct compares document structure and writes JSON summary
+        let doc_l = dir.join("spec_v1.md");
+        let doc_r = dir.join("spec_v2.md");
+        let doc_json_path = dir.join("doc_struct.json");
+        std::fs::write(&doc_l, "# Overview\n\nInitial draft with [site](https://fwpt.cn).\n").unwrap();
+        std::fs::write(
+            &doc_r,
+            "# Overview\n\n## Architecture\n\nUpdated spec with [site](https://fwpt.cn) and [docs](https://fwpt.cn/cleardiff.html).\n",
+        )
+        .unwrap();
+
+        let doc_res = run_compare(&CliOptions {
+            doc_struct: true,
+            report: Some(doc_json_path.to_string_lossy().into_owned()),
+            positional: vec![
+                doc_l.to_string_lossy().into_owned(),
+                doc_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!doc_res.identical, "{}", doc_res.summary);
+        assert!(doc_res.summary.contains("[doc-struct] md vs md"), "{}", doc_res.summary);
+        assert!(doc_res.summary.contains("+1 / -0 heading(s)"), "{}", doc_res.summary);
+        let doc_json_text = std::fs::read_to_string(&doc_json_path).unwrap();
+        let doc_val: serde_json::Value = serde_json::from_str(&doc_json_text).unwrap();
+        assert_eq!(doc_val["left"]["format"], "md");
+        assert_eq!(doc_val["addedHeadings"][0]["text"], "Architecture");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

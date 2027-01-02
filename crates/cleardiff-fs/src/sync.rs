@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cleardiff_core::{
     is_archive_path, resolve_report_locale, resolve_user_path, split_archive_virtual_path,
@@ -69,6 +70,16 @@ pub struct SyncPlan {
     pub total_transfer_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncConflictPolicy {
+    #[default]
+    Skip,
+    KeepNewer,
+    KeepLarger,
+    RenameBoth,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SyncOptions {
@@ -94,6 +105,9 @@ pub struct SyncOptions {
     /// on non-Windows platforms, safely mirrors the read-only flag.
     #[serde(default)]
     pub sync_win_attributes: bool,
+    /// Automatic resolution policy applied to [`SyncActionKind::Conflict`] items during execution.
+    #[serde(default)]
+    pub conflict_policy: SyncConflictPolicy,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -109,6 +123,8 @@ pub struct SyncExecutionReport {
     pub verified_files: usize,
     #[serde(default)]
     pub verification_failures: usize,
+    #[serde(default)]
+    pub conflict_copies_created: usize,
     pub errors: Vec<String>,
 }
 
@@ -839,6 +855,71 @@ pub fn execute_folder_sync_with_config(
     execute_folder_sync_inner(left_root, right_root, items, options, verify_copied_file_sha256)
 }
 
+fn build_unique_conflict_copy_target(
+    target_root: &Path,
+    canon_target_root: &Path,
+    safe_rel: &Path,
+    side_tag: &str,
+    reserved_targets: &mut HashSet<PathBuf>,
+) -> CoreResult<(String, PathBuf, PathBuf)> {
+    let parent_rel = safe_rel.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = safe_rel
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            CoreError::PermissionDenied(format!(
+                "无法解析冲突副本文件名 / Invalid conflict target filename: {}",
+                safe_rel.display()
+            ))
+        })?;
+    let name_path = Path::new(file_name);
+    let stem = name_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(file_name);
+    let ext_part = name_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+
+    for attempt in 1usize..=9999 {
+        let cand_name = if attempt == 1 {
+            format!("{stem} ({side_tag}){ext_part}")
+        } else {
+            format!("{stem} ({side_tag}-{attempt}){ext_part}")
+        };
+        let cand_rel_path = match parent_rel {
+            Some(p) => p.join(&cand_name),
+            None => PathBuf::from(&cand_name),
+        };
+        let cand_rel_str = cand_rel_path.to_string_lossy().replace('\\', "/");
+        let cand_safe_rel = validate_rel_path(&cand_rel_str)?;
+        let cand_full =
+            resolve_confined_child_with_canon(target_root, canon_target_root, &cand_safe_rel)?;
+        if reserved_targets.contains(&cand_full) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cand_full) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                reserved_targets.insert(cand_full.clone());
+                return Ok((cand_rel_str, cand_safe_rel, cand_full));
+            }
+            Ok(_) => continue,
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+
+    Err(CoreError::Io(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "无法为冲突副本分配唯一文件名 / Exhausted unique conflict copy names for: {}",
+            safe_rel.display()
+        ),
+    )))
+}
+
 fn execute_folder_sync_inner<V>(
     left_root: &Path,
     right_root: &Path,
@@ -875,6 +956,7 @@ where
         src: PathBuf,
         dst: PathBuf,
         can_sync_perm: bool,
+        is_conflict_copy: bool,
     }
 
     // Perform copies first (batched & parallelized for non-archive targets without per-file fsync),
@@ -882,11 +964,26 @@ where
     let mut copy_jobs: Vec<CopyJob> = Vec::new();
     let mut file_deletes: Vec<(&SyncActionItem, PathBuf, PathBuf)> = Vec::new();
     let mut dir_deletes: Vec<(&SyncActionItem, PathBuf)> = Vec::new();
+    let mut reserved_conflict_targets: HashSet<PathBuf> = HashSet::new();
 
     for item in items {
-        if !item.enabled || matches!(item.action, SyncActionKind::Skip | SyncActionKind::Conflict) {
-            report.skipped_items += 1;
-            continue;
+        match item.action {
+            SyncActionKind::Skip => {
+                report.skipped_items += 1;
+                continue;
+            }
+            SyncActionKind::Conflict => {
+                if options.conflict_policy == SyncConflictPolicy::Skip {
+                    report.skipped_items += 1;
+                    continue;
+                }
+            }
+            _ => {
+                if !item.enabled {
+                    report.skipped_items += 1;
+                    continue;
+                }
+            }
         }
         let safe_rel = match validate_rel_path(&item.rel_path) {
             Ok(p) => p,
@@ -949,6 +1046,7 @@ where
                     src: src_path,
                     dst: r_path,
                     can_sync_perm: !left_is_arch,
+                    is_conflict_copy: false,
                 });
             }
             SyncActionKind::CopyRightToLeft => {
@@ -974,6 +1072,7 @@ where
                     src: src_path,
                     dst: l_path,
                     can_sync_perm: !right_is_arch,
+                    is_conflict_copy: false,
                 });
             }
             SyncActionKind::DeleteLeft => {
@@ -1004,7 +1103,131 @@ where
                     file_deletes.push((item, safe_rel, r_path));
                 }
             }
-            SyncActionKind::Conflict | SyncActionKind::Skip => {}
+            SyncActionKind::Conflict => {
+                if left_is_arch || right_is_arch {
+                    report.errors.push(format!(
+                        "冲突解决 {}: 压缩包为只读，无法自动解决冲突 / Cannot auto-resolve conflict on read-only archive",
+                        item.rel_path
+                    ));
+                    continue;
+                }
+                let (Ok(l_meta), Ok(r_meta)) = (
+                    std::fs::symlink_metadata(&l_path),
+                    std::fs::symlink_metadata(&r_path),
+                ) else {
+                    report.skipped_items += 1;
+                    continue;
+                };
+                if is_symlink_or_reparse(&l_meta)
+                    || is_symlink_or_reparse(&r_meta)
+                    || !l_meta.is_file()
+                    || !r_meta.is_file()
+                {
+                    report.skipped_items += 1;
+                    continue;
+                }
+
+                match options.conflict_policy {
+                    SyncConflictPolicy::Skip => {
+                        report.skipped_items += 1;
+                    }
+                    SyncConflictPolicy::KeepNewer => {
+                        let l_mtime = l_meta.modified().unwrap_or(UNIX_EPOCH);
+                        let r_mtime = r_meta.modified().unwrap_or(UNIX_EPOCH);
+                        match l_mtime.cmp(&r_mtime) {
+                            std::cmp::Ordering::Greater => copy_jobs.push(CopyJob {
+                                dir_lbl: "L→R",
+                                rel: item.rel_path.clone(),
+                                safe_rel,
+                                src: l_path,
+                                dst: r_path,
+                                can_sync_perm: true,
+                                is_conflict_copy: false,
+                            }),
+                            std::cmp::Ordering::Less => copy_jobs.push(CopyJob {
+                                dir_lbl: "R→L",
+                                rel: item.rel_path.clone(),
+                                safe_rel,
+                                src: r_path,
+                                dst: l_path,
+                                can_sync_perm: true,
+                                is_conflict_copy: false,
+                            }),
+                            std::cmp::Ordering::Equal => {
+                                report.skipped_items += 1;
+                            }
+                        }
+                    }
+                    SyncConflictPolicy::KeepLarger => match l_meta.len().cmp(&r_meta.len()) {
+                        std::cmp::Ordering::Greater => copy_jobs.push(CopyJob {
+                            dir_lbl: "L→R",
+                            rel: item.rel_path.clone(),
+                            safe_rel,
+                            src: l_path,
+                            dst: r_path,
+                            can_sync_perm: true,
+                            is_conflict_copy: false,
+                        }),
+                        std::cmp::Ordering::Less => copy_jobs.push(CopyJob {
+                            dir_lbl: "R→L",
+                            rel: item.rel_path.clone(),
+                            safe_rel,
+                            src: r_path,
+                            dst: l_path,
+                            can_sync_perm: true,
+                            is_conflict_copy: false,
+                        }),
+                        std::cmp::Ordering::Equal => {
+                            report.skipped_items += 1;
+                        }
+                    },
+                    SyncConflictPolicy::RenameBoth => {
+                        match build_unique_conflict_copy_target(
+                            right_root,
+                            &canon_right,
+                            &safe_rel,
+                            "conflict-left",
+                            &mut reserved_conflict_targets,
+                        ) {
+                            Ok((r_rel, r_safe_rel, r_conflict_dst)) => copy_jobs.push(CopyJob {
+                                dir_lbl: "L→R(冲突副本)",
+                                rel: r_rel,
+                                safe_rel: r_safe_rel,
+                                src: l_path.clone(),
+                                dst: r_conflict_dst,
+                                can_sync_perm: true,
+                                is_conflict_copy: true,
+                            }),
+                            Err(e) => report.errors.push(format!(
+                                "冲突副本(L→R) {}: {e}",
+                                item.rel_path
+                            )),
+                        }
+                        match build_unique_conflict_copy_target(
+                            left_root,
+                            &canon_left,
+                            &safe_rel,
+                            "conflict-right",
+                            &mut reserved_conflict_targets,
+                        ) {
+                            Ok((l_rel, l_safe_rel, l_conflict_dst)) => copy_jobs.push(CopyJob {
+                                dir_lbl: "R→L(冲突副本)",
+                                rel: l_rel,
+                                safe_rel: l_safe_rel,
+                                src: r_path,
+                                dst: l_conflict_dst,
+                                can_sync_perm: true,
+                                is_conflict_copy: true,
+                            }),
+                            Err(e) => report.errors.push(format!(
+                                "冲突副本(R→L) {}: {e}",
+                                item.rel_path
+                            )),
+                        }
+                    }
+                }
+            }
+            SyncActionKind::Skip => {}
         }
     }
 
@@ -1036,8 +1259,16 @@ where
         .filter(|&bps| bps > 0)
         .map(BandwidthLimiter::new);
     enum CopyOutcome {
-        Ok { bytes: u64, verified: bool },
-        VerifyFailed { bytes: u64, error: String },
+        Ok {
+            bytes: u64,
+            verified: bool,
+            is_conflict_copy: bool,
+        },
+        VerifyFailed {
+            bytes: u64,
+            error: String,
+            is_conflict_copy: bool,
+        },
         CopyFailed(String),
     }
 
@@ -1064,16 +1295,19 @@ where
                         Ok(()) => CopyOutcome::Ok {
                             bytes,
                             verified: true,
+                            is_conflict_copy: job.is_conflict_copy,
                         },
                         Err(e) => CopyOutcome::VerifyFailed {
                             bytes,
                             error: format!("{} {}: {e}", job.dir_lbl, job.rel),
+                            is_conflict_copy: job.is_conflict_copy,
                         },
                     }
                 } else {
                     CopyOutcome::Ok {
                         bytes,
                         verified: false,
+                        is_conflict_copy: job.is_conflict_copy,
                     }
                 }
             }
@@ -1108,17 +1342,31 @@ where
     };
     for outcome in copy_results {
         match outcome {
-            CopyOutcome::Ok { bytes, verified } => {
+            CopyOutcome::Ok {
+                bytes,
+                verified,
+                is_conflict_copy,
+            } => {
                 report.copied_files += 1;
                 report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
                 if verified {
                     report.verified_files += 1;
                 }
+                if is_conflict_copy {
+                    report.conflict_copies_created += 1;
+                }
             }
-            CopyOutcome::VerifyFailed { bytes, error } => {
+            CopyOutcome::VerifyFailed {
+                bytes,
+                error,
+                is_conflict_copy,
+            } => {
                 report.copied_files += 1;
                 report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
                 report.verification_failures += 1;
+                if is_conflict_copy {
+                    report.conflict_copies_created += 1;
+                }
                 report.errors.push(error);
             }
             CopyOutcome::CopyFailed(error) => {
@@ -2365,6 +2613,7 @@ mod tests {
             backed_up_count: 1,
             verified_files: 0,
             verification_failures: 1,
+            conflict_copies_created: 0,
             errors: vec!["SHA-256 mismatch on <evil>".into()],
         };
         let exec_en = export_sync_plan_html_localized(&plan, Some(&exec_rep), "en-US");
@@ -2383,6 +2632,7 @@ mod tests {
             backed_up_count: 0,
             verified_files: 1,
             verification_failures: 0,
+            conflict_copies_created: 0,
             errors: Vec::new(),
         };
         let rtl_ar = export_sync_plan_html_localized(&plan, Some(&ok_rep), "ar-SA");
@@ -2686,5 +2936,224 @@ mod tests {
         let _ = crate::ops::set_win_attributes(&lf, 0);
         let _ = crate::ops::set_win_attributes(&rf, 0);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_conflict_policies_handle_skip_keep_newer_keep_larger_and_rename_both() {
+        use std::time::SystemTime;
+
+        let make_case = |tag: &str| -> (PathBuf, PathBuf, PathBuf) {
+            let tmp = std::env::temp_dir().join(format!(
+                "cleardiff_conflict_policy_{tag}_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let left = tmp.join("left");
+            let right = tmp.join("right");
+            std::fs::create_dir_all(left.join("docs")).unwrap();
+            std::fs::create_dir_all(right.join("docs")).unwrap();
+            (tmp, left, right)
+        };
+
+        let set_mtime = |path: &Path, secs: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        let conflict_item = |rel: &str| SyncActionItem {
+            rel_path: rel.to_string(),
+            is_dir: false,
+            action: SyncActionKind::Conflict,
+            enabled: false,
+            size: 16,
+            reason: "conflict".into(),
+        };
+
+        // 0. Legacy JSON deserialization compatibility
+        let legacy_opts: SyncOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_opts.conflict_policy, SyncConflictPolicy::Skip);
+        let legacy_rep: SyncExecutionReport = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_rep.conflict_copies_created, 0);
+
+        // 1. Skip: leaves both sides untouched
+        {
+            let (tmp, left, right) = make_case("skip");
+            std::fs::write(left.join("docs/note.txt"), "LEFT_V1").unwrap();
+            std::fs::write(right.join("docs/note.txt"), "RIGHT_V2_LONGER").unwrap();
+            let rep = execute_folder_sync_with_config(
+                &left,
+                &right,
+                &[conflict_item("docs/note.txt")],
+                &SyncOptions {
+                    conflict_policy: SyncConflictPolicy::Skip,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(rep.errors.is_empty());
+            assert_eq!(rep.copied_files, 0);
+            assert_eq!(rep.skipped_items, 1);
+            assert_eq!(rep.conflict_copies_created, 0);
+            assert_eq!(
+                std::fs::read_to_string(left.join("docs/note.txt")).unwrap(),
+                "LEFT_V1"
+            );
+            assert_eq!(
+                std::fs::read_to_string(right.join("docs/note.txt")).unwrap(),
+                "RIGHT_V2_LONGER"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 2. KeepNewer: copies newer mtime over older side (both directions)
+        {
+            let (tmp, left, right) = make_case("keep_newer");
+            let l_a = left.join("docs/a.txt");
+            let r_a = right.join("docs/a.txt");
+            std::fs::write(&l_a, "LEFT_NEWER").unwrap();
+            std::fs::write(&r_a, "RIGHT_OLDER").unwrap();
+            set_mtime(&l_a, 1_700_000_200);
+            set_mtime(&r_a, 1_700_000_100);
+
+            let l_b = left.join("docs/b.txt");
+            let r_b = right.join("docs/b.txt");
+            std::fs::write(&l_b, "LEFT_OLDER").unwrap();
+            std::fs::write(&r_b, "RIGHT_NEWER").unwrap();
+            set_mtime(&l_b, 1_700_000_100);
+            set_mtime(&r_b, 1_700_000_300);
+
+            let rep = execute_folder_sync_with_config(
+                &left,
+                &right,
+                &[conflict_item("docs/a.txt"), conflict_item("docs/b.txt")],
+                &SyncOptions {
+                    conflict_policy: SyncConflictPolicy::KeepNewer,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
+            assert_eq!(rep.copied_files, 2);
+            assert_eq!(rep.conflict_copies_created, 0);
+            assert_eq!(std::fs::read_to_string(&r_a).unwrap(), "LEFT_NEWER");
+            assert_eq!(std::fs::read_to_string(&l_b).unwrap(), "RIGHT_NEWER");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 3. KeepLarger: copies larger size over smaller side (both directions)
+        {
+            let (tmp, left, right) = make_case("keep_larger");
+            std::fs::write(left.join("docs/big_l.txt"), "LEFT_MUCH_LARGER_CONTENT").unwrap();
+            std::fs::write(right.join("docs/big_l.txt"), "small").unwrap();
+
+            std::fs::write(left.join("docs/big_r.txt"), "tiny").unwrap();
+            std::fs::write(right.join("docs/big_r.txt"), "RIGHT_MUCH_LARGER_CONTENT").unwrap();
+
+            let rep = execute_folder_sync_with_config(
+                &left,
+                &right,
+                &[
+                    conflict_item("docs/big_l.txt"),
+                    conflict_item("docs/big_r.txt"),
+                ],
+                &SyncOptions {
+                    conflict_policy: SyncConflictPolicy::KeepLarger,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
+            assert_eq!(rep.copied_files, 2);
+            assert_eq!(rep.conflict_copies_created, 0);
+            assert_eq!(
+                std::fs::read_to_string(right.join("docs/big_l.txt")).unwrap(),
+                "LEFT_MUCH_LARGER_CONTENT"
+            );
+            assert_eq!(
+                std::fs::read_to_string(left.join("docs/big_r.txt")).unwrap(),
+                "RIGHT_MUCH_LARGER_CONTENT"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 4. RenameBoth: preserves BOTH versions on BOTH sides cleanly, including collision fallback
+        {
+            let (tmp, left, right) = make_case("rename_both");
+            std::fs::write(left.join("docs/spec.md"), "LEFT_SPEC_V1").unwrap();
+            std::fs::write(right.join("docs/spec.md"), "RIGHT_SPEC_V2").unwrap();
+            // Pre-existing conflict copy on right to verify unique suffix fallback never overwrites
+            std::fs::write(
+                right.join("docs/spec (conflict-left).md"),
+                "EXISTING_CONFLICT_ARCHIVE",
+            )
+            .unwrap();
+            // Extensionless file
+            std::fs::write(left.join("README"), "LEFT_README").unwrap();
+            std::fs::write(right.join("README"), "RIGHT_README").unwrap();
+
+            let rep = execute_folder_sync_with_config(
+                &left,
+                &right,
+                &[conflict_item("docs/spec.md"), conflict_item("README")],
+                &SyncOptions {
+                    conflict_policy: SyncConflictPolicy::RenameBoth,
+                    verify_after_copy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
+            assert_eq!(rep.copied_files, 4);
+            assert_eq!(rep.conflict_copies_created, 4);
+            assert_eq!(rep.verified_files, 4);
+
+            // Originals untouched on both sides
+            assert_eq!(
+                std::fs::read_to_string(left.join("docs/spec.md")).unwrap(),
+                "LEFT_SPEC_V1"
+            );
+            assert_eq!(
+                std::fs::read_to_string(right.join("docs/spec.md")).unwrap(),
+                "RIGHT_SPEC_V2"
+            );
+            // Pre-existing conflict file preserved, new conflict copy gets `-2` suffix
+            assert_eq!(
+                std::fs::read_to_string(right.join("docs/spec (conflict-left).md")).unwrap(),
+                "EXISTING_CONFLICT_ARCHIVE"
+            );
+            assert_eq!(
+                std::fs::read_to_string(right.join("docs/spec (conflict-left-2).md")).unwrap(),
+                "LEFT_SPEC_V1"
+            );
+            assert_eq!(
+                std::fs::read_to_string(left.join("docs/spec (conflict-right).md")).unwrap(),
+                "RIGHT_SPEC_V2"
+            );
+
+            // Extensionless file preserves both versions cleanly
+            assert_eq!(
+                std::fs::read_to_string(left.join("README")).unwrap(),
+                "LEFT_README"
+            );
+            assert_eq!(
+                std::fs::read_to_string(left.join("README (conflict-right)")).unwrap(),
+                "RIGHT_README"
+            );
+            assert_eq!(
+                std::fs::read_to_string(right.join("README")).unwrap(),
+                "RIGHT_README"
+            );
+            assert_eq!(
+                std::fs::read_to_string(right.join("README (conflict-left)")).unwrap(),
+                "LEFT_README"
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

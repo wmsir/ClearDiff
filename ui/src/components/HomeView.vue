@@ -116,7 +116,7 @@ const SESSION_CARDS: SessionCardDef[] = [
     titleKey: 'tableCompare',
     descKey: 'tableCompareDesc',
     accent: '#14b8a6',
-    formatHints: ['.xlsx', '.csv', '.jsonl', '.db', '.sqlite', '.sql'],
+    formatHints: ['.xlsx', '.csv', '.jsonl', '.parquet', '.db', '.sqlite', '.sql'],
   },
   { kind: 'hexCompare', titleKey: 'hexCompare', descKey: 'hexCompareDesc', accent: '#8b5cf6' },
   {
@@ -124,7 +124,7 @@ const SESSION_CARDS: SessionCardDef[] = [
     titleKey: 'pictureCompare',
     descKey: 'pictureCompareDesc',
     accent: '#ec4899',
-    formatHints: ['PNG / SVG', 'TIFF / GIF', '.wav'],
+    formatHints: ['PNG / SVG', 'TIFF / GIF', '.wav', '.mp4 / .webm'],
   },
   { kind: 'registryCompare', accent: '#d97706' },
   { kind: 'gitCompare', titleKey: 'gitCompare', descKey: 'gitCompareDesc', accent: '#f97316' },

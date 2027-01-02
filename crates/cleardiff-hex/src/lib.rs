@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod binary_patch;
 pub mod disasm;
+pub mod search_ext;
 pub mod templates_ext;
 pub mod three_way;
 
@@ -15,6 +16,12 @@ pub use binary_patch::{
     apply_binary_patch, export_binary_patch, BinaryPatchApplyReport, BinaryPatchReport,
 };
 pub use disasm::{disassemble_hex_slice, DisasmInstruction};
+pub use search_ext::{
+    export_hex_slice_as_code, find_hex_regex_ascii, find_hex_wildcard_pattern,
+    inspect_hex_extended_types, parse_wildcard_hex_pattern, HexExtendedInspector,
+    HexPatternSearchResult, HexWildcardMatch, MAX_EXPORT_SLICE_BYTES, MAX_HEX_PATTERN_MATCHES,
+    MAX_HEX_PATTERN_SCAN_BYTES, MAX_WILDCARD_PATTERN_BYTES,
+};
 pub use templates_ext::{parse_binary_with_custom_template, MAX_CUSTOM_TEMPLATE_FIELDS};
 pub use three_way::{
     merge_hex_three_way_file, read_hex_three_way_page, HexThreeWayByteStatus,

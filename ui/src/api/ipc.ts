@@ -33,6 +33,9 @@ import type {
   ConvertedFileResult,
   CopyStructureReport,
   CopyToFolderReport,
+  CrossFormatChangeKind,
+  CrossFormatCompareResult,
+  CrossFormatDiffEntry,
   DelimitedIgnoreRule,
   DemoPathsDto,
   DiffColorPalette,
@@ -40,6 +43,10 @@ import type {
   DirectoryPatchResult,
   DisasmArch,
   DisasmInstruction,
+  DocumentHeading,
+  DocumentMetricDiff,
+  DocumentStructureCompare,
+  DocumentStructureInfo,
   DuplicateFileEntry,
   DuplicateFileGroup,
   DuplicateGroup,
@@ -56,6 +63,7 @@ import type {
   FolderMergePlan,
   FolderMergeReport,
   GitActionResult,
+  GitBisectStatus,
   GitBlameLine,
   GitCommitInfo,
   GitCommitResult,
@@ -66,11 +74,13 @@ import type {
   GitRepoInfo,
   GitStatusEntry,
   GitSubmoduleStatus,
+  GitTagInfo,
   GitWorktreeEntry,
   HexAlignedScan,
   HexAlignedScanOptions,
   HexBytePatch,
   HexChecksumReport,
+  HexCodeSnippetFormat,
   HexDiffOnlyPage,
   HexDiffOnlyRow,
   HexDiffRange,
@@ -79,8 +89,10 @@ import type {
   HexEditResult,
   HexEntropyBin,
   HexEntropyProfile,
+  HexExtendedInspector,
   HexExtractedString,
   HexPageResult,
+  HexPatternSearchResult,
   HexReplaceReport,
   HexScanOptions,
   HexScanSummary,
@@ -91,6 +103,7 @@ import type {
   HexThreeWayByteStatus,
   HexThreeWayMergeReport,
   HexThreeWayPage,
+  HexWildcardMatch,
   HuaweiIapProduct,
   HuaweiIapPurchaseResult,
   HuaweiIapQueryResult,
@@ -104,6 +117,9 @@ import type {
   ImageCompareResult,
   ImageCompositeRegion,
   ImageDiffStats,
+  ImageGalleryItem,
+  ImageGalleryItemStatus,
+  ImageGalleryReport,
   ImageMetaDto,
   ImageMetadataCompare,
   ImageMetadataCompareResult,
@@ -127,8 +143,17 @@ import type {
   LineDetailByte,
   LineDetailChar,
   LinkedHtmlReportResult,
+  LiveDbColumnInfo,
+  LiveDbConfig,
+  LiveDbConnectionStatus,
+  LiveDbKind,
+  LiveDbSchemaDiffItem,
+  LiveDbSchemaDiffKind,
+  LiveDbSchemaDiffResult,
+  LiveDbTableInfo,
   ManualAlignmentPair,
   MergeOptions,
+  MergeRegexRule,
   NestedArchiveEntry,
   OcrEngineInfo,
   OcrResult,
@@ -156,6 +181,7 @@ import type {
   RegValueDiffRow,
   RegValueEntry,
   RegValueType,
+  RegexReplaceResult,
   RemoteEntry,
   RemoteProfile,
   RemoteProtocol,
@@ -189,6 +215,7 @@ import type {
   SvnBlameLine,
   SvnLogEntry,
   SyncActionItem,
+  SyncConflictPolicy,
   SyncExecutionReport,
   SyncOptions,
   SyncPlan,
@@ -248,11 +275,18 @@ export type {
   ColorReplacementPair,
   ConvertedFileResult,
   CopyStructureReport,
+  CrossFormatChangeKind,
+  CrossFormatCompareResult,
+  CrossFormatDiffEntry,
   DelimitedIgnoreRule,
   DiffColorPalette,
   DiffReviewComment,
   DisasmArch,
   DisasmInstruction,
+  DocumentHeading,
+  DocumentMetricDiff,
+  DocumentStructureCompare,
+  DocumentStructureInfo,
   DuplicateFileEntry,
   DuplicateFileGroup,
   ExtensionSizeStat,
@@ -261,15 +295,20 @@ export type {
   FolderEntryNode,
   FolderInsightsReport,
   GitActionResult,
+  GitBisectStatus,
   GitRebaseStep,
   GitReflogEntry,
+  GitTagInfo,
   GitWorktreeEntry,
   HexChecksumReport,
+  HexCodeSnippetFormat,
   HexDiffOnlyPage,
   HexDiffOnlyRow,
   HexEntropyBin,
   HexEntropyProfile,
+  HexExtendedInspector,
   HexExtractedString,
+  HexPatternSearchResult,
   HexReplaceReport,
   HexSearchMode,
   HexStringStatus,
@@ -278,6 +317,7 @@ export type {
   HexThreeWayByteStatus,
   HexThreeWayMergeReport,
   HexThreeWayPage,
+  HexWildcardMatch,
   HuaweiIapProduct,
   HuaweiIapPurchaseResult,
   HuaweiIapQueryResult,
@@ -286,6 +326,9 @@ export type {
   ImageCompareOptions,
   ImageCompositeRegion,
   ImageDiffStats,
+  ImageGalleryItem,
+  ImageGalleryItemStatus,
+  ImageGalleryReport,
   ImageMetaDto,
   ImageMetadataCompareResult,
   ImageRoiRect,
@@ -300,8 +343,17 @@ export type {
   LineDetailByte,
   LineDetailChar,
   LinkedHtmlReportResult,
+  LiveDbColumnInfo,
+  LiveDbConfig,
+  LiveDbConnectionStatus,
+  LiveDbKind,
+  LiveDbSchemaDiffItem,
+  LiveDbSchemaDiffKind,
+  LiveDbSchemaDiffResult,
+  LiveDbTableInfo,
   ManualAlignmentPair,
   MergeOptions,
+  MergeRegexRule,
   OfficeVisualPageCompare,
   OfficeVisualPageResult,
   PatchVisualFile,
@@ -322,6 +374,7 @@ export type {
   RegValueDiffRow,
   RegValueEntry,
   RegValueType,
+  RegexReplaceResult,
   RemoteProfile,
   RemoteProtocol,
   RemoteRangeChunk,
@@ -337,6 +390,9 @@ export type {
   StructuredMergeResult,
   SvnBlameLine,
   SvnLogEntry,
+  SyncConflictPolicy,
+  SyncExecutionReport,
+  SyncOptions,
   TableColumnSummary,
   TableCompareOptions,
   TableGroupByEntry,
@@ -359,6 +415,10 @@ export type {
   ZipBatchOp,
   ZipMutationReport,
 };
+import {
+  exportHexSliceAsCodeWeb,
+  inspectHexExtendedTypesWeb,
+} from './webEngine/hexProWeb';
 import { evaluateTableFilterExprWeb } from './webEngine/sqliteTableWeb';
 import {
   HARMONY_LICENSE_STORAGE_KEY,
@@ -1610,6 +1670,7 @@ export async function executeFolderSync(
       maxBytesPerSec: opts.maxBytesPerSec ?? null,
       maxParallelJobs: opts.maxParallelJobs ?? null,
       syncWinAttributes: opts.syncWinAttributes ?? null,
+      conflictPolicy: opts.conflictPolicy ?? null,
     });
   }
   const web = await loadWebEngine();
@@ -1617,6 +1678,7 @@ export async function executeFolderSync(
   const report = await web.executeFolderSyncWeb(leftRoot, rightRoot, items, {
     permanentDelete: permanent,
     useTrash: !permanent,
+    conflictPolicy: opts.conflictPolicy,
   });
   if (opts.useStatefulTwoWayDb && report.errors.length === 0) {
     try {
@@ -6553,4 +6615,755 @@ export async function consumeDetachedSession(token: string): Promise<string | nu
     // ignore storage errors
   }
   return null;
+}
+
+// ============================================================================
+// ClearDiff v1.13.0 IPC Dispatchers
+// ============================================================================
+
+function normalizeLiveDbConfig(config: LiveDbConfig): LiveDbConfig {
+  return {
+    ...config,
+    password: config.password ?? '',
+    schema: config.schema ?? null,
+    timeoutSecs: config.timeoutSecs ?? null,
+    maxRows: config.maxRows ?? null,
+  };
+}
+
+export async function testLiveDbConnection(
+  config: LiveDbConfig,
+): Promise<LiveDbConnectionStatus> {
+  if (isTauriRuntime()) {
+    return invoke<LiveDbConnectionStatus>('test_live_db_connection_cmd', {
+      config: normalizeLiveDbConfig(config),
+    });
+  }
+  throw new Error(
+    trIpc(
+      '实时数据库连接与结构对比（PostgreSQL / MySQL）仅在桌面客户端中提供',
+      'Live database connection & comparison (PostgreSQL / MySQL) requires the desktop client',
+    ),
+  );
+}
+
+export async function listLiveDbTables(config: LiveDbConfig): Promise<LiveDbTableInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<LiveDbTableInfo[]>('list_live_db_tables_cmd', {
+      config: normalizeLiveDbConfig(config),
+    });
+  }
+  throw new Error(
+    trIpc(
+      '实时数据库表列表查询（PostgreSQL / MySQL）仅在桌面客户端中提供',
+      'Listing live database tables (PostgreSQL / MySQL) requires the desktop client',
+    ),
+  );
+}
+
+export async function compareLiveDbSchemas(
+  leftConfig: LiveDbConfig,
+  rightConfig: LiveDbConfig,
+): Promise<LiveDbSchemaDiffResult> {
+  if (isTauriRuntime()) {
+    return invoke<LiveDbSchemaDiffResult>('compare_live_db_schemas_cmd', {
+      leftConfig: normalizeLiveDbConfig(leftConfig),
+      rightConfig: normalizeLiveDbConfig(rightConfig),
+    });
+  }
+  throw new Error(
+    trIpc(
+      '实时数据库架构对比与迁移 SQL 生成仅在桌面客户端中提供',
+      'Live database schema diff & migration SQL generation requires the desktop client',
+    ),
+  );
+}
+
+export async function compareLiveDbTables(
+  leftConfig: LiveDbConfig,
+  rightConfig: LiveDbConfig,
+  leftTable: string,
+  rightTable: string,
+  options?: TableCompareOptions | null,
+): Promise<TableCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<TableCompareResult>('compare_live_db_tables_cmd', {
+      leftConfig: normalizeLiveDbConfig(leftConfig),
+      rightConfig: normalizeLiveDbConfig(rightConfig),
+      leftTable,
+      rightTable,
+      options: options ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '实时数据库表数据行级对比仅在桌面客户端中提供',
+      'Live database table row comparison requires the desktop client',
+    ),
+  );
+}
+
+export async function compareDocumentStructures(
+  leftPath: string,
+  rightPath: string,
+): Promise<DocumentStructureCompare> {
+  if (isTauriRuntime()) {
+    return invoke<DocumentStructureCompare>('compare_document_structures_cmd', {
+      leftPath,
+      rightPath,
+    });
+  }
+  const web = await loadWebEngine();
+  const [leftDoc, rightDoc] = await Promise.all([
+    readTextFile(leftPath, {
+      includeCommentsAndHeaders: true,
+      includeMediaManifest: true,
+    }),
+    readTextFile(rightPath, {
+      includeCommentsAndHeaders: true,
+      includeMediaManifest: true,
+    }),
+  ]);
+  return web.compareDocumentStructuresWeb(leftPath, leftDoc.content, rightPath, rightDoc.content);
+}
+
+export async function compareCrossFormatConfigs(
+  leftText: string,
+  rightText: string,
+  leftFormat?: string | null,
+  rightFormat?: string | null,
+  leftHint?: string | null,
+  rightHint?: string | null,
+): Promise<CrossFormatCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<CrossFormatCompareResult>('compare_cross_format_configs_cmd', {
+      leftText,
+      rightText,
+      leftFormat: leftFormat ?? null,
+      rightFormat: rightFormat ?? null,
+      leftHint: leftHint ?? null,
+      rightHint: rightHint ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.compareCrossFormatConfigsWeb(
+    leftText,
+    rightText,
+    leftFormat ?? null,
+    rightFormat ?? null,
+    leftHint ?? null,
+    rightHint ?? null,
+  );
+}
+
+export async function replaceTextWithCaptures(
+  text: string,
+  query: string,
+  replacement: string,
+  caseSensitive = true,
+  isRegex = false,
+  wholeWord = false,
+  multiline = false,
+): Promise<RegexReplaceResult> {
+  if (isTauriRuntime()) {
+    return invoke<RegexReplaceResult>('replace_text_with_captures_cmd', {
+      text,
+      query,
+      replacement,
+      caseSensitive,
+      isRegex,
+      wholeWord,
+      multiline,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.replaceTextWithCapturesWeb(
+    text,
+    query,
+    replacement,
+    caseSensitive,
+    isRegex,
+    wholeWord,
+    multiline,
+  );
+}
+
+export async function exportFolderDiffMarkdown(
+  compare: FolderCompareResult,
+  maxRows?: number | null,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_folder_diff_markdown_cmd', {
+      compare,
+      maxRows: maxRows ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.exportFolderDiffMarkdownWeb(compare, maxRows ?? 0);
+}
+
+export async function exportFolderDiffJsonSummary(
+  compare: FolderCompareResult,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_folder_diff_json_summary_cmd', { compare });
+  }
+  const web = await loadWebEngine();
+  return web.exportFolderDiffJsonSummaryWeb(compare);
+}
+
+const WEB_GALLERY_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|svg|ico)$/i;
+
+function webGalleryStatusRank(status: ImageGalleryItemStatus): number {
+  switch (status) {
+    case 'different':
+      return 0;
+    case 'leftOnly':
+      return 1;
+    case 'rightOnly':
+      return 2;
+    case 'error':
+      return 3;
+    case 'identical':
+      return 4;
+  }
+}
+
+function bytesToBase64Web(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    const slice = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+    let part = '';
+    for (let j = 0; j < slice.length; j++) {
+      part += String.fromCharCode(slice[j]);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+function imageMimeFromPathWeb(path: string): string {
+  const clean = path.toLowerCase();
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.gif')) return 'image/gif';
+  if (clean.endsWith('.bmp')) return 'image/bmp';
+  if (clean.endsWith('.svg')) return 'image/svg+xml';
+  if (clean.endsWith('.ico')) return 'image/x-icon';
+  return 'image/png';
+}
+
+async function downscaleDataUrlWeb(
+  dataUrl: string,
+  maxDim: number,
+): Promise<{ width: number; height: number; thumbUrl: string } | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (w <= 0 || h <= 0) {
+        resolve(null);
+        return;
+      }
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      const tw = Math.max(1, Math.round(w * scale));
+      const th = Math.max(1, Math.round(h * scale));
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ width: w, height: h, thumbUrl: dataUrl });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, tw, th);
+        resolve({ width: w, height: h, thumbUrl: canvas.toDataURL('image/png') });
+      } catch {
+        resolve({ width: w, height: h, thumbUrl: dataUrl });
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+export async function compareImageFoldersGallery(
+  leftDir: string,
+  rightDir: string,
+  tolerance?: number | null,
+  ignoreAlpha?: boolean | null,
+  maxImages?: number | null,
+  thumbMaxDim?: number | null,
+): Promise<ImageGalleryReport> {
+  if (isTauriRuntime()) {
+    return invoke<ImageGalleryReport>('compare_image_folders_gallery_cmd', {
+      leftDir,
+      rightDir,
+      tolerance: tolerance ?? null,
+      ignoreAlpha: ignoreAlpha ?? null,
+      maxImages: maxImages ?? null,
+      thumbMaxDim: thumbMaxDim ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const folderCmp = await web.compareFoldersWeb(leftDir, rightDir, defaultFolderCompareOptionsIpc());
+  const candidates = folderCmp.entries.filter(
+    (entry) => !entry.isDir && WEB_GALLERY_IMAGE_EXT_RE.test(entry.relPath),
+  );
+  const cap = maxImages && maxImages > 0 ? Math.min(Math.floor(maxImages), 500) : 120;
+  const thumbDim =
+    thumbMaxDim && thumbMaxDim > 0 ? Math.max(64, Math.min(360, Math.floor(thumbMaxDim))) : 220;
+  const truncated = Boolean(folderCmp.truncated) || candidates.length > cap;
+  const slice = candidates.slice(0, cap);
+
+  const tol = Math.max(0, Math.min(255, Math.floor(Number(tolerance ?? 0) || 0)));
+  const ignAlpha = Boolean(ignoreAlpha);
+
+  const items: ImageGalleryItem[] = [];
+  for (const entry of slice) {
+    const leftFull = entry.left?.fullPath ?? null;
+    const rightFull = entry.right?.fullPath ?? null;
+    if (leftFull && rightFull) {
+      try {
+        const cmp = await web.compareImagesWeb(leftFull, rightFull, tol, ignAlpha);
+        const [lt, rt, dt] = await Promise.all([
+          downscaleDataUrlWeb(cmp.left.dataUrl, thumbDim),
+          downscaleDataUrlWeb(cmp.right.dataUrl, thumbDim),
+          downscaleDataUrlWeb(cmp.diffDataUrl, thumbDim),
+        ]);
+        items.push({
+          relPath: entry.relPath,
+          leftPath: leftFull,
+          rightPath: rightFull,
+          status: cmp.stats.identical ? 'identical' : 'different',
+          leftWidth: cmp.left.width,
+          leftHeight: cmp.left.height,
+          rightWidth: cmp.right.width,
+          rightHeight: cmp.right.height,
+          mismatchPercent: cmp.stats.mismatchPercent,
+          ssim: cmp.stats.ssim ?? null,
+          psnrDb: cmp.stats.psnrDb ?? null,
+          leftThumbUrl: lt?.thumbUrl ?? cmp.left.dataUrl,
+          rightThumbUrl: rt?.thumbUrl ?? cmp.right.dataUrl,
+          diffThumbUrl: dt?.thumbUrl ?? cmp.diffDataUrl,
+          error: null,
+        });
+      } catch (err) {
+        items.push({
+          relPath: entry.relPath,
+          leftPath: leftFull,
+          rightPath: rightFull,
+          status: 'error',
+          leftWidth: null,
+          leftHeight: null,
+          rightWidth: null,
+          rightHeight: null,
+          mismatchPercent: 0,
+          ssim: null,
+          psnrDb: null,
+          leftThumbUrl: null,
+          rightThumbUrl: null,
+          diffThumbUrl: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } else if (leftFull || rightFull) {
+      const sidePath = (leftFull ?? rightFull)!;
+      const isLeft = Boolean(leftFull);
+      try {
+        const raw = await web.readAnyBytesWeb(sidePath);
+        const dataUrl = `data:${imageMimeFromPathWeb(sidePath)};base64,${bytesToBase64Web(raw)}`;
+        const thumb = await downscaleDataUrlWeb(dataUrl, thumbDim);
+        items.push({
+          relPath: entry.relPath,
+          leftPath: isLeft ? sidePath : null,
+          rightPath: isLeft ? null : sidePath,
+          status: isLeft ? 'leftOnly' : 'rightOnly',
+          leftWidth: isLeft ? (thumb?.width ?? null) : null,
+          leftHeight: isLeft ? (thumb?.height ?? null) : null,
+          rightWidth: isLeft ? null : (thumb?.width ?? null),
+          rightHeight: isLeft ? null : (thumb?.height ?? null),
+          mismatchPercent: 0,
+          ssim: null,
+          psnrDb: null,
+          leftThumbUrl: isLeft ? (thumb?.thumbUrl ?? dataUrl) : null,
+          rightThumbUrl: isLeft ? null : (thumb?.thumbUrl ?? dataUrl),
+          diffThumbUrl: null,
+          error: null,
+        });
+      } catch (err) {
+        items.push({
+          relPath: entry.relPath,
+          leftPath: isLeft ? sidePath : null,
+          rightPath: isLeft ? null : sidePath,
+          status: 'error',
+          leftWidth: null,
+          leftHeight: null,
+          rightWidth: null,
+          rightHeight: null,
+          mismatchPercent: 0,
+          ssim: null,
+          psnrDb: null,
+          leftThumbUrl: null,
+          rightThumbUrl: null,
+          diffThumbUrl: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  items.sort((a, b) => {
+    const ra = webGalleryStatusRank(a.status);
+    const rb = webGalleryStatusRank(b.status);
+    if (ra !== rb) return ra - rb;
+    if (a.status === 'different') {
+      const ma = Number.isFinite(a.mismatchPercent) ? a.mismatchPercent : -1;
+      const mb = Number.isFinite(b.mismatchPercent) ? b.mismatchPercent : -1;
+      if (mb !== ma) return mb - ma;
+    }
+    return a.relPath.localeCompare(b.relPath);
+  });
+
+  let identicalCount = 0;
+  let differentCount = 0;
+  let leftOnlyCount = 0;
+  let rightOnlyCount = 0;
+  let errorCount = 0;
+  let ssimSum = 0;
+  let ssimCount = 0;
+  for (const it of items) {
+    if (it.status === 'identical') identicalCount++;
+    else if (it.status === 'different') differentCount++;
+    else if (it.status === 'leftOnly') leftOnlyCount++;
+    else if (it.status === 'rightOnly') rightOnlyCount++;
+    else errorCount++;
+    if (typeof it.ssim === 'number' && Number.isFinite(it.ssim)) {
+      ssimSum += it.ssim;
+      ssimCount++;
+    }
+  }
+
+  return {
+    leftDir,
+    rightDir,
+    totalItems: items.length,
+    identicalCount,
+    differentCount,
+    leftOnlyCount,
+    rightOnlyCount,
+    errorCount,
+    truncated,
+    avgSsim: ssimCount > 0 ? ssimSum / ssimCount : null,
+    items,
+  };
+}
+
+export async function exportImageGalleryHtml(
+  report: ImageGalleryReport,
+  locale?: string | null,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_image_gallery_html_cmd', {
+      report,
+      locale: locale ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.exportImageGalleryHtmlWeb(report, locale ?? undefined);
+}
+
+export async function findHexWildcardPattern(
+  path: string,
+  pattern: string,
+  startOffset = 0,
+  maxMatches?: number | null,
+): Promise<HexPatternSearchResult> {
+  if (isTauriRuntime()) {
+    return invoke<HexPatternSearchResult>('find_hex_wildcard_pattern_cmd', {
+      path,
+      pattern,
+      startOffset,
+      maxMatches: maxMatches ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const bytes = await web.readAnyBytesWeb(path);
+  return web.findHexWildcardPatternWeb(
+    bytes,
+    pattern,
+    startOffset,
+    maxMatches && maxMatches > 0 ? maxMatches : 500,
+  );
+}
+
+export async function findHexRegexAscii(
+  path: string,
+  regexPattern: string,
+  caseSensitive = true,
+  startOffset = 0,
+  maxMatches?: number | null,
+): Promise<HexPatternSearchResult> {
+  if (isTauriRuntime()) {
+    return invoke<HexPatternSearchResult>('find_hex_regex_ascii_cmd', {
+      path,
+      regexPattern,
+      caseSensitive,
+      startOffset,
+      maxMatches: maxMatches ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const bytes = await web.readAnyBytesWeb(path);
+  return web.findHexRegexAsciiWeb(
+    bytes,
+    regexPattern,
+    caseSensitive,
+    startOffset,
+    maxMatches && maxMatches > 0 ? maxMatches : 500,
+  );
+}
+
+export async function inspectHexExtendedTypes(
+  bytes: Uint8Array | number[],
+  littleEndian = true,
+): Promise<HexExtendedInspector> {
+  if (isTauriRuntime()) {
+    return invoke<HexExtendedInspector>('inspect_hex_extended_types_cmd', {
+      bytes: bytes instanceof Uint8Array ? Array.from(bytes) : bytes,
+      littleEndian,
+    });
+  }
+  return inspectHexExtendedTypesWeb(bytes, littleEndian);
+}
+
+/**
+ * Decodes extended binary data types synchronously with zero round-trip latency
+ * for instant interactive Hex Data Inspector updates.
+ */
+export function inspectHexExtendedTypesSync(
+  bytes: Uint8Array | number[],
+  littleEndian = true,
+): HexExtendedInspector {
+  return inspectHexExtendedTypesWeb(bytes, littleEndian);
+}
+
+export async function exportHexSliceAsCode(
+  bytes: Uint8Array | number[],
+  format: HexCodeSnippetFormat | string,
+  varName = 'data',
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_hex_slice_as_code_cmd', {
+      bytes: bytes instanceof Uint8Array ? Array.from(bytes) : bytes,
+      format,
+      varName,
+    });
+  }
+  return exportHexSliceAsCodeWeb(bytes, format, varName);
+}
+
+/**
+ * Formats a selected binary slice as a code snippet synchronously with zero round-trip latency
+ * for instant copy-as-code actions in the Hex Compare view.
+ */
+export function exportHexSliceAsCodeSync(
+  bytes: Uint8Array | number[],
+  format: HexCodeSnippetFormat | string,
+  varName = 'data',
+): string {
+  return exportHexSliceAsCodeWeb(bytes, format, varName);
+}
+
+export async function gitBisectStatus(repoPath: string): Promise<GitBisectStatus> {
+  if (isTauriRuntime()) {
+    return invoke<GitBisectStatus>('git_bisect_status_cmd', { repoPath });
+  }
+  throw new Error(
+    trIpc(
+      'Git 二分排错状态查询仅在桌面客户端中提供',
+      'Git bisect status inspection requires the desktop client',
+    ),
+  );
+}
+
+export async function gitBisectStart(
+  repoPath: string,
+  badRef: string,
+  goodRef: string,
+): Promise<GitBisectStatus> {
+  if (isTauriRuntime()) {
+    return invoke<GitBisectStatus>('git_bisect_start_cmd', {
+      repoPath,
+      badRef,
+      goodRef,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '启动 Git 二分排错（Bisect）仅在桌面客户端中提供',
+      'Starting a Git bisect session requires the desktop client',
+    ),
+  );
+}
+
+export async function gitBisectMark(
+  repoPath: string,
+  action: 'good' | 'bad' | 'skip' | string,
+): Promise<GitBisectStatus> {
+  if (isTauriRuntime()) {
+    return invoke<GitBisectStatus>('git_bisect_mark_cmd', {
+      repoPath,
+      action,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '标记 Git 二分排错提交状态仅在桌面客户端中提供',
+      'Marking a commit during Git bisect requires the desktop client',
+    ),
+  );
+}
+
+export async function gitBisectReset(repoPath: string): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_bisect_reset_cmd', { repoPath });
+  }
+  throw new Error(
+    trIpc(
+      '重置并退出 Git 二分排错仅在桌面客户端中提供',
+      'Resetting a Git bisect session requires the desktop client',
+    ),
+  );
+}
+
+export async function gitListTags(
+  repoPath: string,
+  limit?: number | null,
+): Promise<GitTagInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitTagInfo[]>('git_list_tags_cmd', {
+      repoPath,
+      limit: limit ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '查询 Git 标签详细列表仅在桌面客户端中提供',
+      'Listing detailed Git tags requires the desktop client',
+    ),
+  );
+}
+
+export async function gitCreateTag(
+  repoPath: string,
+  name: string,
+  targetRef?: string | null,
+  message?: string | null,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_create_tag_cmd', {
+      repoPath,
+      name,
+      targetRef: targetRef ?? null,
+      message: message ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '创建 Git 标签仅在桌面客户端中提供',
+      'Creating a Git tag requires the desktop client',
+    ),
+  );
+}
+
+export async function gitDeleteTag(
+  repoPath: string,
+  name: string,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_delete_tag_cmd', { repoPath, name });
+  }
+  throw new Error(
+    trIpc(
+      '删除 Git 标签仅在桌面客户端中提供',
+      'Deleting a Git tag requires the desktop client',
+    ),
+  );
+}
+
+export async function gitPushTag(
+  repoPath: string,
+  remote: string,
+  name: string,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_push_tag_cmd', {
+      repoPath,
+      remote,
+      name,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '推送 Git 标签到远程仓库仅在桌面客户端中提供',
+      'Pushing a Git tag to a remote requires the desktop client',
+    ),
+  );
+}
+
+export async function gitFormatPatch(
+  repoPath: string,
+  rangeSpec: string,
+  outputDir: string,
+): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>('git_format_patch_cmd', {
+      repoPath,
+      rangeSpec,
+      outputDir,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '导出 Git 邮件补丁系列（format-patch）仅在桌面客户端中提供',
+      'Exporting a Git patch series (format-patch) requires the desktop client',
+    ),
+  );
+}
+
+export async function gitAmPatch(
+  repoPath: string,
+  patchPath: string,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_am_patch_cmd', {
+      repoPath,
+      patchPath,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '应用 Git 邮件补丁系列（git am）仅在桌面客户端中提供',
+      'Applying a Git mailbox patch series (git am) requires the desktop client',
+    ),
+  );
+}
+
+export async function gitAmAbort(repoPath: string): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_am_abort_cmd', { repoPath });
+  }
+  throw new Error(
+    trIpc(
+      '中止 Git 邮件补丁应用（git am --abort）仅在桌面客户端中提供',
+      'Aborting a Git mailbox patch application (git am --abort) requires the desktop client',
+    ),
+  );
 }

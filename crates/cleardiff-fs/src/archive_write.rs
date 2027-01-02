@@ -1,5 +1,6 @@
 //! Atomic in-place write-back engine for ZIP family archives (`.zip`, `.jar`, `.war`, `.apk`, etc.),
-//! TAR containers (`.tar`, `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`), and 7-Zip archives (`.7z`).
+//! TAR containers (`.tar`, `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`), 7-Zip archives (`.7z`), and
+//! standalone single-file GZIP archives (`.gz`).
 //!
 //! Unmodified plaintext ZIP entries are streamed verbatim with [`zip::ZipWriter::raw_copy_file`] so
 //! original compression ratios, CRC32 checksums, timestamps, and Unix permissions are preserved
@@ -20,16 +21,16 @@ use cleardiff_core::{
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::archive::{
-    decompress_xz_bounded, encrypted_archive_err, invalidate_zip_handle_cache, map_sevenz_error,
-    map_zip_open_error, normalize_archive_rel, read_archive_entry_bytes_with_password,
-    read_nested_archive_entry_bytes, BoundedArchiveReader, MAX_ARCHIVE_ENTRIES,
-    MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_SCAN_BYTES, MAX_XZ_DECOMPRESS_BYTES,
+    decompress_xz_bounded, encrypted_archive_err, gzip_inner_name, invalidate_zip_handle_cache,
+    map_sevenz_error, map_zip_open_error, normalize_archive_rel,
+    read_archive_entry_bytes_with_password, read_nested_archive_entry_bytes, BoundedArchiveReader,
+    MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_SCAN_BYTES, MAX_XZ_DECOMPRESS_BYTES,
 };
 use crate::ops::is_symlink_or_reparse;
 
@@ -2833,11 +2834,282 @@ pub fn apply_sevenz_batch_ops(
     })
 }
 
+enum GzipPayload {
+    ExistingOriginal,
+    Bytes(Vec<u8>),
+    LocalFile(PathBuf),
+}
+
+fn validate_gzip_flat_entry_name(raw: &str) -> CoreResult<String> {
+    let norm = validate_zip_inner_path(raw)?;
+    if norm.contains('/') {
+        return Err(CoreError::InvalidInput(format!(
+            "单文件 .gz 压缩包仅支持单个平铺文件条目，不支持子目录路径 / Standalone .gz archive only supports a single flat file entry (no subdirectories): {norm}"
+        )));
+    }
+    Ok(norm)
+}
+
+/// Atomically creates or updates a standalone single-file `.gz` archive using
+/// [`flate2::write::GzEncoder`], preserving optional header filename (`FNAME`) and mtime with
+/// optional `.bak` backup and full rollback on error.
+pub fn apply_gzip_batch_ops(
+    target_archive: &Path,
+    ops: &[ZipBatchOp],
+    create_bak: bool,
+) -> CoreResult<ZipMutationReport> {
+    let (exists, _kind) = validate_archive_target_kinds(
+        target_archive,
+        &[ArchiveKind::Gzip],
+        "仅支持对单文件 .gz 压缩包执行原地写回 / In-place GZIP write-back only supports standalone .gz files",
+    )?;
+    if ops.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "压缩包批量变更操作列表不能为空 / GZIP batch mutation list cannot be empty".into(),
+        ));
+    }
+
+    let archive_display = clean_display_path(target_archive);
+    let now_secs = system_time_to_unix_secs(SystemTime::now()).min(u64::from(u32::MAX)) as u32;
+
+    let (orig_inner_name, orig_mtime_secs) = if exists {
+        let src_file = File::open(target_archive)?;
+        let decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, src_file));
+        let header = decoder.header().ok_or_else(|| {
+            CoreError::ParseError(format!(
+                "无法解析现有 GZIP 文件头 / Invalid GZIP header: {archive_display}"
+            ))
+        })?;
+        let header_name = header.filename().map(|b| b.to_vec());
+        let header_mtime = header.mtime();
+        (
+            gzip_inner_name(target_archive, header_name.as_deref()),
+            header_mtime,
+        )
+    } else {
+        (gzip_inner_name(target_archive, None), now_secs)
+    };
+
+    let mut present = exists;
+    let mut entry_name = orig_inner_name.clone();
+    let mut mtime_secs = orig_mtime_secs;
+    let mut payload = GzipPayload::ExistingOriginal;
+    let mut modified = false;
+    let mut renamed = false;
+
+    for op in ops {
+        match op {
+            ZipBatchOp::WriteBytes { entry_rel, bytes } => {
+                let norm = validate_gzip_flat_entry_name(entry_rel)?;
+                if bytes.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "压缩包条目体积超出安全上限 ({} MB): {norm}",
+                        MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+                    )));
+                }
+                entry_name = norm;
+                mtime_secs = now_secs;
+                payload = GzipPayload::Bytes(bytes.clone());
+                present = true;
+                modified = true;
+            }
+            ZipBatchOp::CopyFromLocal {
+                src_path,
+                entry_rel,
+            } => {
+                let norm = validate_gzip_flat_entry_name(entry_rel)?;
+                let (_expected_size, mtime, _unix_mode) =
+                    validate_copy_source(src_path, target_archive)?;
+                entry_name = norm;
+                mtime_secs = system_time_to_unix_secs(mtime).min(u64::from(u32::MAX)) as u32;
+                payload = GzipPayload::LocalFile(src_path.clone());
+                present = true;
+                modified = true;
+            }
+            ZipBatchOp::CopyFromArchive {
+                src_archive_path,
+                src_entry_rel,
+                src_password,
+                dst_entry_rel,
+            } => {
+                let dst_norm = validate_gzip_flat_entry_name(dst_entry_rel)?;
+                let bytes = read_batch_source_archive_bytes(
+                    src_archive_path,
+                    src_entry_rel,
+                    src_password.as_deref(),
+                )?;
+                if bytes.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "跨压缩包复制条目超出单条目安全上限 ({} MB): {dst_norm}",
+                        MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+                    )));
+                }
+                entry_name = dst_norm;
+                mtime_secs = now_secs;
+                payload = GzipPayload::Bytes(bytes);
+                present = true;
+                modified = true;
+            }
+            ZipBatchOp::Rename { old_rel, new_rel } => {
+                let old_norm = validate_gzip_flat_entry_name(old_rel)?;
+                let new_norm = validate_gzip_flat_entry_name(new_rel)?;
+                if !present || entry_name != old_norm {
+                    return Err(CoreError::NotFound(format!(
+                        "{archive_display}!/{old_norm}"
+                    )));
+                }
+                if entry_name != new_norm {
+                    entry_name = new_norm;
+                    renamed = true;
+                }
+            }
+            ZipBatchOp::Delete { entry_rel } => {
+                let norm = validate_gzip_flat_entry_name(entry_rel)?;
+                if present && entry_name == norm {
+                    present = false;
+                }
+            }
+            ZipBatchOp::CreateDir { entry_rel } => {
+                return Err(CoreError::InvalidInput(format!(
+                    "单文件 .gz 压缩包不支持创建目录 / Standalone .gz archive does not support directories: {entry_rel}"
+                )));
+            }
+        }
+    }
+
+    if !present {
+        return Err(CoreError::InvalidInput(format!(
+            "单文件 .gz 压缩包必须保留一个有效文件载荷 / Standalone .gz archive must contain a single file payload: {archive_display}"
+        )));
+    }
+
+    let parent = match target_archive.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    #[cfg(any(unix, windows))]
+    let existing_perms = if exists {
+        std::fs::metadata(target_archive)
+            .ok()
+            .map(|m| m.permissions())
+    } else {
+        None
+    };
+
+    let (tmp_path, tmp_file) = allocate_sibling_temp(parent)?;
+
+    let build_result: CoreResult<()> = (|| {
+        let buf_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+        let mut encoder: GzEncoder<BufWriter<File>> = GzBuilder::new()
+            .filename(entry_name.as_bytes())
+            .mtime(mtime_secs)
+            .write(buf_writer, Compression::default());
+
+        match &payload {
+            GzipPayload::Bytes(data) => {
+                encoder.write_all(data)?;
+            }
+            GzipPayload::LocalFile(src_path) => {
+                let mut src_file = File::open(src_path)?;
+                let mut buf = [0u8; 64 * 1024];
+                let mut written = 0u64;
+                loop {
+                    let n = src_file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    if written > MAX_ARCHIVE_ENTRY_BYTES {
+                        return Err(CoreError::FileTooLarge(format!(
+                            "源文件体积超出压缩包单条目上限 ({} MB): {}",
+                            MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024),
+                            clean_display_path(src_path)
+                        )));
+                    }
+                    encoder.write_all(&buf[..n])?;
+                }
+            }
+            GzipPayload::ExistingOriginal => {
+                let src_file = File::open(target_archive)?;
+                let mut decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, src_file));
+                let mut buf = [0u8; 64 * 1024];
+                let mut written = 0u64;
+                loop {
+                    let n = decoder.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    if written > MAX_ARCHIVE_ENTRY_BYTES {
+                        return Err(CoreError::FileTooLarge(format!(
+                            "GZIP 条目体积超出安全上限 ({} MB): {archive_display}",
+                            MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    encoder.write_all(&buf[..n])?;
+                }
+            }
+        }
+
+        let mut finished_buf = encoder
+            .finish()
+            .map_err(|e| CoreError::Internal(format!("完成 GZIP 压缩写入失败: {e}")))?;
+        finished_buf.flush()?;
+        let out_file = finished_buf
+            .into_inner()
+            .map_err(|e| CoreError::Io(e.into_error()))?;
+        out_file.sync_all()?;
+        drop(out_file);
+        Ok(())
+    })();
+
+    if let Err(err) = build_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let backup_path = commit_temp_archive_atomically(
+        &tmp_path,
+        target_archive,
+        exists,
+        create_bak,
+        existing_perms,
+    )?;
+
+    let archive_size_bytes = std::fs::metadata(target_archive).map_or(0, |m| m.len());
+    let (entries_updated, entries_added, entries_renamed, entries_preserved) = if !exists {
+        (0, 1, 0, 0)
+    } else if modified {
+        (1, 0, 0, 0)
+    } else if renamed && entry_name != orig_inner_name {
+        (0, 0, 1, 0)
+    } else {
+        (0, 0, 0, 1)
+    };
+
+    Ok(ZipMutationReport {
+        archive_path: archive_display,
+        entries_written: entries_updated + entries_added,
+        entries_updated,
+        entries_added,
+        entries_deleted: 0,
+        entries_renamed,
+        entries_preserved,
+        total_entries: 1,
+        archive_size_bytes,
+        backup_path,
+    })
+}
+
 /// Unified atomic archive batch write-back dispatcher supporting `.zip`/`.jar`/`.war`/`.apk`,
-/// `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, and `.7z` seamlessly.
+/// `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.7z`, and standalone `.gz` seamlessly.
 ///
 /// Returns a clear [`CoreError::InvalidInput`] error for read-only archive formats such as
-/// `.rar`, `.tar.bz2`, `.tar.zst`, and standalone `.gz`.
+/// `.rar`, `.tar.bz2`, and `.tar.zst`.
 pub fn apply_archive_batch_ops_any(
     target_archive: &Path,
     ops: &[ZipBatchOp],
@@ -2859,9 +3131,10 @@ pub fn apply_archive_batch_ops_any(
         Some(ArchiveKind::SevenZ) => {
             apply_sevenz_batch_ops(target_archive, ops, password, create_bak)
         }
-        Some(ArchiveKind::Rar | ArchiveKind::TarBz2 | ArchiveKind::TarZst | ArchiveKind::Gzip) => {
+        Some(ArchiveKind::Gzip) => apply_gzip_batch_ops(target_archive, ops, create_bak),
+        Some(ArchiveKind::Rar | ArchiveKind::TarBz2 | ArchiveKind::TarZst) => {
             Err(CoreError::InvalidInput(format!(
-                "该压缩包格式为只读，原地写回目前支持 .zip/.jar/.war、.tar、.tar.gz/.tgz、.tar.xz/.txz 与 .7z / Archive format is read-only (in-place write-back supports .zip, .tar, .tar.gz/.tgz, .tar.xz/.txz, and .7z): {}",
+                "该压缩包格式为只读，原地写回目前支持 .zip/.jar/.war、.tar、.tar.gz/.tgz、.tar.xz/.txz、.7z 与 .gz / Archive format is read-only (in-place write-back supports .zip, .tar, .tar.gz/.tgz, .tar.xz/.txz, .7z, and .gz): {}",
                 clean_display_path(target_archive)
             )))
         }
@@ -3678,6 +3951,7 @@ mod tests {
             ("f.7z", Some("7z-pw")),
             ("g.tar.xz", None),
             ("h.txz", None),
+            ("i.gz", None),
         ] {
             let p = tmp.join(fname);
             let rep = apply_archive_batch_ops_any(&p, &ops, pw, false).unwrap();
@@ -3689,13 +3963,7 @@ mod tests {
             );
         }
 
-        for ro_name in [
-            "ro.rar",
-            "ro.tar.bz2",
-            "ro.tar.zst",
-            "ro.gz",
-            "unknown.txt",
-        ] {
+        for ro_name in ["ro.rar", "ro.tar.bz2", "ro.tar.zst", "unknown.txt"] {
             let err = apply_archive_batch_ops_any(&tmp.join(ro_name), &ops, None, false)
                 .unwrap_err();
             assert!(
@@ -3819,6 +4087,143 @@ mod tests {
             .is_err());
             assert_eq!(std::fs::read(&xz_path).unwrap(), snap);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gzip_atomic_write_back_round_trips_updates_renames_and_creates_bak() {
+        let tmp = make_temp_dir("gzip_v113");
+        let gz_path = tmp.join("payload.txt.gz");
+        let src_zip = tmp.join("source.zip");
+        create_sample_zip(&src_zip);
+        let local_file = tmp.join("local.log");
+        std::fs::write(&local_file, b"local gzip payload v3\n").unwrap();
+
+        // 1. Create initial .gz atomically via apply_gzip_batch_ops
+        let created = apply_gzip_batch_ops(
+            &gz_path,
+            &[ZipBatchOp::WriteBytes {
+                entry_rel: "payload.txt".into(),
+                bytes: b"initial gzip body v1\n".to_vec(),
+            }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(created.entries_added, 1);
+        assert_eq!(created.entries_updated, 0);
+        assert_eq!(created.entries_written, 1);
+        assert_eq!(created.total_entries, 1);
+        assert!(created.backup_path.is_none());
+
+        let v1_raw = std::fs::read(&gz_path).unwrap();
+        assert_eq!(&v1_raw[..2], b"\x1f\x8b");
+        assert_eq!(
+            read_archive_entry_bytes(&gz_path, "payload.txt").unwrap(),
+            b"initial gzip body v1\n"
+        );
+
+        // 2. Update via unified apply_archive_batch_ops_any with .bak backup
+        let updated = apply_archive_batch_ops_any(
+            &gz_path,
+            &[ZipBatchOp::WriteBytes {
+                entry_rel: "payload.txt".into(),
+                bytes: b"updated gzip body v2\n".to_vec(),
+            }],
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(updated.entries_updated, 1);
+        assert_eq!(updated.entries_added, 0);
+        assert_eq!(updated.total_entries, 1);
+        assert_eq!(
+            std::fs::read(updated.backup_path.as_ref().unwrap()).unwrap(),
+            v1_raw
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&gz_path, "payload.txt").unwrap(),
+            b"updated gzip body v2\n"
+        );
+
+        // 3. Header rename preserves compressed payload cleanly
+        let renamed = apply_gzip_batch_ops(
+            &gz_path,
+            &[ZipBatchOp::Rename {
+                old_rel: "payload.txt".into(),
+                new_rel: "renamed.txt".into(),
+            }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(renamed.entries_renamed, 1);
+        assert_eq!(renamed.entries_written, 0);
+        assert_eq!(
+            read_archive_entry_bytes(&gz_path, "renamed.txt").unwrap(),
+            b"updated gzip body v2\n"
+        );
+
+        // 4. CopyFromLocal and CopyFromArchive overwrite atomically
+        let from_local = apply_gzip_batch_ops(
+            &gz_path,
+            &[ZipBatchOp::CopyFromLocal {
+                src_path: local_file,
+                entry_rel: "local.log".into(),
+            }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(from_local.entries_updated, 1);
+        assert_eq!(
+            read_archive_entry_bytes(&gz_path, "local.log").unwrap(),
+            b"local gzip payload v3\n"
+        );
+
+        let from_arch = apply_gzip_batch_ops(
+            &gz_path,
+            &[ZipBatchOp::CopyFromArchive {
+                src_archive_path: src_zip,
+                src_entry_rel: "docs/readme.txt".into(),
+                src_password: None,
+                dst_entry_rel: "readme.txt".into(),
+            }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(from_arch.entries_updated, 1);
+        assert_eq!(
+            read_archive_entry_bytes(&gz_path, "readme.txt").unwrap(),
+            b"Original README content\n"
+        );
+
+        // 5. Invalid ops (nested subpath, CreateDir, traversal, empty delete) roll back without altering bytes
+        let snap = std::fs::read(&gz_path).unwrap();
+        assert!(apply_gzip_batch_ops(
+            &gz_path,
+            &[ZipBatchOp::WriteBytes {
+                entry_rel: "sub/nested.txt".into(),
+                bytes: b"nope".to_vec(),
+            }],
+            false,
+        )
+        .is_err());
+        assert!(apply_gzip_batch_ops(
+            &gz_path,
+            &[ZipBatchOp::CreateDir {
+                entry_rel: "dir".into(),
+            }],
+            false,
+        )
+        .is_err());
+        assert!(apply_gzip_batch_ops(
+            &gz_path,
+            &[ZipBatchOp::Delete {
+                entry_rel: "readme.txt".into(),
+            }],
+            false,
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&gz_path).unwrap(), snap);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -3,9 +3,11 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import SqliteSchemaModal from './table/SqliteSchemaModal.vue';
+import LiveDbConnectModal, { type LiveDbTableComparePayload } from './table/LiveDbConnectModal.vue';
 import { htmlLangTag, t, tr } from '../i18n';
 import {
   applyTableStructuralEdits,
+  compareLiveDbTables,
   compareTableFiles,
   compareWorkbookSheets,
   computeTableGroupBy,
@@ -20,6 +22,7 @@ import {
   saveTableCellEdits,
 } from '../api/ipc';
 import type {
+  LiveDbConfig,
   SessionKind,
   SheetDiffSummary,
   TableAlignedRow,
@@ -113,6 +116,7 @@ const TABLE_FILE_EXTENSIONS = [
   'xlsm',
   'xlsb',
   'ods',
+  'parquet',
   'json',
   'jsonl',
   'ndjson',
@@ -165,6 +169,16 @@ const sortSpecs = ref<TableSortSpec[]>([]);
 const addSortSelect = ref<string>('');
 const filterExpr = ref<string>('');
 const showSqliteSchemaModal = ref(false);
+const showLiveDbModal = ref(false);
+interface LiveDbSessionState {
+  leftLabel: string;
+  rightLabel: string;
+  leftConfig: LiveDbConfig;
+  rightConfig: LiveDbConfig;
+  leftTable: string;
+  rightTable: string;
+}
+const liveDbSession = shallowRef<LiveDbSessionState | null>(null);
 const showGroupByPanel = ref(false);
 const groupByCol = ref<number>(0);
 const groupByValCol = ref<string>('');
@@ -294,6 +308,7 @@ watch(
       }
     }
     if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      liveDbSession.value = null;
       void runCompare(true);
     }
   },
@@ -332,6 +347,113 @@ async function confirmDiscardPendingEdits(): Promise<boolean> {
   return ok;
 }
 
+function buildTableCompareOptions(): TableCompareOptionsV3 {
+  const tolStr = String(numericTol.value ?? '').trim();
+  const tolVal = tolStr === '' ? null : Number(tolStr);
+  const activeRules = Object.values(columnRules.value).filter(
+    (r) => r.colType !== 'auto' || r.numericTolerance != null || r.ignoreCase != null || r.hidden,
+  );
+  return {
+    delimiter: delimiter.value || null,
+    hasHeader: hasHeader.value,
+    keyColumns: keyCols.value,
+    ignoreCase: ignoreCase.value,
+    ignoreWhitespace: ignoreWhitespace.value,
+    numericTolerance: tolVal != null && Number.isFinite(tolVal) ? tolVal : null,
+    leftSheet: leftSheet.value || null,
+    rightSheet: rightSheet.value || null,
+    alignByHeader: alignByHeader.value && hasHeader.value,
+    ignoredColumns: ignoredCols.value,
+    columnRules: activeRules,
+    columnOrder: columnOrder.value,
+    compareFormulas: compareFormulas.value,
+    sortBeforeCompare: sortBeforeCompare.value,
+    ...(normalizeDates.value ? { normalizeDates: true } : {}),
+    ...(normalizeCurrency.value ? { normalizeCurrency: true } : {}),
+    ...(sortSpecs.value.length > 0
+      ? {
+          sortSpecs: sortSpecs.value.map((s) => ({
+            colIndex: s.colIndex,
+            descending: Boolean(s.descending),
+          })),
+        }
+      : {}),
+    ...(parsedFixedWidths.value.length > 0 ? { fixedWidths: parsedFixedWidths.value } : {}),
+  };
+}
+
+const liveDbCompareOptions = computed<TableCompareOptions>(() => buildTableCompareOptions());
+
+async function onApplyLiveDbTableResult(
+  payload: Partial<LiveDbTableComparePayload> & {
+    result: TableCompareResult;
+    leftLabel: string;
+    rightLabel: string;
+  },
+) {
+  if (pendingCount.value > 0 && !(await confirmDiscardPendingEdits())) return;
+  clearEdits();
+  compareSeq++;
+  tableMode.value = 'compare';
+  const res = payload.result as TableCompareResultV3;
+  result.value = res;
+  leftPathIn.value = payload.leftLabel;
+  rightPathIn.value = payload.rightLabel;
+  loadedLeftPath.value = payload.leftLabel;
+  loadedRightPath.value = payload.rightLabel;
+  leftSheet.value = '';
+  rightSheet.value = '';
+  sheetOverviewSeq++;
+  sheetSummaries.value = [];
+  if (payload.leftConfig && payload.rightConfig && payload.leftTable && payload.rightTable) {
+    liveDbSession.value = {
+      leftLabel: payload.leftLabel,
+      rightLabel: payload.rightLabel,
+      leftConfig: payload.leftConfig,
+      rightConfig: payload.rightConfig,
+      leftTable: payload.leftTable,
+      rightTable: payload.rightTable,
+    };
+  } else {
+    liveDbSession.value = null;
+  }
+  const colCount = res.headers.length;
+  keyCols.value = keyCols.value.filter((c) => c < colCount);
+  ignoredCols.value = ignoredCols.value.filter((c) => c < colCount);
+  sortSpecs.value = sortSpecs.value.filter((s) => s.colIndex < colCount);
+  if (groupByCol.value >= colCount) groupByCol.value = 0;
+  if (groupByValCol.value !== '' && Number(groupByValCol.value) >= colCount) {
+    groupByValCol.value = '';
+  }
+  if (showGroupByPanel.value) {
+    void runGroupByPivot();
+  } else {
+    groupByResult.value = null;
+  }
+  selectedColIdx.value = -1;
+  selectedRowIdx.value = -1;
+  activeDiffRowIdx.value = -1;
+  selectedRowIndices.value = new Set();
+  autoSizeColumns();
+  showLiveDbModal.value = false;
+  const s = res.stats;
+  emit(
+    'status',
+    t('msg.table.compareStatus', {
+      total: s.totalRows,
+      diffRows: s.diffRows,
+      diffCells: s.diffCells,
+      leftOnly: s.leftOnlyRows,
+      rightOnly: s.rightOnlyRows,
+    }),
+  );
+  emit(
+    'notify',
+    tr('已载入在线数据库表数据对比结果', 'Loaded live database table comparison result'),
+    'success',
+  );
+}
+
 async function runCompare(skipConfirm = false) {
   const l = leftPathIn.value.trim();
   const r = rightPathIn.value.trim();
@@ -343,43 +465,32 @@ async function runCompare(skipConfirm = false) {
     return;
   }
   clearEdits();
-  emit('update-paths', l, r);
+  const activeLiveDb =
+    liveDbSession.value &&
+    liveDbSession.value.leftLabel === l &&
+    liveDbSession.value.rightLabel === r
+      ? liveDbSession.value
+      : null;
+  if (!activeLiveDb) {
+    liveDbSession.value = null;
+    emit('update-paths', l, r);
+  }
   const seq = ++compareSeq;
   const pathsChanged = l !== loadedLeftPath.value || r !== loadedRightPath.value;
   loading.value = true;
   try {
-    const tolVal = numericTol.value.trim() === '' ? null : Number(numericTol.value);
-    const activeRules = Object.values(columnRules.value).filter(
-      (r) => r.colType !== 'auto' || r.numericTolerance != null || r.ignoreCase != null || r.hidden,
-    );
-    const opts: TableCompareOptionsV3 = {
-      delimiter: delimiter.value || null,
-      hasHeader: hasHeader.value,
-      keyColumns: keyCols.value,
-      ignoreCase: ignoreCase.value,
-      ignoreWhitespace: ignoreWhitespace.value,
-      numericTolerance: tolVal != null && !Number.isNaN(tolVal) ? tolVal : null,
-      leftSheet: leftSheet.value || null,
-      rightSheet: rightSheet.value || null,
-      alignByHeader: alignByHeader.value && hasHeader.value,
-      ignoredColumns: ignoredCols.value,
-      columnRules: activeRules,
-      columnOrder: columnOrder.value,
-      compareFormulas: compareFormulas.value,
-      sortBeforeCompare: sortBeforeCompare.value,
-      ...(normalizeDates.value ? { normalizeDates: true } : {}),
-      ...(normalizeCurrency.value ? { normalizeCurrency: true } : {}),
-      ...(sortSpecs.value.length > 0
-        ? {
-            sortSpecs: sortSpecs.value.map((s) => ({
-              colIndex: s.colIndex,
-              descending: Boolean(s.descending),
-            })),
-          }
-        : {}),
-      ...(parsedFixedWidths.value.length > 0 ? { fixedWidths: parsedFixedWidths.value } : {}),
-    };
-    const res = (await compareTableFiles(l, r, opts)) as TableCompareResultV3;
+    const opts = buildTableCompareOptions();
+    const res = (
+      activeLiveDb
+        ? await compareLiveDbTables(
+            activeLiveDb.leftConfig,
+            activeLiveDb.rightConfig,
+            activeLiveDb.leftTable,
+            activeLiveDb.rightTable,
+            opts,
+          )
+        : await compareTableFiles(l, r, opts)
+    ) as TableCompareResultV3;
     if (seq !== compareSeq) return;
     result.value = res;
     loadedLeftPath.value = l;
@@ -389,9 +500,10 @@ async function runCompare(skipConfirm = false) {
     if (res.activeLeftSheet) leftSheet.value = res.activeLeftSheet;
     if (res.activeRightSheet) rightSheet.value = res.activeRightSheet;
     const hasMultiSheets =
-      (res.leftSheets?.length ?? 0) > 1 ||
-      (res.rightSheets?.length ?? 0) > 1 ||
-      (res.leftSheets?.length === 1 && res.rightSheets?.length === 1 && res.leftSheets[0] !== res.rightSheets[0]);
+      !activeLiveDb &&
+      ((res.leftSheets?.length ?? 0) > 1 ||
+        (res.rightSheets?.length ?? 0) > 1 ||
+        (res.leftSheets?.length === 1 && res.rightSheets?.length === 1 && res.leftSheets[0] !== res.rightSheets[0]));
     if (hasMultiSheets) {
       void refreshWorkbookSheetOverview(l, r, opts);
     } else {
@@ -859,7 +971,8 @@ async function runThreeWayMerge() {
   const seq = ++mergeSeq;
   mergeLoading.value = true;
   try {
-    const tolVal = numericTol.value.trim() === '' ? null : Number(numericTol.value);
+    const tolStr = String(numericTol.value ?? '').trim();
+    const tolVal = tolStr === '' ? null : Number(tolStr);
     const opts: TableCompareOptions = {
       delimiter: delimiter.value || null,
       hasHeader: hasHeader.value,
@@ -1837,7 +1950,7 @@ function cellView(row: TableAlignedRow, ci: number) {
       };
       equal = norm(l) === norm(r);
       if (!equal) {
-        const tolRaw = numericTol.value.trim();
+        const tolRaw = String(numericTol.value ?? '').trim();
         if (tolRaw !== '') {
           const tol = Number(tolRaw);
           const lTrim = l.trim();
@@ -2678,6 +2791,16 @@ onUnmounted(() => {
         >
           {{ tr('库结构 DDL 对比', 'Schema DDL Diff') }}
         </button>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showLiveDbModal }"
+          data-testid="btn-table-live-db"
+          :title="tr('连接在线 PostgreSQL / MySQL 数据库执行库结构对比与表数据对比', 'Connect to live PostgreSQL / MySQL databases for schema diff and table data comparison')"
+          @click="showLiveDbModal = true"
+        >
+          {{ tr('在线数据库对比', 'Live DB') }}
+        </button>
       </template>
 
       <template v-else>
@@ -2954,7 +3077,7 @@ onUnmounted(() => {
     <div v-if="tableMode === 'compare'" class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...', 'Left CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...')" @keydown.enter="runCompare()" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / ODS / Parquet / JSON / JSONL / SQLite / SQL / Markdown / HTML...', 'Left CSV / TSV / XLSX / ODS / Parquet / JSON / JSONL / SQLite / SQL / Markdown / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.leftSheets.length > 0" v-model="leftSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.leftSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -2971,7 +3094,7 @@ onUnmounted(() => {
       </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...', 'Right CSV / TSV / XLSX / ODS / JSON / JSONL / SQLite / SQL / Markdown / HTML...')" @keydown.enter="runCompare()" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / ODS / Parquet / JSON / JSONL / SQLite / SQL / Markdown / HTML...', 'Right CSV / TSV / XLSX / ODS / Parquet / JSON / JSONL / SQLite / SQL / Markdown / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.rightSheets.length > 0" v-model="rightSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.rightSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -2987,7 +3110,7 @@ onUnmounted(() => {
           v-model="basePathIn"
           class="input mono"
           data-testid="input-table-base-path"
-          :placeholder="tr('基准 CSV / TSV / XLSX / JSONL / SQLite / Markdown...', 'Base CSV / TSV / XLSX / JSONL / SQLite / Markdown...')"
+          :placeholder="tr('基准 CSV / TSV / XLSX / Parquet / JSONL / SQLite / Markdown...', 'Base CSV / TSV / XLSX / Parquet / JSONL / SQLite / Markdown...')"
           @keydown.enter="runThreeWayMerge"
         />
         <select
@@ -3641,7 +3764,7 @@ onUnmounted(() => {
     <div v-if="!result" class="empty-state">
       <Icon name="tableCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('tableCompare') }}</div>
-      <div>{{ tr('支持 CSV / TSV / 定宽文本 / JSON / JSONL / SQLite (.db/.sqlite/.sqlite3) / Markdown 表格 / HTML 表格 / Excel (.xlsx/.xls) / ODS，可按表头对齐列、组合主键对齐无序行、数值列汇总并直接编辑保存', 'Supports CSV / TSV / Fixed-Width / JSON / JSONL / SQLite (.db/.sqlite/.sqlite3) / Markdown tables / HTML tables / Excel (.xlsx/.xls) / ODS: align by header, match rows by composite keys, view numeric column summaries, and edit & save') }}</div>
+      <div>{{ tr('支持 CSV / TSV / 定宽文本 / Apache Parquet (.parquet) / JSON / JSONL / SQLite (.db/.sqlite/.sqlite3) / Markdown 表格 / HTML 表格 / Excel (.xlsx/.xls) / ODS 以及在线 PostgreSQL / MySQL 数据库直连对比', 'Supports CSV / TSV / Fixed-Width / Apache Parquet (.parquet) / JSON / JSONL / SQLite (.db/.sqlite/.sqlite3) / Markdown tables / HTML tables / Excel (.xlsx/.xls) / ODS, plus live PostgreSQL / MySQL database diff') }}</div>
     </div>
     </template>
 
@@ -3879,6 +4002,13 @@ onUnmounted(() => {
       :right-path="rightPathIn"
       @close="showSqliteSchemaModal = false"
       @notify="(m, lv) => emit('notify', m, lv)"
+    />
+    <LiveDbConnectModal
+      :open="showLiveDbModal"
+      :compare-options="liveDbCompareOptions"
+      @close="showLiveDbModal = false"
+      @notify="(m, lv) => emit('notify', m, lv)"
+      @apply-table-result="onApplyLiveDbTableResult"
     />
     <SessionContextMenu
       :menu="sessionCtxMenu"

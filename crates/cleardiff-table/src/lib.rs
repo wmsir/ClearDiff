@@ -1,6 +1,8 @@
 mod extra_formats;
 mod html_table;
+mod live_db;
 mod ods_json_edit;
+mod parquet_reader;
 mod query;
 mod sqlite_reader;
 mod table_merge;
@@ -13,7 +15,19 @@ pub use extra_formats::{
 pub use html_table::{
     decode_html_entities, load_html_table_from_text, parse_html_tables, ParsedHtmlTable,
 };
+pub use live_db::{
+    compare_live_db_schemas, compare_live_db_tables, diff_live_db_table_infos,
+    list_live_db_tables, load_live_db_table, test_live_db_connection, validate_sql_identifier,
+    LiveDbColumnInfo, LiveDbConfig, LiveDbConnectionStatus, LiveDbKind, LiveDbSchemaDiffItem,
+    LiveDbSchemaDiffKind, LiveDbSchemaDiffResult, LiveDbTableInfo, DEFAULT_LIVE_DB_MAX_ROWS,
+    DEFAULT_LIVE_DB_TIMEOUT_SECS, MAX_LIVE_DB_ROWS, MAX_LIVE_DB_TIMEOUT_SECS,
+};
 pub use ods_json_edit::export_table_as_xlsx;
+pub use parquet_reader::{
+    inspect_parquet_metadata, is_parquet_magic, load_parquet_table_file,
+    load_parquet_table_from_bytes, ParquetColumnInfo, ParquetCompression, ParquetFileMetaInfo,
+    ParquetPhysicalType,
+};
 pub use query::{
     compile_table_filter_expr, compute_table_group_by, evaluate_table_filter_expr,
     CompiledTableFilter, TableGroupByEntry, TableGroupByResult, MAX_GROUP_BY_GROUPS,
@@ -890,9 +904,9 @@ pub fn load_table_file(
     load_table_file_with_options(path, sheet_opt, delimiter, has_header, false)
 }
 
-/// Loads a CSV, TSV, JSON, JSONL/NDJSON, Markdown pipe table, HTML table, SQLite 3 database, or
-/// spreadsheet table file, optionally reading spreadsheet formulas (prefixed with `=`) instead of
-/// cached values when `compare_formulas` is `true`.
+/// Loads a CSV, TSV, JSON, JSONL/NDJSON, Markdown pipe table, HTML table, SQLite 3 database,
+/// Apache Parquet file, or spreadsheet table file, optionally reading spreadsheet formulas
+/// (prefixed with `=`) instead of cached values when `compare_formulas` is `true`.
 pub fn load_table_file_with_options(
     path: &Path,
     sheet_opt: Option<&str>,
@@ -947,6 +961,9 @@ pub fn load_table_file_with_options(
     }
 
     let raw = read_table_file_bounded(path, "对比")?;
+    if parquet_reader::is_parquet_ext(&ext) || parquet_reader::is_parquet_magic(&raw) {
+        return parquet_reader::load_parquet_table_from_bytes(&raw);
+    }
     if sqlite_reader::is_sqlite_ext(&ext) || sqlite_reader::is_sqlite_magic(&raw) {
         return sqlite_reader::load_sqlite_table_from_bytes(&raw, sheet_opt);
     }
@@ -990,8 +1007,14 @@ pub fn load_table_file_with_compare_options(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !is_spreadsheet_ext(&ext) && !sqlite_reader::is_sqlite_ext(&ext) {
+        if !is_spreadsheet_ext(&ext)
+            && !sqlite_reader::is_sqlite_ext(&ext)
+            && !parquet_reader::is_parquet_ext(&ext)
+        {
             let raw = read_table_file_bounded(path, "对比")?;
+            if parquet_reader::is_parquet_magic(&raw) {
+                return parquet_reader::load_parquet_table_from_bytes(&raw);
+            }
             if sqlite_reader::is_sqlite_magic(&raw) {
                 return sqlite_reader::load_sqlite_table_from_bytes(&raw, sheet_opt);
             }
@@ -2383,6 +2406,13 @@ impl WorkbookHandle {
             Ok(Self::Spreadsheet {
                 wb: Box::new(wb),
                 sheets,
+            })
+        } else if parquet_reader::is_parquet_ext(&ext) {
+            let raw = read_table_file_bounded(path, "对比")?;
+            let table = parquet_reader::load_parquet_table_from_bytes(&raw)?;
+            Ok(Self::Single {
+                sheet_name: "Sheet1".to_string(),
+                table,
             })
         } else if sqlite_reader::is_sqlite_ext(&ext) {
             let raw = read_table_file_bounded(path, "对比")?;

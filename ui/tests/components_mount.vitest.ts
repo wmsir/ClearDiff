@@ -17,14 +17,17 @@ import type {
   ChecksumVerifyReport,
   CloudOAuthTokenSet,
   ConvertedFileResult,
+  CrossFormatCompareResult,
   DiffReviewComment,
   DirectoryPatchResult,
   DisasmInstruction,
+  DocumentStructureCompare,
   FolderCompareResult,
   FolderInsightsReport,
   FolderMergeExecutionResult,
   FolderMergePlan,
   GitActionResult,
+  GitBisectStatus,
   GitCommitInfo,
   GitCommitResult,
   GitCompareResult,
@@ -32,6 +35,7 @@ import type {
   GitReflogEntry,
   GitRepoInfo,
   GitStatusEntry,
+  GitTagInfo,
   GitWorktreeEntry,
   HexAlignedScan,
   HexChecksumReport,
@@ -39,6 +43,7 @@ import type {
   HexEditResult,
   HexEntropyProfile,
   HexPageResult,
+  HexPatternSearchResult,
   HexScanSummary,
   HexStringsCompareResult,
   HexThreeWayMergeReport,
@@ -46,12 +51,17 @@ import type {
   HuaweiIapQueryResult,
   HuaweiIapStatusDto,
   ImageCompareResult,
+  ImageGalleryReport,
   ImageMetadataCompare,
   KnownHostEntry,
   LargeTextEditSummary,
   LargeTextWindowPair,
   LicenseStatusDto,
   LineDetailAlignment,
+  LiveDbConnectionStatus,
+  LiveDbSchemaDiffResult,
+  LiveDbTableInfo,
+  OfficeVisualPageCompare,
   PatchApplyResult,
   PatchVisualPreview,
   PdfDocumentInfo,
@@ -59,6 +69,7 @@ import type {
   PrDiffPatchResult,
   RealtimeSyncEventPayload,
   RegCompareResult,
+  RegexReplaceResult,
   RemoteEntry,
   RemoteProfile,
   RemoteTestResult,
@@ -240,6 +251,33 @@ const ipcMocks = vi.hoisted(() => ({
   svnBlame: vi.fn(),
   openDetachedSessionWindow: vi.fn(),
   consumeDetachedSession: vi.fn(),
+  // v1.13.0 IPC mocks
+  pickFolder: vi.fn(),
+  compareCrossFormatConfigs: vi.fn(),
+  compareDocumentStructures: vi.fn(),
+  compareOfficePagesVisual: vi.fn(),
+  replaceTextWithCaptures: vi.fn(),
+  exportFolderDiffMarkdown: vi.fn(),
+  exportFolderDiffJsonSummary: vi.fn(),
+  compareImageFoldersGallery: vi.fn(),
+  exportImageGalleryHtml: vi.fn(),
+  testLiveDbConnection: vi.fn(),
+  listLiveDbTables: vi.fn(),
+  compareLiveDbSchemas: vi.fn(),
+  compareLiveDbTables: vi.fn(),
+  findHexWildcardPattern: vi.fn(),
+  findHexRegexAscii: vi.fn(),
+  gitBisectStatus: vi.fn(),
+  gitBisectStart: vi.fn(),
+  gitBisectMark: vi.fn(),
+  gitBisectReset: vi.fn(),
+  gitListTags: vi.fn(),
+  gitCreateTag: vi.fn(),
+  gitDeleteTag: vi.fn(),
+  gitPushTag: vi.fn(),
+  gitFormatPatch: vi.fn(),
+  gitAmPatch: vi.fn(),
+  gitAmAbort: vi.fn(),
 }));
 
 vi.mock('/favicon.png', () => ({ default: '' }));
@@ -309,15 +347,24 @@ import TextRulesPopover from '../src/components/text/TextRulesPopover.vue';
 import MarkdownDiffPreview from '../src/components/text/MarkdownDiffPreview.vue';
 import ReviewCommentsDrawer from '../src/components/text/ReviewCommentsDrawer.vue';
 import TextFindReplaceBar from '../src/components/text/TextFindReplaceBar.vue';
+import CrossFormatCompareModal from '../src/components/text/CrossFormatCompareModal.vue';
+import DocStructureModal from '../src/components/text/DocStructureModal.vue';
+import OfficeVisualDiffModal from '../src/components/text/OfficeVisualDiffModal.vue';
+import FolderRulesPopover from '../src/components/folder/FolderRulesPopover.vue';
 import FolderInsightsModal from '../src/components/folder/FolderInsightsModal.vue';
+import ImageGalleryModal from '../src/components/folder/ImageGalleryModal.vue';
 import BatchScriptModal from '../src/components/folder/BatchScriptModal.vue';
 import ChecksumManifestModal from '../src/components/folder/ChecksumManifestModal.vue';
 import RealtimeSyncBar from '../src/components/folder/RealtimeSyncBar.vue';
 import SqliteSchemaModal from '../src/components/table/SqliteSchemaModal.vue';
+import LiveDbConnectModal from '../src/components/table/LiveDbConnectModal.vue';
 import AudioWaveformPane from '../src/components/media/AudioWaveformPane.vue';
+import VideoComparePane from '../src/components/media/VideoComparePane.vue';
 import HexAnalysisDrawer from '../src/components/hex/HexAnalysisDrawer.vue';
 import GitCommitGraph from '../src/components/git/GitCommitGraph.vue';
 import GitAdvancedModal from '../src/components/git/GitAdvancedModal.vue';
+import GitBisectTagModal from '../src/components/git/GitBisectTagModal.vue';
+import GitPatchPreviewModal from '../src/components/git/GitPatchPreviewModal.vue';
 import { activeAppDialog, resolveActiveAppDialog } from '../src/composables/useAppDialog';
 import { activeLocale, ensureLocaleLoaded } from '../src/i18n';
 
@@ -6137,5 +6184,1591 @@ describe('App.vue (v1.12.0 Split Workbench & Tear-Off Detach)', () => {
       expect.any(String),
     );
     expect(wrapper.findAll('.wb-tab').length).toBe(tabsBefore - 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 42. CrossFormatCompareModal.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('CrossFormatCompareModal.vue (v1.13.0)', () => {
+  it('compares YAML vs JSON, filters via summary pills and search, copies paths, and switches to Canonical tab', async () => {
+    const mockRes: CrossFormatCompareResult = {
+      leftFormat: 'yaml',
+      rightFormat: 'json',
+      canonicalLeft: '{\n  "host": "db.local",\n  "port": 5432,\n  "legacy": true\n}',
+      canonicalRight: '{\n  "host": "db.prod",\n  "port": "5432",\n  "tls": true\n}',
+      equalCount: 1,
+      addedCount: 1,
+      removedCount: 1,
+      modifiedCount: 1,
+      typeChangedCount: 1,
+      entries: [
+        { path: '$.app', kind: 'equal', leftValue: '"cleardiff"', rightValue: '"cleardiff"', leftType: 'string', rightType: 'string' },
+        { path: '$.host', kind: 'modified', leftValue: '"db.local"', rightValue: '"db.prod"', leftType: 'string', rightType: 'string' },
+        { path: '$.port', kind: 'typeChanged', leftValue: '5432', rightValue: '"5432"', leftType: 'number', rightType: 'string' },
+        { path: '$.legacy', kind: 'removed', leftValue: 'true', rightValue: null, leftType: 'boolean', rightType: null },
+        { path: '$.tls', kind: 'added', leftValue: null, rightValue: 'true', leftType: null, rightType: 'boolean' },
+      ],
+      textDiff: {
+        rows: [],
+        stats: { totalRows: 0, equalRows: 0, changedRows: 0, leftOnlyRows: 0, rightOnlyRows: 0, diffBlocks: 0 },
+      },
+    };
+    ipcMocks.compareCrossFormatConfigs.mockResolvedValue(mockRes);
+
+    const wrapper = trackMount(
+      mount(CrossFormatCompareModal, {
+        props: {
+          open: true,
+          leftText: 'app: cleardiff\nhost: db.local\nport: 5432\nlegacy: true\n',
+          rightText: '{"app":"cleardiff","host":"db.prod","port":"5432","tls":true}',
+          leftPath: '/cfg/config.yaml',
+          rightPath: '/cfg/config.json',
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.compareCrossFormatConfigs).toHaveBeenCalledWith(
+      expect.stringContaining('host: db.local'),
+      expect.stringContaining('"host":"db.prod"'),
+      'auto',
+      'auto',
+      '/cfg/config.yaml',
+      '/cfg/config.json',
+    );
+    expect(wrapper.find('[data-testid="crossfmt-detected-formats"]').text()).toContain('YAML ↔ JSON');
+
+    // Summary pills reflect counts and filter table on click
+    expect(wrapper.find('[data-testid="pill-crossfmt-added"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="pill-crossfmt-removed"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="pill-crossfmt-modified"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="pill-crossfmt-type-changed"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="pill-crossfmt-equal"]').text()).toContain('1');
+    expect(wrapper.findAll('[data-testid="crossfmt-entry-row"]')).toHaveLength(5);
+
+    await wrapper.find('[data-testid="pill-crossfmt-type-changed"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="crossfmt-entry-row"]')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="crossfmt-entries-table"]').text()).toContain('$.port');
+
+    // Click pill again to reset to all, then search
+    await wrapper.find('[data-testid="pill-crossfmt-type-changed"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="crossfmt-entry-row"]')).toHaveLength(5);
+    await wrapper.find('[data-testid="input-crossfmt-search"]').setValue('db.prod');
+    expect(wrapper.findAll('[data-testid="crossfmt-entry-row"]')).toHaveLength(1);
+    await wrapper.find('.cf-path-btn').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith('$.host');
+
+    // Switching explicit format selector re-invokes IPC
+    await wrapper.find('[data-testid="select-crossfmt-left"]').setValue('yaml');
+    await wrapper.find('[data-testid="select-crossfmt-right"]').setValue('json');
+    await flushPromises();
+    expect(ipcMocks.compareCrossFormatConfigs).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.any(String),
+      'yaml',
+      'json',
+      '/cfg/config.yaml',
+      '/cfg/config.json',
+    );
+
+    // Canonical tab & copy canonical Left/Right
+    await wrapper.find('[data-testid="tab-crossfmt-canonical"]').trigger('click');
+    expect(wrapper.find('[data-testid="crossfmt-canonical-view"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="crossfmt-canonical-left"]').text()).toContain('"db.local"');
+    expect(wrapper.find('[data-testid="crossfmt-canonical-right"]').text()).toContain('"db.prod"');
+
+    await wrapper.find('[data-testid="btn-crossfmt-copy-left"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenLastCalledWith(mockRes.canonicalLeft);
+
+    await wrapper.find('[data-testid="btn-crossfmt-copy-right"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenLastCalledWith(mockRes.canonicalRight);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 43. DocStructureModal.vue & OfficeVisualDiffModal.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('DocStructureModal.vue & OfficeVisualDiffModal.vue (v1.13.0)', () => {
+  it('DocStructureModal displays core metric deltas, headings diff + full outline, links diff, and media hash diff', async () => {
+    const structCmp: DocumentStructureCompare = {
+      left: {
+        path: '/docs/spec_v1.docx',
+        format: 'docx',
+        wordCount: 1200,
+        charCount: 6800,
+        lineCount: 140,
+        paragraphCount: 45,
+        pageCount: 6,
+        tableCount: 2,
+        imageCount: 3,
+        commentCount: 1,
+        author: 'Alice',
+        title: 'API Spec v1',
+        headings: [
+          { level: 1, text: 'Overview' },
+          { level: 2, text: 'Legacy Auth' },
+        ],
+        hyperlinks: ['https://old.fwpt.cn/docs'],
+        imageHashes: ['sha256:1111aaaa2222bbbb3333cccc4444dddd5555eeee'],
+      },
+      right: {
+        path: '/docs/spec_v2.docx',
+        format: 'docx',
+        wordCount: 1450,
+        charCount: 7900,
+        lineCount: 165,
+        paragraphCount: 52,
+        pageCount: 7,
+        tableCount: 3,
+        imageCount: 4,
+        commentCount: 2,
+        author: 'Bob',
+        title: 'API Spec v2',
+        headings: [
+          { level: 1, text: 'Overview' },
+          { level: 2, text: 'Token Auth' },
+        ],
+        hyperlinks: ['https://fwpt.cn/cleardiff-docs.html'],
+        imageHashes: ['sha256:9999ffff8888eeee7777dddd6666cccc5555bbbb'],
+      },
+      metrics: [
+        { key: 'wordCount', leftValue: '1200', rightValue: '1450', changed: true },
+        { key: 'pageCount', leftValue: '6', rightValue: '7', changed: true },
+      ],
+      addedHeadings: [{ level: 2, text: 'Token Auth' }],
+      removedHeadings: [{ level: 2, text: 'Legacy Auth' }],
+      addedLinks: ['https://fwpt.cn/cleardiff-docs.html'],
+      removedLinks: ['https://old.fwpt.cn/docs'],
+      addedImages: ['sha256:9999ffff8888eeee7777dddd6666cccc5555bbbb'],
+      removedImages: ['sha256:1111aaaa2222bbbb3333cccc4444dddd5555eeee'],
+    };
+    ipcMocks.compareDocumentStructures.mockResolvedValue(structCmp);
+
+    const wrapper = trackMount(
+      mount(DocStructureModal, {
+        props: {
+          open: true,
+          leftPath: '/docs/spec_v1.docx',
+          rightPath: '/docs/spec_v2.docx',
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.compareDocumentStructures).toHaveBeenCalledWith('/docs/spec_v1.docx', '/docs/spec_v2.docx');
+    expect(wrapper.find('[data-testid="doc-metric-wordCount"]').text()).toContain('+250');
+    expect(wrapper.find('[data-testid="doc-metric-pageCount"]').text()).toContain('+1');
+    expect(wrapper.find('[data-testid="doc-metric-tableCount"]').text()).toContain('+1');
+    expect(wrapper.find('[data-testid="doc-metric-imageCount"]').text()).toContain('+1');
+    expect(wrapper.find('[data-testid="doc-metric-commentCount"]').text()).toContain('+1');
+
+    // Headings diff & full outline toggle
+    expect(wrapper.find('[data-testid="doc-heading-removed"]').text()).toContain('Legacy Auth');
+    expect(wrapper.find('[data-testid="doc-heading-added"]').text()).toContain('Token Auth');
+    await wrapper.find('[data-testid="btn-doc-struct-toggle-outline"]').trigger('click');
+    expect(wrapper.find('.ds-full-outline-grid').exists()).toBe(true);
+    expect(wrapper.find('.ds-full-outline-grid').text()).toContain('Overview');
+
+    // Links & Media diff + clipboard copy
+    expect(wrapper.find('[data-testid="doc-link-removed"]').text()).toContain('https://old.fwpt.cn/docs');
+    expect(wrapper.find('[data-testid="doc-link-added"]').text()).toContain('https://fwpt.cn/cleardiff-docs.html');
+    expect(wrapper.find('[data-testid="doc-media-removed"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="doc-media-added"]').exists()).toBe(true);
+
+    await wrapper.find('[data-testid="doc-link-added"] button').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith('https://fwpt.cn/cleardiff-docs.html');
+
+    await wrapper.find('[data-testid="btn-doc-struct-close"]').trigger('click');
+    expect(wrapper.emitted('close')).toHaveLength(1);
+  });
+
+  it('OfficeVisualDiffModal distinguishes LibreOffice PDF vs Built-in Card badge and navigates pages & overlay', async () => {
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const makePage = (pageIndex: number, renderer: string): OfficeVisualPageCompare => ({
+      pageIndex,
+      leftTotalPages: 3,
+      rightTotalPages: 3,
+      width: 800,
+      height: 1120,
+      left: { pageIndex, totalPages: 3, width: 800, height: 1120, dataUrl: tinyPng, renderer },
+      right: { pageIndex, totalPages: 3, width: 800, height: 1120, dataUrl: tinyPng, renderer },
+      diffOverlayDataUrl: tinyPng,
+      mismatchPixels: pageIndex === 0 ? 420 : 0,
+      totalPixels: 896000,
+      mismatchPercent: pageIndex === 0 ? 2.45 : 0,
+      visualIdentical: pageIndex !== 0,
+      renderer,
+      summary: `Page ${pageIndex + 1} summary`,
+    });
+
+    ipcMocks.compareOfficePagesVisual
+      .mockResolvedValueOnce(makePage(0, 'libreoffice-pdf'))
+      .mockResolvedValueOnce(makePage(1, 'builtin-card'))
+      .mockResolvedValueOnce(makePage(0, 'libreoffice-pdf'));
+
+    const wrapper = trackMount(
+      mount(OfficeVisualDiffModal, {
+        props: {
+          open: true,
+          leftPath: '/docs/deck_v1.pptx',
+          rightPath: '/docs/deck_v2.pptx',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Page 1: LibreOffice PDF green badge
+    expect(ipcMocks.compareOfficePagesVisual).toHaveBeenCalledWith('/docs/deck_v1.pptx', '/docs/deck_v2.pptx', 0);
+    expect(wrapper.find('[data-testid="office-visual-page-label"]').text()).toBe('1 / 3');
+    const badge1 = wrapper.find('[data-testid="office-visual-renderer-badge"]');
+    expect(badge1.text()).toBe('LibreOffice PDF');
+    expect(badge1.classes()).toContain('tone-green');
+    expect(wrapper.find('[data-testid="office-visual-mismatch-pill"]').text()).toContain('2.45%');
+
+    // Toggle Diff Overlay
+    await wrapper.find('[data-testid="btn-office-visual-overlay"]').trigger('click');
+    expect(wrapper.find('.ov-overlay-wrap').exists()).toBe(true);
+    await wrapper.find('[data-testid="btn-office-visual-overlay"]').trigger('click');
+    expect(wrapper.find('.ov-side-grid').exists()).toBe(true);
+
+    // Navigate to Page 2 -> Built-in Visual Card blue badge
+    await wrapper.find('[data-testid="btn-office-visual-next"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.compareOfficePagesVisual).toHaveBeenLastCalledWith('/docs/deck_v1.pptx', '/docs/deck_v2.pptx', 1);
+    expect(wrapper.find('[data-testid="office-visual-page-label"]').text()).toBe('2 / 3');
+    const badge2 = wrapper.find('[data-testid="office-visual-renderer-badge"]');
+    expect(badge2.text()).toContain('Built-in Visual Card');
+    expect(badge2.classes()).toContain('tone-blue');
+
+    // Navigate back to Page 1
+    await wrapper.find('[data-testid="btn-office-visual-prev"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="office-visual-page-label"]').text()).toBe('1 / 3');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 44. TextFindReplaceBar.vue & TextMergeView.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('TextFindReplaceBar.vue & TextMergeView.vue (v1.13.0)', () => {
+  it('TextFindReplaceBar renders capture-group ($1/$2) preview strip, sample rows, and emits replace-all on Apply', async () => {
+    const mockCaptureRes: RegexReplaceResult = {
+      text: 'const user_id = 1;\nconst order_id = 2;',
+      replacementCount: 2,
+      previewSamples: [
+        [1, 'const id_user = 1;', 'const user_id = 1;'],
+        [2, 'const id_order = 2;', 'const order_id = 2;'],
+      ],
+    };
+    ipcMocks.replaceTextWithCaptures.mockResolvedValue(mockCaptureRes);
+
+    const wrapper = trackMount(
+      mount(TextFindReplaceBar, {
+        props: {
+          findQuery: 'id_(\\w+)',
+          replaceQuery: '$1_id',
+          replaceTargetSide: 'left',
+          findCaseSensitive: true,
+          findWholeWord: false,
+          findRegex: true,
+          debouncedFindQuery: 'id_(\\w+)',
+          findRegexError: null,
+          totalMatchCount: 2,
+          matchedRowCount: 2,
+          findMatchCounterText: '1 / 2',
+          computing: false,
+          isSingleFileMode: false,
+          leftText: 'const id_user = 1;\nconst id_order = 2;',
+          rightText: 'const other = 3;',
+        },
+      }),
+    );
+
+    const previewBtn = wrapper.find('[data-testid="btn-find-capture-preview"]');
+    expect(previewBtn.exists()).toBe(true);
+    await previewBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.replaceTextWithCaptures).toHaveBeenCalledWith(
+      'const id_user = 1;\nconst id_order = 2;',
+      'id_(\\w+)',
+      '$1_id',
+      true,
+      true,
+      false,
+      false,
+    );
+    expect(wrapper.find('[data-testid="find-capture-preview-strip"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="find-capture-total"]').text()).toContain('2');
+    const rows = wrapper.findAll('[data-testid="find-capture-sample-row"]');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].text()).toContain('const id_user = 1;');
+    expect(rows[0].text()).toContain('const user_id = 1;');
+
+    await wrapper.find('[data-testid="btn-find-capture-apply"]').trigger('click');
+    expect(wrapper.emitted('replace-all')?.[0]).toEqual(['left']);
+  });
+
+  it('TextMergeView filters with Only Conflicts toggle and configures Regex Auto-Resolve rules with badge', async () => {
+    const withConflict: ThreeWayMergeResult = {
+      hunks: [
+        {
+          id: 0,
+          kind: 'equal',
+          baseStart: 1,
+          leftStart: 1,
+          rightStart: 1,
+          baseLines: ['name = "demo"'],
+          leftLines: ['name = "demo"'],
+          rightLines: ['name = "demo"'],
+          mergedLines: ['name = "demo"'],
+          resolution: 'auto',
+        },
+        {
+          id: 1,
+          kind: 'conflict',
+          baseStart: 2,
+          leftStart: 2,
+          rightStart: 2,
+          baseLines: ['version = "1.0.0"'],
+          leftLines: ['version = "1.1.0"'],
+          rightLines: ['version = "1.2.0"'],
+          mergedLines: ['<<<<<<< LEFT', 'version = "1.1.0"', '=======', 'version = "1.2.0"', '>>>>>>> RIGHT'],
+          resolution: 'unresolved',
+        },
+      ],
+      mergedText: 'name = "demo"\n<<<<<<< LEFT\nversion = "1.1.0"\n=======\nversion = "1.2.0"\n>>>>>>> RIGHT',
+      conflictCount: 1,
+      autoMergedCount: 0,
+    };
+
+    const withRegexResolved: ThreeWayMergeResult = {
+      hunks: [
+        withConflict.hunks[0],
+        {
+          id: 1,
+          kind: 'rightChanged',
+          baseStart: 2,
+          leftStart: 2,
+          rightStart: 2,
+          baseLines: ['version = "1.0.0"'],
+          leftLines: ['version = "1.1.0"'],
+          rightLines: ['version = "1.2.0"'],
+          mergedLines: ['version = "1.2.0"'],
+          resolution: 'takeRight',
+          regexAutoResolved: true,
+        },
+      ],
+      mergedText: 'name = "demo"\nversion = "1.2.0"',
+      conflictCount: 0,
+      autoMergedCount: 1,
+    };
+
+    ipcMocks.mergeThreeWayEx.mockImplementation(
+      async (
+        _l: string,
+        _b: string,
+        _r: string,
+        opts?: { regexAutoResolveRules?: Array<{ pattern: string; prefer: string }> },
+      ) => ((opts?.regexAutoResolveRules?.length ?? 0) > 0 ? withRegexResolved : withConflict),
+    );
+
+    const wrapper = trackMount(
+      mount(TextMergeView, {
+        props: {
+          leftPath: '',
+          basePath: '',
+          rightPath: '',
+          initialBaseText: 'name = "demo"\nversion = "1.0.0"',
+          initialLeftText: 'name = "demo"\nversion = "1.1.0"',
+          initialRightText: 'name = "demo"\nversion = "1.2.0"',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Initially renders 2 hunks (equal + conflict)
+    expect(wrapper.findAll('.merge-hunk-block')).toHaveLength(2);
+
+    // Toggle Only Conflicts -> filters down to just the 1 unresolved conflict hunk
+    const onlyConflictsChk = wrapper.find('[data-testid="chk-tm-only-conflicts"]');
+    await onlyConflictsChk.setValue(true);
+    await flushPromises();
+    expect(wrapper.findAll('.merge-hunk-block')).toHaveLength(1);
+    expect(wrapper.findAll('.merge-hunk-block.mk-conflict')).toHaveLength(1);
+
+    // Open Regex Auto-Resolve popover & add a rule preferring Right
+    await wrapper.find('[data-testid="btn-tm-regex-rules"]').trigger('click');
+    const pop = wrapper.find('[data-testid="tm-regex-rules-popover"]');
+    expect(pop.exists()).toBe(true);
+
+    await pop.find('[data-testid="input-tm-regex-pattern"]').setValue('^version\\s*=');
+    await pop.find('[data-testid="select-tm-regex-prefer"]').setValue('right');
+    await pop.find('[data-testid="chk-tm-regex-ci"]').setValue(true);
+    await pop.find('[data-testid="btn-tm-regex-add"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.mergeThreeWayEx).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.any(String),
+      expect.objectContaining({
+        regexAutoResolveRules: [
+          expect.objectContaining({ pattern: '^version\\s*=', prefer: 'right', caseInsensitive: true }),
+        ],
+      }),
+    );
+    expect(pop.findAll('[data-testid="tm-regex-rule-item"]')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="stat-tm-regex-resolved-count"]').text()).toContain('1');
+
+    // Because Only Conflicts is active and 0 conflicts remain, empty-state banner renders
+    expect(wrapper.find('[data-testid="tm-only-conflicts-empty"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="btn-tm-show-all-hunks"]').trigger('click');
+    await flushPromises();
+
+    // Showing all hunks displays the Regex-Resolved badge on the resolved hunk
+    expect(wrapper.find('[data-testid="badge-tm-regex-resolved"]').exists()).toBe(true);
+
+    // Clear rules restores unresolved conflict
+    await pop.find('[data-testid="btn-tm-regex-clear"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="stat-tm-regex-resolved-count"]').exists()).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 45. FolderRulesPopover.vue, FolderCompareView.vue, ImageGalleryModal.vue & FolderSyncView.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('FolderRulesPopover, ImageGalleryModal & FolderSyncView (v1.13.0)', () => {
+  it('FolderRulesPopover renders chk-fc-respect-gitignore and emits update:respectGitignore + rule-changed', async () => {
+    const wrapper = trackMount(
+      mount(FolderRulesPopover, {
+        props: {
+          open: true,
+          activeRuleBadgeCount: 1,
+          normalizeUnicodeFilenames: false,
+          ignoreFolderStructure: false,
+          compareExtendedAttrs: false,
+          compareWinAttributes: false,
+          respectGitignore: false,
+          ignoreDstOneHour: false,
+          timezoneOffsetHours: 0,
+          archiveCompareMode: 'expand',
+          contentIncludeKeyword: '',
+          contentExcludeKeyword: '',
+          contentKeywordCaseSensitive: false,
+          alignmentOverrides: [],
+          manualAlignments: [],
+          ignoredRelPaths: [],
+          canCompare: true,
+        },
+      }),
+    );
+
+    const chk = wrapper.find('[data-testid="chk-fc-respect-gitignore"]');
+    expect(chk.exists()).toBe(true);
+    expect((chk.element as HTMLInputElement).checked).toBe(false);
+
+    await chk.setValue(true);
+    expect(wrapper.emitted('update:respectGitignore')?.[0]).toEqual([true]);
+    expect(wrapper.emitted('rule-changed')).toHaveLength(1);
+  });
+
+  it('FolderCompareView copies Markdown & JSON folder diff summaries to clipboard', async () => {
+    const cmpRes: FolderCompareResult = {
+      leftRoot: '/ws/a',
+      rightRoot: '/ws/b',
+      leftIsArchive: false,
+      rightIsArchive: false,
+      entries: [
+        {
+          relPath: 'src/app.ts',
+          name: 'app.ts',
+          parentRel: 'src',
+          depth: 1,
+          isDir: false,
+          status: 'different',
+          left: { fullPath: '/ws/a/src/app.ts', size: 120, modifiedMs: 1700000000000, isDir: false, readonly: false },
+          right: { fullPath: '/ws/b/src/app.ts', size: 150, modifiedMs: 1700000010000, isDir: false, readonly: false },
+        },
+      ],
+      stats: {
+        totalItems: 1,
+        sameFiles: 0,
+        differentFiles: 1,
+        leftOnlyFiles: 0,
+        rightOnlyFiles: 0,
+        totalLeftBytes: 120,
+        totalRightBytes: 150,
+        elapsedMs: 4,
+      },
+    };
+    ipcMocks.compareFolders.mockResolvedValue(cmpRes);
+    ipcMocks.exportFolderDiffMarkdown.mockResolvedValue('| Path | Status |\n|---|---|\n| src/app.ts | different |');
+    ipcMocks.exportFolderDiffJsonSummary.mockResolvedValue('{"differentFiles":1}');
+
+    const wrapper = trackMount(
+      mount(FolderCompareView, {
+        props: {
+          leftPath: '/ws/a',
+          rightPath: '/ws/b',
+        },
+      }),
+    );
+    await flushPromises();
+
+    await wrapper.find('[data-testid="btn-fc-copy-md"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.exportFolderDiffMarkdown).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith(expect.stringContaining('src/app.ts'));
+
+    await wrapper.find('[data-testid="btn-fc-copy-json"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.exportFolderDiffJsonSummary).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.writeClipboardText).toHaveBeenLastCalledWith('{"differentFiles":1}');
+  });
+
+  it('ImageGalleryModal displays summary cards, filters by status, exports HTML, and emits open-image-diff', async () => {
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const report: ImageGalleryReport = {
+      leftDir: '/shots/v1',
+      rightDir: '/shots/v2',
+      totalItems: 3,
+      identicalCount: 1,
+      differentCount: 1,
+      leftOnlyCount: 1,
+      rightOnlyCount: 0,
+      errorCount: 0,
+      truncated: false,
+      avgSsim: 0.9412,
+      items: [
+        {
+          relPath: 'hero.png',
+          leftPath: '/shots/v1/hero.png',
+          rightPath: '/shots/v2/hero.png',
+          status: 'different',
+          leftWidth: 640,
+          leftHeight: 360,
+          rightWidth: 640,
+          rightHeight: 360,
+          mismatchPercent: 4.25,
+          ssim: 0.8824,
+          psnrDb: 28.4,
+          leftThumbUrl: tinyPng,
+          rightThumbUrl: tinyPng,
+          diffThumbUrl: tinyPng,
+          error: null,
+        },
+        {
+          relPath: 'legacy_icon.png',
+          leftPath: '/shots/v1/legacy_icon.png',
+          rightPath: null,
+          status: 'leftOnly',
+          leftWidth: 64,
+          leftHeight: 64,
+          rightWidth: null,
+          rightHeight: null,
+          mismatchPercent: 0,
+          ssim: null,
+          psnrDb: null,
+          leftThumbUrl: tinyPng,
+          rightThumbUrl: null,
+          diffThumbUrl: null,
+          error: null,
+        },
+        {
+          relPath: 'logo.png',
+          leftPath: '/shots/v1/logo.png',
+          rightPath: '/shots/v2/logo.png',
+          status: 'identical',
+          leftWidth: 128,
+          leftHeight: 128,
+          rightWidth: 128,
+          rightHeight: 128,
+          mismatchPercent: 0,
+          ssim: 1.0,
+          psnrDb: Infinity,
+          leftThumbUrl: tinyPng,
+          rightThumbUrl: tinyPng,
+          diffThumbUrl: null,
+          error: null,
+        },
+      ],
+    };
+    ipcMocks.compareImageFoldersGallery.mockResolvedValue(report);
+    ipcMocks.exportImageGalleryHtml.mockResolvedValue('<!doctype html><html><body>Gallery</body></html>');
+    ipcMocks.saveExportReport.mockResolvedValue('/out/gallery.html');
+
+    const wrapper = trackMount(
+      mount(ImageGalleryModal, {
+        props: {
+          open: true,
+          leftPath: '/shots/v1',
+          rightPath: '/shots/v2',
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.compareImageFoldersGallery).toHaveBeenCalledWith('/shots/v1', '/shots/v2', 0, false);
+    expect(wrapper.find('[data-testid="gallery-stat-total"]').text()).toContain('3');
+    expect(wrapper.find('[data-testid="gallery-stat-different"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="gallery-stat-identical"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="gallery-stat-orphans"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="gallery-stat-avg-ssim"]').text()).toContain('0.9412');
+    expect(wrapper.findAll('[data-testid="gallery-item-card"]')).toHaveLength(3);
+
+    // Status filter pills
+    await wrapper.find('[data-testid="filter-gallery-different"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="gallery-item-card"]')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="gallery-grid"]').text()).toContain('hero.png');
+
+    await wrapper.find('[data-testid="filter-gallery-orphans"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="gallery-item-card"]')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="gallery-grid"]').text()).toContain('legacy_icon.png');
+
+    await wrapper.find('[data-testid="filter-gallery-identical"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="gallery-item-card"]')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="gallery-grid"]').text()).toContain('logo.png');
+
+    await wrapper.find('[data-testid="filter-gallery-all"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="gallery-item-card"]')).toHaveLength(3);
+
+    // Open Image Diff emit
+    await wrapper.findAll('[data-testid="btn-gallery-open-diff"]')[0].trigger('click');
+    expect(wrapper.emitted('open-image-diff')?.[0]).toEqual([
+      '/shots/v1/hero.png',
+      '/shots/v2/hero.png',
+      'hero.png',
+    ]);
+
+    // Export HTML report
+    await wrapper.find('[data-testid="btn-gallery-export-html"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.exportImageGalleryHtml).toHaveBeenCalledWith(report, expect.any(String));
+    expect(ipcMocks.saveExportReport).toHaveBeenCalledWith(
+      expect.stringMatching(/^image-gallery-report-\d+\.html$/),
+      '<!doctype html><html><body>Gallery</body></html>',
+      'HTML Report',
+      ['html'],
+    );
+  });
+
+  it('FolderSyncView forwards conflictPolicy="renameBoth" and displays conflictCopiesCreated pill', async () => {
+    const syncPlan: SyncPlan = {
+      leftRoot: '/sync/a',
+      rightRoot: '/sync/b',
+      preset: 'twoWayUpdate',
+      items: [
+        {
+          relPath: 'notes.md',
+          isDir: false,
+          action: 'conflict',
+          reason: 'Modified on both sides',
+          size: 2048,
+          enabled: true,
+        },
+      ],
+      copyToRightCount: 0,
+      copyToLeftCount: 0,
+      deleteLeftCount: 0,
+      deleteRightCount: 0,
+      conflictCount: 1,
+      totalTransferBytes: 2048,
+    };
+    const execReport: SyncExecutionReport = {
+      copiedFiles: 2,
+      deletedItems: 0,
+      skippedItems: 0,
+      bytesTransferred: 4096,
+      conflictCopiesCreated: 2,
+      errors: [],
+    };
+    ipcMocks.loadSessionStore.mockResolvedValue({
+      sessions: [],
+      recents: [],
+      workspaces: [],
+      folderFilterPresets: [],
+      preferences: {
+        confirmBeforeDelete: false,
+        permanentDelete: false,
+        timestampToleranceSecs: 2,
+      },
+    });
+    ipcMocks.planFolderSync.mockResolvedValue(syncPlan);
+    ipcMocks.executeFolderSync.mockResolvedValue(execReport);
+
+    const wrapper = trackMount(
+      mount(FolderSyncView, {
+        props: {
+          leftPath: '/sync/a',
+          rightPath: '/sync/b',
+          confirmBeforeDelete: false,
+        },
+      }),
+    );
+    await flushPromises();
+
+    const policySelect = wrapper.find('[data-testid="select-sync-conflict-policy"]');
+    expect(policySelect.exists()).toBe(true);
+    await policySelect.setValue('renameBoth');
+    await flushPromises();
+
+    const runBtn = wrapper.find('.session-toolbar button.btn.primary');
+    expect(runBtn.attributes('disabled')).toBeUndefined();
+    await runBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.executeFolderSync).toHaveBeenCalledWith(
+      '/sync/a',
+      '/sync/b',
+      syncPlan.items,
+      expect.objectContaining({ conflictPolicy: 'renameBoth' }),
+    );
+    const copiesPill = wrapper.find('[data-testid="sync-conflict-copies-pill"]');
+    expect(copiesPill.exists()).toBe(true);
+    expect(copiesPill.text()).toContain('2');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 46. LiveDbConnectModal.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('LiveDbConnectModal.vue (v1.13.0)', () => {
+  it('switches PostgreSQL/MySQL auto-ports, tests & lists tables, runs Schema Diff + Migration SQL, and emits Table Data Diff', async () => {
+    const connStatus: LiveDbConnectionStatus = {
+      connected: true,
+      kind: 'postgres',
+      serverVersion: 'PostgreSQL 16.3',
+      database: 'app_prod',
+      schema: 'public',
+      latencyMs: 12,
+      tableCount: 2,
+    };
+    const leftTables: LiveDbTableInfo[] = [
+      {
+        schema: 'public',
+        name: 'orders',
+        rowEstimate: 500,
+        columns: [
+          { name: 'id', dataType: 'bigint', nullable: false, defaultValue: null, isPrimaryKey: true, ordinalPosition: 1 },
+          { name: 'amount', dataType: 'numeric', nullable: false, defaultValue: '0', isPrimaryKey: false, ordinalPosition: 2 },
+        ],
+      },
+    ];
+    const rightTables: LiveDbTableInfo[] = [
+      {
+        schema: 'public',
+        name: 'orders',
+        rowEstimate: 520,
+        columns: [
+          { name: 'id', dataType: 'bigint', nullable: false, defaultValue: null, isPrimaryKey: true, ordinalPosition: 1 },
+          { name: 'amount', dataType: 'numeric', nullable: false, defaultValue: '0', isPrimaryKey: false, ordinalPosition: 2 },
+          { name: 'currency', dataType: 'text', nullable: true, defaultValue: "'USD'", isPrimaryKey: false, ordinalPosition: 3 },
+        ],
+      },
+    ];
+    const schemaDiff: LiveDbSchemaDiffResult = {
+      leftLabel: 'postgres://127.0.0.1:5432/app_prod',
+      rightLabel: 'postgres://127.0.0.1:5432/app_stage',
+      leftKind: 'postgres',
+      rightKind: 'postgres',
+      equalCount: 1,
+      modifiedCount: 1,
+      leftOnlyCount: 0,
+      rightOnlyCount: 1,
+      items: [
+        {
+          schema: 'public',
+          name: 'orders',
+          status: 'modified',
+          leftDdl: 'CREATE TABLE public.orders (id bigint PRIMARY KEY, amount numeric);',
+          rightDdl: 'CREATE TABLE public.orders (id bigint PRIMARY KEY, amount numeric, currency text);',
+          addedColumns: ['currency'],
+          removedColumns: [],
+          modifiedColumns: [],
+        },
+        {
+          schema: 'public',
+          name: 'audit_events',
+          status: 'rightOnly',
+          leftDdl: null,
+          rightDdl: 'CREATE TABLE public.audit_events (id bigint PRIMARY KEY);',
+          addedColumns: [],
+          removedColumns: [],
+          modifiedColumns: [],
+        },
+      ],
+      migrationSqlLr: 'ALTER TABLE public.orders ADD COLUMN currency text;',
+      migrationSqlRl: 'ALTER TABLE public.orders DROP COLUMN currency;',
+    };
+    const tableRes: TableCompareResult = {
+      headers: ['id', 'amount'],
+      leftSheets: ['public.orders'],
+      rightSheets: ['public.orders'],
+      rows: [
+        {
+          rowIndex: 0,
+          leftRowNo: 1,
+          rightRowNo: 1,
+          status: 'diff',
+          keyLabel: '101',
+          cells: [
+            { left: '101', right: '101', equal: true },
+            { left: '99.00', right: '129.00', equal: false },
+          ],
+        },
+      ],
+      stats: { totalRows: 1, sameRows: 0, diffRows: 1, leftOnlyRows: 0, rightOnlyRows: 0, diffCells: 1 },
+    };
+
+    ipcMocks.testLiveDbConnection.mockResolvedValue(connStatus);
+    ipcMocks.listLiveDbTables.mockResolvedValueOnce(leftTables).mockResolvedValueOnce(rightTables);
+    ipcMocks.compareLiveDbSchemas.mockResolvedValue(schemaDiff);
+    ipcMocks.compareLiveDbTables.mockResolvedValue(tableRes);
+    ipcMocks.saveExportReport.mockResolvedValue('/out/migration.sql');
+
+    const wrapper = trackMount(
+      mount(LiveDbConnectModal, {
+        props: { open: true },
+      }),
+    );
+
+    // PostgreSQL -> MySQL auto-port (5432 -> 3306) & username switch (postgres -> root), then back
+    const leftPort = wrapper.find('[data-testid="input-livedb-left-port"]');
+    const leftUser = wrapper.find('[data-testid="input-livedb-left-user"]');
+    expect((leftPort.element as HTMLInputElement).value).toBe('5432');
+    expect((leftUser.element as HTMLInputElement).value).toBe('postgres');
+
+    await wrapper.find('[data-testid="select-livedb-left-kind"]').setValue('mysql');
+    expect((leftPort.element as HTMLInputElement).value).toBe('3306');
+    expect((leftUser.element as HTMLInputElement).value).toBe('root');
+
+    await wrapper.find('[data-testid="select-livedb-left-kind"]').setValue('postgres');
+    expect((leftPort.element as HTMLInputElement).value).toBe('5432');
+    expect((leftUser.element as HTMLInputElement).value).toBe('postgres');
+
+    // Fill databases, copy L -> R, Test Connection & List Tables
+    await wrapper.find('[data-testid="input-livedb-left-database"]').setValue('app_prod');
+    await wrapper.find('[data-testid="input-livedb-left-password"]').setValue('secret');
+    await wrapper.find('[data-testid="btn-livedb-copy-lr"]').trigger('click');
+    expect((wrapper.find('[data-testid="input-livedb-right-database"]').element as HTMLInputElement).value).toBe('app_prod');
+    expect((wrapper.find('[data-testid="input-livedb-right-password"]').element as HTMLInputElement).value).toBe('');
+    await wrapper.find('[data-testid="input-livedb-right-database"]').setValue('app_stage');
+
+    await wrapper.find('[data-testid="btn-livedb-left-test"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.testLiveDbConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'postgres', port: 5432, database: 'app_prod', password: 'secret' }),
+    );
+    expect(wrapper.find('[data-testid="livedb-left-status"]').text()).toContain('PostgreSQL 16.3');
+
+    await wrapper.find('[data-testid="btn-livedb-left-tables"]').trigger('click');
+    await wrapper.find('[data-testid="btn-livedb-right-tables"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.listLiveDbTables).toHaveBeenCalledTimes(2);
+
+    // Schema Diff + Migration SQL direction toggle + Copy + Save .sql
+    await wrapper.find('[data-testid="btn-livedb-compare-schemas"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.compareLiveDbSchemas).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-testid="livedb-pill-modified"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="livedb-pill-right-only"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="livedb-ddl-preview"]').text()).toContain('CREATE TABLE public.orders');
+    expect(wrapper.find('[data-testid="livedb-migration-sql-code"]').text()).toContain('ADD COLUMN currency');
+
+    await wrapper.find('[data-testid="btn-livedb-mig-rl"]').trigger('click');
+    expect(wrapper.find('[data-testid="livedb-migration-sql-code"]').text()).toContain('DROP COLUMN currency');
+
+    await wrapper.find('[data-testid="btn-livedb-mig-copy"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith(schemaDiff.migrationSqlRl);
+
+    await wrapper.find('[data-testid="btn-livedb-mig-save"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.saveExportReport).toHaveBeenCalledWith(
+      expect.stringMatching(/^livedb-migration-right-to-left-\d+\.sql$/),
+      schemaDiff.migrationSqlRl,
+      'SQL Script',
+      ['sql'],
+    );
+
+    // Table Data Diff tab -> Compare Table Data -> emits apply-table-result
+    await wrapper.find('[data-testid="tab-livedb-data"]').trigger('click');
+    expect(wrapper.find('[data-testid="livedb-data-pane"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="btn-livedb-compare-tables"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.compareLiveDbTables).toHaveBeenCalledWith(
+      expect.objectContaining({ database: 'app_prod' }),
+      expect.objectContaining({ database: 'app_stage' }),
+      'public.orders',
+      'public.orders',
+      null,
+    );
+    const emitted = wrapper.emitted('apply-table-result')?.[0]?.[0] as {
+      result: TableCompareResult;
+      leftTable: string;
+      rightTable: string;
+    };
+    expect(emitted.result.stats.diffRows).toBe(1);
+    expect(emitted.leftTable).toBe('public.orders');
+    expect(emitted.rightTable).toBe('public.orders');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 47. VideoComparePane.vue & PictureCompareView.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('VideoComparePane.vue & PictureCompareView.vue (v1.13.0)', () => {
+  it('VideoComparePane supports Play/Pause, step prev/next frame, metadata table, and Compare Current Frame', async () => {
+    let drawCallIdx = 0;
+    const stubGetContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(((contextId: string) => {
+      if (contextId !== '2d') return null;
+      return {
+        drawImage: vi.fn(),
+        getImageData: (_x: number, _y: number, w: number, h: number) => {
+          const data = new Uint8ClampedArray(w * h * 4);
+          const isRight = drawCallIdx++ % 2 === 1;
+          for (let i = 0; i < w * h; i++) {
+            data[i * 4] = isRight && i === 0 ? 240 : 40;
+            data[i * 4 + 1] = 80;
+            data[i * 4 + 2] = 120;
+            data[i * 4 + 3] = 255;
+          }
+          return { data, width: w, height: h } as ImageData;
+        },
+        createImageData: (w: number, h: number) => ({
+          data: new Uint8ClampedArray(w * h * 4),
+          width: w,
+          height: h,
+        }),
+        putImageData: vi.fn(),
+      } as unknown as CanvasRenderingContext2D;
+    }) as typeof HTMLCanvasElement.prototype.getContext);
+
+    try {
+      const wrapper = trackMount(
+        mount(VideoComparePane, {
+          props: {
+            leftPath: 'blob:http://localhost/clip_a.mp4',
+            rightPath: 'blob:http://localhost/clip_b.mp4',
+          },
+        }),
+      );
+
+      const leftVid = wrapper.find('[data-testid="video-player-left"]').element as HTMLVideoElement;
+      const rightVid = wrapper.find('[data-testid="video-player-right"]').element as HTMLVideoElement;
+
+      const leftPlay = vi.fn().mockResolvedValue(undefined);
+      const rightPlay = vi.fn().mockResolvedValue(undefined);
+      const leftPause = vi.fn();
+      const rightPause = vi.fn();
+
+      Object.defineProperties(leftVid, {
+        videoWidth: { configurable: true, value: 4 },
+        videoHeight: { configurable: true, value: 4 },
+        duration: { configurable: true, value: 10 },
+        play: { configurable: true, value: leftPlay },
+        pause: { configurable: true, value: leftPause },
+      });
+      Object.defineProperties(rightVid, {
+        videoWidth: { configurable: true, value: 4 },
+        videoHeight: { configurable: true, value: 4 },
+        duration: { configurable: true, value: 12 },
+        play: { configurable: true, value: rightPlay },
+        pause: { configurable: true, value: rightPause },
+      });
+
+      await wrapper.find('[data-testid="video-player-left"]').trigger('loadedmetadata');
+      await wrapper.find('[data-testid="video-player-right"]').trigger('loadedmetadata');
+      await flushPromises();
+
+      // Metadata table renders dimensions & differing duration
+      const metaTable = wrapper.find('[data-testid="video-meta-table"]');
+      expect(metaTable.text()).toContain('4 × 4');
+      expect(metaTable.text()).toContain('00:10.000');
+      expect(metaTable.text()).toContain('00:12.000');
+
+      // Play / Pause toggle
+      const playBtn = wrapper.find('[data-testid="btn-video-play-toggle"]');
+      await playBtn.trigger('click');
+      await flushPromises();
+      expect(leftPlay).toHaveBeenCalledTimes(1);
+      expect(rightPlay).toHaveBeenCalledTimes(1);
+
+      await playBtn.trigger('click');
+      await flushPromises();
+      expect(leftPause).toHaveBeenCalled();
+      expect(rightPause).toHaveBeenCalled();
+
+      // Step +1 frame & -1 frame
+      await wrapper.find('[data-testid="btn-video-step-next"]').trigger('click');
+      expect(wrapper.find('[data-testid="video-current-frame"]').text()).toBe('#1');
+      await wrapper.find('[data-testid="btn-video-step-next"]').trigger('click');
+      expect(wrapper.find('[data-testid="video-current-frame"]').text()).toBe('#2');
+      await wrapper.find('[data-testid="btn-video-step-prev"]').trigger('click');
+      expect(wrapper.find('[data-testid="video-current-frame"]').text()).toBe('#1');
+
+      // Compare Current Frame -> renders diff overlay canvas + mismatch / SSIM / PSNR badges
+      await wrapper.find('[data-testid="btn-video-diff-frame"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-testid="video-frame-diff-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="video-diff-canvas"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="video-diff-mismatch-badge"]').text()).toContain('6.25%');
+      expect(wrapper.find('[data-testid="video-diff-ssim-badge"]').text()).toContain('SSIM:');
+      expect(wrapper.find('[data-testid="video-diff-psnr-badge"]').text()).toContain('PSNR:');
+    } finally {
+      stubGetContext.mockRestore();
+    }
+  });
+
+  it('PictureCompareView switches Color-Blindness filter selector and toggles Video Compare pane', async () => {
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    ipcMocks.compareImagesEx.mockResolvedValue({
+      left: { path: '/img/a.png', width: 64, height: 64, format: 'PNG', colorType: 'Rgba8', fileSize: 512, sha256: 'a', dataUrl: tinyPng },
+      right: { path: '/img/b.png', width: 64, height: 64, format: 'PNG', colorType: 'Rgba8', fileSize: 512, sha256: 'b', dataUrl: tinyPng },
+      diffDataUrl: tinyPng,
+      stats: { totalPixels: 4096, mismatchedPixels: 0, mismatchPercent: 0, maxChannelDelta: 0, identical: true, sameDimensions: true, diffBbox: null },
+    } as ImageCompareResult);
+    ipcMocks.compareImageMetadata.mockResolvedValue({
+      left: { path: '/img/a.png', format: 'PNG', width: 64, height: 64, colorType: 'Rgba8', bitsPerPixel: 32, hasAlpha: true, fileSize: 512, sha256: 'a', exif: [] },
+      right: { path: '/img/b.png', format: 'PNG', width: 64, height: 64, colorType: 'Rgba8', bitsPerPixel: 32, hasAlpha: true, fileSize: 512, sha256: 'b', exif: [] },
+      rows: [],
+      differingRows: 0,
+    } as ImageMetadataCompare);
+
+    const wrapper = trackMount(
+      mount(PictureCompareView, {
+        props: {
+          leftPath: '/img/a.png',
+          rightPath: '/img/b.png',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Hidden inline SVG color-blindness filter definitions exist
+    expect(wrapper.find('#cd-cb-protanopia').exists()).toBe(true);
+    expect(wrapper.find('#cd-cb-deuteranopia').exists()).toBe(true);
+    expect(wrapper.find('#cd-cb-tritanopia').exists()).toBe(true);
+    expect(wrapper.find('#cd-cb-achromatopsia').exists()).toBe(true);
+
+    const cbSelect = wrapper.find('[data-testid="select-pic-colorblind"]');
+    expect(cbSelect.exists()).toBe(true);
+    await cbSelect.setValue('deuteranopia');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="pic-colorblind-badge"]').exists()).toBe(true);
+    const stageImg = wrapper.find('img.stage-img');
+    expect(stageImg.attributes('style')).toContain('url(#cd-cb-deuteranopia)');
+
+    await cbSelect.setValue('none');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="pic-colorblind-badge"]').exists()).toBe(false);
+
+    // Toggle Video Compare pane cleanly
+    const videoBtn = wrapper.find('[data-testid="btn-pic-video-compare"]');
+    await videoBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="video-compare-pane"]').exists()).toBe(true);
+    expect(cbSelect.attributes('disabled')).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 48. HexCompareView.vue & HexAnalysisDrawer.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('HexCompareView.vue & HexAnalysisDrawer.vue (v1.13.0)', () => {
+  it('HexCompareView shifts Left/Right byte offsets independently and searches Wildcard Hex & Regex ASCII patterns', async () => {
+    const scanSummary: HexScanSummary = {
+      leftSize: 64,
+      rightSize: 64,
+      maxSize: 64,
+      diffBytes: 4,
+      diffRanges: [{ startOffset: 0, length: 4 }],
+      truncatedRanges: false,
+    };
+    const pageRes: HexPageResult = {
+      offset: 0,
+      pageSize: 64,
+      leftSize: 64,
+      rightSize: 64,
+      leftBytes: Array.from({ length: 64 }, (_, i) => i),
+      rightBytes: Array.from({ length: 64 }, (_, i) => i),
+    };
+    const dualSlice: HexDualSlice = {
+      leftOffset: 4,
+      rightOffset: 8,
+      leftSize: 64,
+      rightSize: 64,
+      leftBytes: Array.from({ length: 60 }, (_, i) => i + 4),
+      rightBytes: Array.from({ length: 56 }, (_, i) => i + 8),
+    };
+    const wildcardRes: HexPatternSearchResult = {
+      totalMatches: 2,
+      truncated: false,
+      scannedBytes: 64,
+      matches: [
+        { offset: 16, matchedHex: '48 8B C3 40', previewAscii: 'H..@' },
+        { offset: 32, matchedHex: '48 8B FF 4F', previewAscii: 'H..O' },
+      ],
+    };
+    const regexRes: HexPatternSearchResult = {
+      totalMatches: 1,
+      truncated: false,
+      scannedBytes: 64,
+      matches: [{ offset: 24, matchedHex: '48 54 54 50 2F 31 2E 31', previewAscii: 'HTTP/1.1' }],
+    };
+
+    ipcMocks.scanHexDiff.mockResolvedValue(scanSummary);
+    ipcMocks.readHexPage.mockResolvedValue(pageRes);
+    ipcMocks.readHexDualSlice.mockResolvedValue(dualSlice);
+    ipcMocks.findHexWildcardPattern.mockResolvedValue(wildcardRes);
+    ipcMocks.findHexRegexAscii.mockResolvedValue(regexRes);
+
+    const wrapper = trackMount(
+      mount(HexCompareView, {
+        props: {
+          leftPath: '/hex/pkt_a.bin',
+          rightPath: '/hex/pkt_b.bin',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Left / Right manual byte offset shift -> calls readHexDualSlice with shifted offsets
+    const leftShift = wrapper.find('[data-testid="input-hex-left-shift"]');
+    const rightShift = wrapper.find('[data-testid="input-hex-right-shift"]');
+    await leftShift.setValue('4');
+    await rightShift.setValue('8');
+    await rightShift.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+
+    expect(ipcMocks.readHexDualSlice).toHaveBeenLastCalledWith(
+      '/hex/pkt_a.bin',
+      4,
+      expect.any(Number),
+      '/hex/pkt_b.bin',
+      8,
+      expect.any(Number),
+    );
+
+    const resetBtn = wrapper.find('[data-testid="btn-hex-reset-shift"]');
+    expect(resetBtn.attributes('disabled')).toBeUndefined();
+    await resetBtn.trigger('click');
+    await flushPromises();
+    expect((leftShift.element as HTMLInputElement).value).toBe('0');
+    expect((rightShift.element as HTMLInputElement).value).toBe('0');
+
+    // Wildcard Hex search mode
+    const modeSel = wrapper.find('[data-testid="select-hex-find-mode"]');
+    await modeSel.setValue('wildcard');
+    const findInput = wrapper.find('input[placeholder="48 8B ?? 4?"]');
+    await findInput.setValue('48 8B ?? 4?');
+    await wrapper.find('[data-testid="btn-hex-find"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.findHexWildcardPattern).toHaveBeenCalledWith('/hex/pkt_a.bin', '48 8B ?? 4?', 0, 200);
+    expect(wrapper.find('[data-testid="hex-pattern-matches-bar"]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-testid="hex-pattern-match-chip"]')).toHaveLength(2);
+
+    // Regex ASCII search mode + Aa case-sensitivity toggle
+    await modeSel.setValue('regexAscii');
+    const regexCaseBtn = wrapper.find('[data-testid="btn-hex-regex-case"]');
+    expect(regexCaseBtn.exists()).toBe(true);
+    await regexCaseBtn.trigger('click');
+    const regexInput = wrapper.find('input[placeholder*="HTTP/"]');
+    await regexInput.setValue('HTTP/[0-9]\\.[0-9]');
+    await wrapper.find('[data-testid="btn-hex-find"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.findHexRegexAscii).toHaveBeenCalledWith('/hex/pkt_a.bin', 'HTTP/[0-9]\\.[0-9]', false, 0, 200);
+    expect(wrapper.findAll('[data-testid="hex-pattern-match-chip"]')).toHaveLength(1);
+  });
+
+  it('HexAnalysisDrawer Tab 6 flips bits, decodes f16/FILETIME/GUID/RGB565/IPv4/IPv6/LEB128, and exports code snippets', async () => {
+    // 16 crafted bytes decoding cleanly to all extended data types:
+    // Bytes 0..1 = 0x00, 0x3C -> LE float16 = 1.0, bitfield lead byte = 0x00
+    // Bytes 0..7 -> valid Windows FILETIME & Unix timestamps
+    // Bytes 0..15 -> IPv4, IPv6, GUID, RGB565, RGBA8888, ULEB128, SLEB128
+    const sample16 = [
+      0x00, 0x3c, 0x80, 0x65, 0x10, 0x20, 0x30, 0x01,
+      0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x01,
+    ];
+    ipcMocks.computeHexChecksums.mockResolvedValue({
+      path: '/bin/a.bin',
+      startOffset: 0,
+      byteLen: 16,
+      crc32: '01020304',
+      md5: 'a'.repeat(32),
+      sha1: 'b'.repeat(40),
+      sha256: 'c'.repeat(64),
+    });
+
+    const wrapper = trackMount(
+      mount(HexAnalysisDrawer, {
+        props: {
+          leftPath: '/bin/a.bin',
+          rightPath: '/bin/b.bin',
+          selectionOffset: 16,
+          selectionLength: 4,
+          selectionSide: 'left',
+          activeBytes: sample16,
+          selectionBytes: sample16.slice(0, 4),
+          littleEndian: true,
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Open Tab 6 Extended Inspector
+    await wrapper.find('[data-testid="tab-hex-ext-inspector"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="had-panel-ext-inspector"]').exists()).toBe(true);
+
+    // Decoded extended inspector fields
+    expect(wrapper.find('[data-testid="hex-ext-field-float16"]').text()).toContain('1');
+    expect(wrapper.find('[data-testid="hex-ext-field-rgb565"]').text()).toContain('#');
+    expect(wrapper.find('[data-testid="hex-ext-field-rgba8888"]').text()).toContain('#003C8065');
+    expect(wrapper.find('[data-testid="hex-ext-field-ipv4"]').text()).toContain('0.60.128.101');
+    expect(wrapper.find('[data-testid="hex-ext-field-ipv6"]').text()).toContain(':');
+    expect(wrapper.find('[data-testid="hex-ext-field-guid"]').text()).toMatch(/[0-9a-f-]{36}/i);
+    expect(wrapper.find('[data-testid="hex-ext-field-filetime"]').text()).toContain('UTC');
+    expect(wrapper.find('[data-testid="hex-ext-field-uleb128"]').text()).toContain('0');
+    expect(wrapper.find('[data-testid="hex-ext-field-sleb128"]').text()).toContain('0');
+
+    // Click bit-flip switch b7 (0x00 -> 0x80) and verify patch-byte emit
+    await wrapper.find('[data-testid="btn-hex-bit-7"]').trigger('click');
+    expect(wrapper.emitted('patch-byte')?.[0]).toEqual(['left', 16, 0x80]);
+
+    // Endian toggle emits update:little-endian
+    await wrapper.find('[data-testid="btn-hex-ext-endian"]').trigger('click');
+    expect(wrapper.emitted('update:little-endian')?.[0]).toEqual([false]);
+
+    // Code Snippet export across formats + variable name + copy
+    await wrapper.find('[data-testid="input-hex-code-varname"]').setValue('pkt_hdr');
+    expect(wrapper.find('[data-testid="hex-code-snippet-preview"]').text()).toContain('pkt_hdr');
+    expect(wrapper.find('[data-testid="hex-code-snippet-preview"]').text()).toContain('0x00');
+
+    await wrapper.find('[data-testid="select-hex-code-format"]').setValue('rust_slice');
+    expect(wrapper.find('[data-testid="hex-code-snippet-preview"]').text()).toContain('let pkt_hdr: &[u8]');
+
+    await wrapper.find('[data-testid="select-hex-code-format"]').setValue('python_bytes');
+    expect(wrapper.find('[data-testid="hex-code-snippet-preview"]').text()).toContain('b"\\x00\\x3c\\x80\\x65"');
+
+    await wrapper.find('[data-testid="select-hex-code-format"]').setValue('hexdump');
+    expect(wrapper.find('[data-testid="hex-code-snippet-preview"]').text()).toContain('00 3C 80 65');
+
+    await wrapper.find('[data-testid="select-hex-code-format"]').setValue('base64');
+    expect(wrapper.find('[data-testid="hex-code-snippet-preview"]').text().trim()).toBe('ADyAZQ==');
+
+    await wrapper.find('[data-testid="btn-hex-copy-code-snippet"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith('ADyAZQ==');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 49. GitBisectTagModal.vue & GitPatchPreviewModal.vue (v1.13.0)
+// ---------------------------------------------------------------------------
+describe('GitBisectTagModal.vue & GitPatchPreviewModal.vue (v1.13.0)', () => {
+  it('GitBisectTagModal exercises Bisect, Tags (create/push/delete), and Format-Patch/AM tabs', async () => {
+    const idleStatus: GitBisectStatus = {
+      active: false,
+      currentHash: null,
+      currentSubject: null,
+      badRef: null,
+      goodRefs: [],
+      remainingSteps: null,
+      culpritHash: null,
+      logSummary: '',
+    };
+    const activeStatus: GitBisectStatus = {
+      active: true,
+      currentHash: 'abcdef1234567890',
+      currentSubject: 'refactor: parser pipeline',
+      badRef: 'HEAD',
+      goodRefs: ['v1.12.0'],
+      remainingSteps: 2,
+      culpritHash: null,
+      logSummary: 'Bisecting: 3 revisions left to test',
+    };
+    const culpritStatus: GitBisectStatus = {
+      ...activeStatus,
+      remainingSteps: 0,
+      culpritHash: 'deadbeef1234567890abcdef1234567890abcdef',
+      logSummary: 'deadbeef1234567890 is the first bad commit',
+    };
+    const tagList: GitTagInfo[] = [
+      { name: 'v1.12.0', hash: '1122334455667788', isAnnotated: true, date: '2026-12-28', message: 'Release v1.12.0' },
+      { name: 'beta-1', hash: '9988776655443322', isAnnotated: false, date: '2026-12-29', message: '' },
+    ];
+    const okAction: GitActionResult = { ok: true, summary: 'Done', stdout: 'ok', stderr: '', hasConflicts: false };
+
+    ipcMocks.gitBisectStatus.mockResolvedValueOnce(idleStatus).mockResolvedValueOnce(idleStatus);
+    ipcMocks.gitBisectStart.mockResolvedValue(activeStatus);
+    ipcMocks.gitBisectMark.mockResolvedValue(culpritStatus);
+    ipcMocks.gitBisectReset.mockResolvedValue(okAction);
+    ipcMocks.gitListTags.mockResolvedValue(tagList);
+    ipcMocks.gitCreateTag.mockResolvedValue(okAction);
+    ipcMocks.gitPushTag.mockResolvedValue(okAction);
+    ipcMocks.gitDeleteTag.mockResolvedValue(okAction);
+    ipcMocks.gitFormatPatch.mockResolvedValue(['/patches/0001-feat-a.patch', '/patches/0002-fix-b.patch']);
+    ipcMocks.gitAmPatch.mockResolvedValue(okAction);
+    ipcMocks.gitAmAbort.mockResolvedValue(okAction);
+
+    const wrapper = trackMount(
+      mount(GitBisectTagModal, {
+        props: {
+          repoPath: '/repos/demo',
+          currentBranch: 'main',
+          remoteBranches: ['origin/main'],
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Tab 1: Bisect start -> mark bad (culprit found) -> reset
+    expect(ipcMocks.gitBisectStatus).toHaveBeenCalledWith('/repos/demo');
+    await wrapper.find('[data-testid="input-git-bisect-good"]').setValue('v1.12.0');
+    await wrapper.find('[data-testid="btn-git-bisect-start"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitBisectStart).toHaveBeenCalledWith('/repos/demo', 'HEAD', 'v1.12.0');
+    expect(wrapper.find('[data-testid="git-bisect-remaining-steps"]').text()).toContain('2');
+
+    await wrapper.find('[data-testid="btn-git-bisect-bad"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitBisectMark).toHaveBeenCalledWith('/repos/demo', 'bad');
+    expect(wrapper.find('[data-testid="git-bisect-culprit-banner"]').text()).toContain('deadbeef1234');
+
+    await wrapper.find('[data-testid="btn-git-bisect-reset"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitBisectReset).toHaveBeenCalledWith('/repos/demo');
+
+    // Tab 2: Tags -> list, create, push, confirmed delete
+    await wrapper.find('[data-testid="tab-git-tags"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitListTags).toHaveBeenCalledWith('/repos/demo', 200);
+    expect(wrapper.find('[data-testid="git-tags-table"]').text()).toContain('v1.12.0');
+
+    await wrapper.find('[data-testid="input-git-tag-name"]').setValue('v1.13.0');
+    await wrapper.find('[data-testid="input-git-tag-target"]').setValue('HEAD');
+    await wrapper.find('[data-testid="input-git-tag-message"]').setValue('Release v1.13.0');
+    await wrapper.find('[data-testid="btn-git-tag-create"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitCreateTag).toHaveBeenCalledWith('/repos/demo', 'v1.13.0', 'HEAD', 'Release v1.13.0');
+
+    await wrapper.findAll('[data-testid="btn-git-tag-push"]')[0].trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitPushTag).toHaveBeenCalledWith('/repos/demo', 'origin', 'v1.12.0');
+
+    await wrapper.findAll('[data-testid="btn-git-tag-delete"]')[0].trigger('click');
+    expect(activeAppDialog.value).not.toBeNull();
+    resolveActiveAppDialog(true);
+    await flushPromises();
+    expect(ipcMocks.gitDeleteTag).toHaveBeenCalledWith('/repos/demo', 'v1.12.0');
+
+    // Tab 3: Format-Patch & AM
+    await wrapper.find('[data-testid="tab-git-patches"]').trigger('click');
+    await wrapper.find('[data-testid="input-git-format-patch-range"]').setValue('HEAD~2..HEAD');
+    await wrapper.find('[data-testid="input-git-format-patch-dir"]').setValue('/patches');
+    await wrapper.find('[data-testid="btn-git-format-patch-run"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitFormatPatch).toHaveBeenCalledWith('/repos/demo', 'HEAD~2..HEAD', '/patches');
+    expect(wrapper.find('[data-testid="git-format-patch-files"]').text()).toContain('0001-feat-a.patch');
+
+    await wrapper.find('[data-testid="input-git-am-path"]').setValue('/patches/0001-feat-a.patch');
+    await wrapper.find('[data-testid="btn-git-am-apply"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitAmPatch).toHaveBeenCalledWith('/repos/demo', '/patches/0001-feat-a.patch');
+
+    await wrapper.find('[data-testid="btn-git-am-abort"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitAmAbort).toHaveBeenCalledWith('/repos/demo');
+  });
+
+  it('GitPatchPreviewModal switches multi-file hunks, copies patch, exports .patch, and emits close', async () => {
+    const samplePatch = [
+      'diff --git a/src/alpha.ts b/src/alpha.ts',
+      '--- a/src/alpha.ts',
+      '+++ b/src/alpha.ts',
+      '@@ -1,2 +1,2 @@',
+      '-export const a = 1;',
+      '+export const a = 2;',
+      'diff --git a/src/beta.ts b/src/beta.ts',
+      '--- a/src/beta.ts',
+      '+++ b/src/beta.ts',
+      '@@ -1,1 +1,2 @@',
+      ' export const b = 1;',
+      '+export const c = 3;',
+      '',
+    ].join('\n');
+    ipcMocks.saveExportReport.mockResolvedValue('/out/review-diff.patch');
+
+    const wrapper = trackMount(
+      mount(GitPatchPreviewModal, {
+        props: {
+          title: 'PR #128 Review Diff',
+          patchText: samplePatch,
+        },
+      }),
+    );
+
+    expect(wrapper.find('[data-testid="git-external-patch-modal"]').exists()).toBe(true);
+    const fileBtns = wrapper.findAll('.git-patch-file-btn');
+    expect(fileBtns).toHaveLength(2);
+    expect(wrapper.find('.git-patch-content').text()).toContain('export const a = 2;');
+
+    await fileBtns[1].trigger('click');
+    expect(wrapper.find('.git-patch-content').text()).toContain('export const c = 3;');
+
+    const footerBtns = wrapper.findAll('.modal-footer button');
+    await footerBtns[0].trigger('click');
+    await flushPromises();
+    expect(ipcMocks.writeClipboardText).toHaveBeenCalledWith(samplePatch);
+
+    await footerBtns[1].trigger('click');
+    await flushPromises();
+    expect(ipcMocks.saveExportReport).toHaveBeenCalledWith('review-diff.patch', samplePatch, 'Unified Patch', ['patch', 'diff']);
+
+    await footerBtns[2].trigger('click');
+    expect(wrapper.emitted('close')).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 50. App.vue (v1.13.0 Compare Two Open Tabs & Expanded Ctrl+K Command Palette)
+// ---------------------------------------------------------------------------
+describe('App.vue (v1.13.0 Compare Two Open Tabs & Command Palette)', () => {
+  it('opens Compare Two Open Tabs modal, swaps Tab A/B, launches fresh comparison tab, and filters expanded Ctrl+K palette', async () => {
+    ipcMocks.loadSessionStore.mockResolvedValue({
+      sessions: [],
+      recents: [],
+      workspaces: [],
+      folderFilterPresets: [],
+      preferences: {
+        locale: 'en',
+        theme: 'light',
+        fontSize: 13,
+        tabSize: 4,
+        showLineNumbers: true,
+        showWhitespace: false,
+        wordWrap: false,
+        confirmBeforeDelete: true,
+        timestampToleranceSecs: 2,
+        editorFontFamily: '',
+        checkUpdates: false,
+        updateChannel: 'stable',
+        desktopPrivacyAck: true,
+        autoRefresh: false,
+        viewDefaults: {},
+        skippedUpdateVersion: '',
+        permanentDelete: false,
+        enableAuditLog: false,
+        maxTextFileMb: 64,
+        allowAnonymousTelemetry: false,
+        onlineLicenseRevocationCheck: false,
+        restoreLastTabs: false,
+        reduceMotion: false,
+        createBakOnSave: false,
+        customKeybindings: {},
+        diffPalette: {},
+        fileFormatConverters: [],
+        alignmentOverrides: [],
+        pdfRendererPath: '',
+      },
+    } as unknown as SessionStoreData);
+    ipcMocks.getLicenseStatus.mockResolvedValue({
+      state: 'noncommercial',
+      edition: 'noncommercial',
+      commercial: false,
+      verifiedBySignature: false,
+      licenseId: null,
+      licensee: null,
+      email: null,
+      seats: 0,
+      issuedAt: 0,
+      expiresAt: 0,
+      maintenanceUntil: 0,
+      features: [],
+      orderId: null,
+      notes: null,
+      source: 'none',
+      sourcePath: null,
+      error: null,
+    } as LicenseStatusDto);
+
+    const wrapper = trackMount(mount(App));
+    await flushPromises();
+
+    // Open two non-home tabs (Text Compare & Text Edit) so Compare Two Tabs appears
+    await wrapper.findAll('.session-grid .session-card')[3].trigger('click');
+    await flushPromises();
+    await wrapper.find('.wb-brand').trigger('click');
+    await flushPromises();
+    await wrapper.findAll('.session-grid .session-card')[4].trigger('click');
+    await flushPromises();
+
+    const compareTabsBtn = wrapper.find('[data-testid="btn-compare-two-tabs"]');
+    expect(compareTabsBtn.exists()).toBe(true);
+    await compareTabsBtn.trigger('click');
+    await flushPromises();
+
+    const modal = wrapper.find('[data-testid="compare-two-tabs-modal"]');
+    expect(modal.exists()).toBe(true);
+    expect(modal.find('[data-testid="compare-tabs-target-kind"]').text()).toContain('Text Compare');
+
+    const selA = modal.find('[data-testid="select-compare-tab-a"]');
+    const selB = modal.find('[data-testid="select-compare-tab-b"]');
+    const initA = (selA.element as HTMLSelectElement).value;
+    const initB = (selB.element as HTMLSelectElement).value;
+    expect(initA).not.toBe(initB);
+
+    await modal.find('[data-testid="btn-compare-tabs-swap"]').trigger('click');
+    expect((selA.element as HTMLSelectElement).value).toBe(initB);
+    expect((selB.element as HTMLSelectElement).value).toBe(initA);
+
+    const tabsBefore = wrapper.findAll('.wb-tab').length;
+    await modal.find('[data-testid="btn-compare-tabs-confirm"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="compare-two-tabs-modal"]').exists()).toBe(false);
+    expect(wrapper.findAll('.wb-tab').length).toBe(tabsBefore + 1);
+
+    // Open expanded Ctrl+K Command Palette and verify v1.11-v1.13 power actions
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    await flushPromises();
+    const palette = wrapper.find('[data-testid="command-palette-modal"]');
+    expect(palette.exists()).toBe(true);
+    const allCmdIds = palette
+      .findAll('.cmd-item')
+      .map((el) => el.attributes('data-cmd-id'))
+      .filter(Boolean);
+    expect(allCmdIds).toContain('action:compareTwoTabs');
+    expect(allCmdIds).toContain('action:toggleSplitWorkbench');
+    expect(allCmdIds).toContain('action:detachActiveTab');
+    expect(allCmdIds).toContain('new:tableCompare');
+    expect(allCmdIds).toContain('new:pictureCompare');
+    expect(allCmdIds).toContain('new:hexCompare');
+    expect(allCmdIds).toContain('new:registryCompare');
+    expect(allCmdIds).toContain('new:patchApply');
+
+    // Fuzzy-filter palette to "Parquet" and verify tableCompare surfaces first
+    await palette.find('[data-testid="input-command-palette"]').setValue('Parquet');
+    await flushPromises();
+    expect(palette.find('.cmd-item').attributes('data-cmd-id')).toBe('new:tableCompare');
+
+    // Fuzzy-filter palette to "Compare Two" and launch modal from palette
+    await palette.find('[data-testid="input-command-palette"]').setValue('Compare Two');
+    await flushPromises();
+    expect(palette.find('.cmd-item').attributes('data-cmd-id')).toBe('action:compareTwoTabs');
+    await palette.find('.cmd-item').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="compare-two-tabs-modal"]').exists()).toBe(true);
   });
 });

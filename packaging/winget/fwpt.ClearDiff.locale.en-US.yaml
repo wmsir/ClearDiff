@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: fwpt.ClearDiff
-PackageVersion: 1.12.0
+PackageVersion: 1.13.0
 PackageLocale: en-US
 Publisher: fwpt.cn
 PublisherUrl: https://fwpt.cn/cleardiff.html
@@ -12,27 +12,34 @@ PackageUrl: https://fwpt.cn/cleardiff.html
 License: PolyForm Noncommercial License 1.0.0 / Commercial
 LicenseUrl: https://fwpt.cn/cleardiff-terms.html
 Copyright: Copyright (c) 2026 fwpt.cn. All rights reserved.
-ShortDescription: Cross-platform offline file, folder, table, hex, picture, registry, and Git compare & merge workbench.
+ShortDescription: Cross-platform offline file, folder, table, database, hex, picture, video, registry, and Git compare & merge workbench.
 Description: >-
   ClearDiff is a local-first, offline-capable comparison, synchronization, and
   merge suite developed by fwpt.cn. It covers 12 professional workbenches
-  including Folder Compare & Insights (checksum manifests, Windows RHSA
-  attributes, duplicate finder, DST/timezone rules, visual batch scripts),
-  Stateful Two-Way Folder Sync (deletion propagation, real-time watch,
-  scheduled sync, speed/concurrency limits), 3-Way Folder Merge, Text &
-  Office Compare & 2-Way/3-Way Merge (OFD/EPUB, native Word .docx
-  tracked-changes redline export, Office visual page diff, word-level 3-way
-  auto-merge & Bezier ribbons, inline review comments, same-file two-range
-  & clipboard diff, streaming replace, semantic JSON/YAML/XML/TOML merge),
-  Table & SQLite 3 Database Compare (Schema DDL diff & migration SQL,
-  SQL dump loader, filter expressions, Group-By pivot, date/currency
-  normalization, multi-column sort, 3-way table merge), Hex Binary Compare
-  (3-way Hex merge, IPS/BPS patches, custom JSON struct templates,
-  x86_64/ARM64/WASM disassembler, offset bookmarks), Picture & Audio
-  Waveform Compare (ROI crop, pixel ruler, ICC/bit-depth, SSIM/PSNR, 3-way
-  composite), Windows Registry Compare, Git Advanced & SVN Workbench,
-  12-protocol Remote with S3 multipart upload, .tar.xz atomic write-back,
-  tear-off windows, and dual-session split workbench.
+  including Folder Compare & Insights (.gitignore-aware filtering, batch visual
+  image regression gallery & HTML report, Markdown/JSON summaries, checksum
+  manifests, Windows RHSA attributes, duplicate finder, DST/timezone rules,
+  visual batch scripts), Stateful Two-Way Folder Sync (zero-data-loss Rename
+  Both conflict policy, deletion propagation, real-time watch, scheduled sync,
+  speed/concurrency limits), 3-Way Folder Merge, Text & Office Compare &
+  2-Way/3-Way Merge (LibreOffice true-layout Office visual diff, Document
+  Structural Metadata Diff, styled Word .docx tracked-changes redline export,
+  OFD/EPUB, cross-format YAML/JSON/TOML/INI semantic compare, regex $1/$2
+  capture-group replace preview, Only Conflicts filter & regex auto-resolve
+  rules, word-level auto-merge & Bezier ribbons, inline review comments),
+  Table & Live Database Compare (live PostgreSQL & MySQL schema/data diff &
+  bidirectional migration SQL, native Apache Parquet .parquet reader, SQLite 3
+  DDL migration, filter expressions, Group-By pivot, 3-way table merge), Hex
+  Binary Compare (manual byte offset shifts, wildcard ?? & ASCII regex search,
+  extended Data Inspector f16/FILETIME/GUID/RGB565/IPv4/IPv6/LEB128/bit-flip,
+  5-format code snippet export, 3-way Hex merge, IPS/BPS patches), Picture,
+  Video & Audio Compare (frame-by-frame MP4/WebM/MOV video diff, color-blindness
+  vision filters, ROI crop, pixel ruler, SSIM/PSNR, audio waveform diff),
+  Windows Registry Compare, Git Advanced & SVN Workbench (Bisect stepper, Tag
+  lifecycle, format-patch & git am, Amend/Rebase/Reflog/Worktrees), 12-protocol
+  Remote with S3 multipart upload, single-file .gz & .tar.xz atomic write-back,
+  Compare Two Open Tabs, expanded Ctrl+K Command Palette, tear-off windows,
+  and dual-session split workbench.
 Moniker: cleardiff
 Tags:
   - diff
@@ -42,17 +49,20 @@ Tags:
   - git
   - hex
   - spreadsheet
+  - database
+  - parquet
+  - video
   - pdf
   - registry
   - sftp
   - offline
 ReleaseNotes: |-
-  ClearDiff v1.12.0 Highlights:
-  - Documents & Text Merge: OFD & EPUB support, native Word (.docx) tracked-changes redline export with embedded review comments, Office visual page diff, word-level 3-way auto-merge & 3-way SVG Bezier ribbons, multi-line string grammar, inline review comments, same-file two-range & selection-vs-clipboard diff, >64MB streaming replace & 3-way windowing, and 12 new syntax languages.
-  - Folder Sync & Archives: stateful two-way sync database with deletion propagation, real-time watch & scheduled auto-sync, speed & concurrency throttling, Windows RHSA file attributes, SHA-256/MD5/CRC32 checksum manifests, .tar.xz atomic write-back, and S3 multipart streaming upload.
-  - Tables, Databases & Media: SQLite Schema DDL diff & bidirectional migration SQL, SQL INSERT dump loader, filter expressions, Group-By pivot, date & currency normalization, multi-column priority sort, JSONL & Markdown table editing, image ROI crop / pixel ruler / ICC & bit-depth / 3-way composite export, and WAV/AIFF/multi-format audio waveform & loudness diff.
-  - Hex & Binary Analysis: 3-way Hex merge, IPS/BPS binary patches, 7 new binary format parsers, custom JSON struct templates, x86_64/ARM64/WASM disassembler, and persisted offset bookmarks.
-  - VCS & Workbench: Git Advanced Workbench (Amend, Interactive Rebase, Reflog, Worktrees, PR diff URL), SVN Log/Diff/Blame, tear-off detached windows, dual-session split workbench, Windows 11 modern context menu package export, IDE 3-way merge tool integration, and 17-locale parity (3,376 keys).
+  ClearDiff v1.13.0 Highlights:
+  - Live Databases & Parquet: direct live PostgreSQL & MySQL schema/DDL diff, bidirectional migration SQL generation, and table data comparison straight into the full Table grid (memory-only credentials), plus native Apache Parquet (.parquet) file support.
+  - Visual Regression Gallery, Video Diff & Accessibility: batch visual image regression thumbnail gallery & standalone HTML report from Folder Compare, frame-by-frame MP4/WebM/MOV video compare with synced playback & diff frame PNG export, and Protanopia/Deuteranopia/Tritanopia/Achromatopsia color-blindness vision simulation.
+  - Documents, Cross-Format Config & Merge: LibreOffice high-fidelity PDF visual page rendering upgrade, Document Structural Metadata Diff (word/page/table counts, heading outline, hyperlinks & embedded media digests), styled Word (.docx) redline cover table & heading hierarchy, cross-format JSON/YAML/TOML/INI semantic config compare, regex $1/$2 capture-group replacement preview, and 3-way merge Only Conflicts filter + regex auto-resolve rules.
+  - Folders, Sync & Archives: recursive .gitignore-aware folder filtering, zero-data-loss Rename Both sync conflict resolution policy, single-file .gz atomic write-back, and one-click Markdown/JSON folder diff summaries.
+  - Hex, Git & Workbench: Hex independent left/right manual byte offset shift, wildcard (??) & ASCII regex search, extended Data Inspector (f16, FILETIME, GUID, RGB565, IPv4/IPv6, LEB128 & 8-bit toggle switches) + 5-format code snippet export (C Array, Byte Slice u8, Python Bytes, Base64, Hex Dump); Git Bisect visual stepper, Tag manager & format-patch/git am workbench; Compare Two Open Tabs, expanded Ctrl+K Command Palette, HarmonyOS/Web parity, and 17-locale full coverage (3,761 keys).
 ReleaseNotesUrl: https://fwpt.cn/cleardiff-changelog.html
 Documentations:
   - DocumentLabel: Official Documentation

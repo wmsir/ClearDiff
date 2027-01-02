@@ -153,6 +153,9 @@ pub struct FolderCompareOptions {
     /// Compare Windows RHSA (`ReadOnly | Hidden | System | Archive`, mask `0x27`) file attributes.
     #[serde(default)]
     pub compare_win_attributes: bool,
+    /// Respect root and nested `.gitignore` rules during folder traversal, pruning ignored directories early.
+    #[serde(default)]
+    pub respect_gitignore: bool,
 }
 
 fn default_ts_tol() -> i64 {
@@ -195,6 +198,7 @@ impl Default for FolderCompareOptions {
             ignore_dst_one_hour: false,
             timezone_offset_hours: 0,
             compare_win_attributes: false,
+            respect_gitignore: false,
         }
     }
 }
@@ -542,7 +546,11 @@ pub(crate) fn scan_directory_cancellable(
         walker = walker.max_depth(d);
     }
 
-    let it = walker.into_iter().filter_entry(|entry| {
+    let mut gitignore = opts
+        .respect_gitignore
+        .then(|| crate::gitignore::GitIgnoreMatcher::from_root(root));
+
+    let it = walker.into_iter().filter_entry(move |entry| {
         if is_cancelled(cancel) {
             return false;
         }
@@ -556,6 +564,15 @@ pub(crate) fn scan_directory_cancellable(
         if let Some(ex) = exclude_set {
             if ex.is_match(&rel_str) || ex.is_match(entry.file_name().to_string_lossy().as_ref()) {
                 return false;
+            }
+        }
+        if let Some(ref mut gi) = gitignore {
+            let is_dir = entry.file_type().is_dir();
+            if gi.is_ignored_direct(&rel_str, is_dir) {
+                return false;
+            }
+            if is_dir {
+                gi.load_dir_gitignore(&rel_str, entry.path());
             }
         }
         true

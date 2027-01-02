@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod converter;
 pub mod document;
+pub mod document_struct;
 pub mod docx_redline;
 pub mod encoding;
 pub mod error;
@@ -63,6 +64,10 @@ pub use document::{
     extract_document_bytes_with_options, DocumentExtractOptions, ExtractedDocument,
     PDF_ENCRYPTED_ERROR_TAG,
 };
+pub use document_struct::{
+    compare_document_structures, inspect_document_structure, DocumentHeading, DocumentMetricDiff,
+    DocumentStructureCompare, DocumentStructureInfo,
+};
 pub use docx_redline::{
     export_docx_redline_bytes, export_docx_redline_file, DiffReviewComment,
     DocxRedlineParagraph, DocxRedlineRun,
@@ -102,8 +107,8 @@ pub use ocr::{
     OcrPageText, OcrResult,
 };
 pub use office_render::{
-    compare_office_pages_visual, render_office_document_page_png, OfficeVisualPageCompare,
-    OfficeVisualPageResult,
+    compare_office_pages_visual, detect_libreoffice_binary, render_office_document_page_png,
+    OfficeVisualPageCompare, OfficeVisualPageResult,
 };
 pub use pdf_render::{
     compare_pdf_pages_visual, compare_pdf_pages_visual_with_renderer, inspect_pdf_pages,

@@ -10,7 +10,8 @@ use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use cleardiff_core::{CoreError, CoreResult};
+use cleardiff_core::{clean_display_path, validate_path, CoreError, CoreResult};
+use serde::{Deserialize, Serialize};
 
 use crate::diff::compare_git_refs;
 use crate::repo::{
@@ -2389,6 +2390,864 @@ pub fn fetch_pr_diff_patch(
     fetch_bounded_diff_with_agent(&agent, target, &initial_url, auth_token, true)
 }
 
+// ============================================================================
+// Git Bisect Visual Workflow
+// ============================================================================
+
+const MAX_BISECT_LOG_BYTES: u64 = 256 * 1024;
+const MAX_TAG_LIST_LIMIT: usize = 5000;
+const MAX_TAG_MESSAGE_BYTES: usize = 32 * 1024;
+const MAX_FORMAT_PATCH_COUNT: usize = 1000;
+const MAX_AM_PATCH_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Snapshot of a repository's active or inactive Git Bisect session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBisectStatus {
+    pub active: bool,
+    pub current_hash: Option<String>,
+    pub current_subject: Option<String>,
+    pub bad_ref: Option<String>,
+    pub good_refs: Vec<String>,
+    pub remaining_steps: Option<u32>,
+    pub culprit_hash: Option<String>,
+    pub log_summary: String,
+}
+
+/// Metadata for a Git tag returned by [`git_list_tags`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitTagInfo {
+    pub name: String,
+    pub hash: String,
+    pub is_annotated: bool,
+    pub date: String,
+    pub message: String,
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_full_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_text_bounded_opt(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes).read_to_end(&mut buf);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn resolve_repo_git_dir(root: &Path) -> PathBuf {
+    if let Ok((_, git_dir, _)) = crate::pure_git_fallback::resolve_git_dir(root) {
+        return git_dir;
+    }
+    if let Some(raw) = run_git_optional(root, &["rev-parse", "--git-dir"]) {
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            return if p.is_absolute() { p } else { root.join(p) };
+        }
+    }
+    root.join(".git")
+}
+
+fn extract_bracketed_sha(line: &str) -> Option<String> {
+    let start = line.find('[')?;
+    let rest = &line[start + 1..];
+    let end = rest.find(']')?;
+    let candidate = rest[..end].trim();
+    if is_hex_sha(candidate) {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_bisect_culprit_from_output(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((first, rest)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        let rest_trimmed = rest.trim();
+        if is_full_sha(first)
+            && (rest_trimmed == "is the first bad commit"
+                || rest_trimmed == "is the first 'bad' commit"
+                || (rest_trimmed.starts_with("is the first ")
+                    && rest_trimmed.ends_with(" commit")))
+        {
+            return Some(first.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct ParsedBisectLog {
+    bad_ref: Option<String>,
+    good_refs: Vec<String>,
+    culprit_hash: Option<String>,
+}
+
+fn parse_bisect_log(log_text: &str) -> ParsedBisectLog {
+    let mut parsed = ParsedBisectLog::default();
+    let mut good_seen = HashSet::new();
+    for raw_line in log_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("# first ") && line.contains(" commit:") {
+            if let Some(sha) = extract_bracketed_sha(line) {
+                parsed.culprit_hash = Some(sha);
+            }
+            continue;
+        }
+        if line.starts_with("# bad:") {
+            if let Some(sha) = extract_bracketed_sha(line) {
+                parsed.bad_ref = Some(sha);
+            }
+            continue;
+        }
+        if line.starts_with("# good:") {
+            if let Some(sha) = extract_bracketed_sha(line) {
+                if good_seen.insert(sha.clone()) {
+                    parsed.good_refs.push(sha);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("git bisect bad ") {
+            let token = rest.trim().trim_matches('\'');
+            if is_hex_sha(token) {
+                parsed.bad_ref = Some(token.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("git bisect good ") {
+            let token = rest.trim().trim_matches('\'');
+            if is_hex_sha(token) && good_seen.insert(token.to_string()) {
+                parsed.good_refs.push(token.to_string());
+            }
+        }
+    }
+    parsed
+}
+
+pub(crate) fn estimate_bisect_steps(remaining_commits: usize) -> u32 {
+    if remaining_commits <= 1 {
+        0
+    } else {
+        usize::BITS - (remaining_commits - 1).leading_zeros()
+    }
+}
+
+fn collect_bisect_status(
+    root: &Path,
+    explicit_culprit: Option<String>,
+    cmd_note: Option<&str>,
+) -> CoreResult<GitBisectStatus> {
+    let git_dir = resolve_repo_git_dir(root);
+    let active = git_dir.join("BISECT_START").is_file();
+    if !active {
+        return Ok(GitBisectStatus {
+            active: false,
+            current_hash: None,
+            current_subject: None,
+            bad_ref: None,
+            good_refs: Vec::new(),
+            remaining_steps: None,
+            culprit_hash: None,
+            log_summary: String::new(),
+        });
+    }
+
+    let current_hash = run_git_optional(root, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty());
+    let current_subject =
+        run_git_optional(root, &["log", "-1", "--format=%s", "HEAD"]).filter(|s| !s.is_empty());
+
+    let raw_log = read_text_bounded_opt(&git_dir.join("BISECT_LOG"), MAX_BISECT_LOG_BYTES)
+        .unwrap_or_default();
+    let parsed_log = parse_bisect_log(&raw_log);
+
+    // Prefer the authoritative refs/bisect/bad pointer when present.
+    let bad_ref = run_git_optional(root, &["rev-parse", "--verify", "--quiet", "refs/bisect/bad"])
+        .filter(|s| is_hex_sha(s))
+        .or(parsed_log.bad_ref);
+
+    let mut good_refs = parsed_log.good_refs;
+    let mut good_seen: HashSet<String> = good_refs.iter().cloned().collect();
+    if let Ok(out) = run_git_local_timeout(
+        root,
+        NO_OPTIONAL_LOCKS,
+        &["for-each-ref", "--format=%(objectname)", "refs/bisect/good-*"],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git bisect good refs",
+    ) {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let sha = line.trim();
+                if is_hex_sha(sha) && good_seen.insert(sha.to_string()) {
+                    good_refs.push(sha.to_string());
+                }
+            }
+        }
+    }
+
+    let culprit_hash = explicit_culprit.or(parsed_log.culprit_hash);
+
+    let remaining_steps = if culprit_hash.is_some() {
+        Some(0)
+    } else if bad_ref.is_some() && !good_refs.is_empty() {
+        // Force empty DISPLAY / WAYLAND_DISPLAY and non-interactive pager so
+        // `git bisect visualize --oneline` always prints commit lines instead of opening a GUI.
+        let viz_envs = [
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("DISPLAY", ""),
+            ("WAYLAND_DISPLAY", ""),
+            ("GIT_PAGER", "cat"),
+        ];
+        match run_git_local_timeout(
+            root,
+            &viz_envs,
+            &["bisect", "visualize", "--oneline"],
+            MAX_ACTION_OUTPUT_BYTES,
+            GIT_LOCAL_OP_TIMEOUT,
+            "git bisect visualize",
+        ) {
+            Ok(out) if out.status.success() => {
+                let count = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count();
+                Some(estimate_bisect_steps(count))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let trimmed_log = raw_log.trim();
+    let log_summary = match (
+        (!trimmed_log.is_empty()).then_some(trimmed_log),
+        cmd_note.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(log), Some(note))
+            if (note.contains("only 'skip'ped") || note.contains("only skipped"))
+                && !log.contains(note) =>
+        {
+            scrub_git_credentials(&format!("{log}\n{note}"))
+        }
+        (Some(log), _) => scrub_git_credentials(log),
+        (None, Some(note)) => scrub_git_credentials(note),
+        (None, None) => String::new(),
+    };
+
+    Ok(GitBisectStatus {
+        active: true,
+        current_hash,
+        current_subject,
+        bad_ref,
+        good_refs,
+        remaining_steps,
+        culprit_hash,
+        log_summary,
+    })
+}
+
+/// Inspects the current Git Bisect state of `repo_path` by checking `.git/BISECT_START`,
+/// `.git/BISECT_LOG`, active bisect refs, current `HEAD`, and remaining commit count via
+/// `git bisect visualize --oneline`.
+pub fn git_bisect_status(repo_path: impl AsRef<Path>) -> CoreResult<GitBisectStatus> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    collect_bisect_status(&root, None, None)
+}
+
+/// Starts a new Git Bisect session between `bad_ref` and `good_ref` after strictly validating
+/// both commit references against option injection, control characters, and virtual refs.
+pub fn git_bisect_start(
+    repo_path: impl AsRef<Path>,
+    bad_ref: &str,
+    good_ref: &str,
+) -> CoreResult<GitBisectStatus> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let bad_sha = resolve_verified_commit_sha(&root, bad_ref)?;
+    let good_sha = resolve_verified_commit_sha(&root, good_ref)?;
+
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["bisect", "start", bad_sha.as_str(), good_sha.as_str()],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git bisect start",
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = scrub_git_credentials(&first_meaningful_line(
+            &stderr,
+            &stdout,
+            "git bisect start failed",
+        ));
+        return Err(CoreError::InvalidInput(format!(
+            "启动二分排查失败 / Failed to start bisect: {detail}"
+        )));
+    }
+    let culprit = parse_bisect_culprit_from_output(&stdout)
+        .or_else(|| parse_bisect_culprit_from_output(&stderr));
+    collect_bisect_status(&root, culprit, Some(&stdout))
+}
+
+/// Marks the currently checked-out bisect commit as `"good"`, `"bad"`, or `"skip"`,
+/// returning the updated status (including `culprit_hash` once the first bad commit is found).
+pub fn git_bisect_mark(repo_path: impl AsRef<Path>, action: &str) -> CoreResult<GitBisectStatus> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let normalized_action = match action.trim().to_ascii_lowercase().as_str() {
+        "good" => "good",
+        "bad" => "bad",
+        "skip" => "skip",
+        _ => {
+            return Err(CoreError::InvalidInput(format!(
+                "无效的二分标记动作（仅支持 good / bad / skip）/ Invalid bisect action: {action}"
+            )));
+        }
+    };
+
+    let git_dir = resolve_repo_git_dir(&root);
+    if !git_dir.join("BISECT_START").is_file() {
+        return Err(CoreError::InvalidInput(
+            "当前仓库未启动二分排查会话 / No active bisect session in repository".to_string(),
+        ));
+    }
+
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["bisect", normalized_action],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git bisect mark",
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = scrub_git_credentials(&first_meaningful_line(
+            &stderr,
+            &stdout,
+            "git bisect mark failed",
+        ));
+        return Err(CoreError::Internal(format!(
+            "标记二分状态失败 / git bisect {normalized_action} failed: {detail}"
+        )));
+    }
+    let culprit = parse_bisect_culprit_from_output(&stdout)
+        .or_else(|| parse_bisect_culprit_from_output(&stderr));
+    collect_bisect_status(&root, culprit, Some(&stdout))
+}
+
+/// Resets an active Git Bisect session (`git bisect reset`) and restores the original `HEAD`.
+pub fn git_bisect_reset(repo_path: impl AsRef<Path>) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["bisect", "reset"],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git bisect reset",
+    )?;
+    Ok(build_action_result(
+        &output,
+        "已结束二分排查并恢复原始分支 / Reset bisect session and restored original branch"
+            .to_string(),
+        "结束二分排查失败 / git bisect reset failed",
+        false,
+        None,
+    ))
+}
+
+// ============================================================================
+// Git Tag Full Lifecycle
+// ============================================================================
+
+fn validate_tag_name(tag_name: &str) -> CoreResult<&str> {
+    let valid = validate_non_virtual_ref(tag_name)?;
+    if valid == "HEAD" || valid == "@" {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的标签名称 / Invalid tag name: {valid}"
+        )));
+    }
+    if valid.starts_with('/')
+        || valid.ends_with('/')
+        || valid.starts_with('.')
+        || valid.ends_with('.')
+        || valid.contains("//")
+        || valid.contains("@{")
+        || valid
+            .chars()
+            .any(|c| matches!(c, '\\' | '~' | '^' | ':' | '?' | '*' | '['))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的标签名称 / Invalid tag name: {valid}"
+        )));
+    }
+    for segment in valid.split('/') {
+        if segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") {
+            return Err(CoreError::InvalidInput(format!(
+                "非法的标签名称 / Invalid tag name: {valid}"
+            )));
+        }
+    }
+    Ok(valid)
+}
+
+pub(crate) fn parse_git_tags_z(raw: &[u8]) -> Vec<GitTagInfo> {
+    let mut tags = Vec::new();
+    for chunk in raw.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(chunk);
+        let mut fields = text.splitn(6, '\x1f');
+        let name = fields
+            .next()
+            .unwrap_or("")
+            .trim_matches(['\r', '\n'])
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let object_type = fields.next().unwrap_or("").trim();
+        let object_hash = fields.next().unwrap_or("").trim();
+        let peeled_hash = fields.next().unwrap_or("").trim();
+        let date = fields.next().unwrap_or("").trim().to_string();
+        let message = fields
+            .next()
+            .unwrap_or("")
+            .trim_matches(['\r', '\n'])
+            .to_string();
+        let is_annotated = object_type == "tag";
+        let hash = if !peeled_hash.is_empty() {
+            peeled_hash.to_string()
+        } else {
+            object_hash.to_string()
+        };
+        tags.push(GitTagInfo {
+            name,
+            hash,
+            is_annotated,
+            date,
+            message,
+        });
+    }
+    tags
+}
+
+/// Lists up to `limit` Git tags sorted newest-first by creator date via
+/// `git for-each-ref --sort=-creatordate refs/tags`.
+pub fn git_list_tags(repo_path: impl AsRef<Path>, limit: usize) -> CoreResult<Vec<GitTagInfo>> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let count_arg = format!("--count={}", limit.min(MAX_TAG_LIST_LIMIT));
+    let output = run_git_local_timeout(
+        &root,
+        NO_OPTIONAL_LOCKS,
+        &[
+            "for-each-ref",
+            count_arg.as_str(),
+            "--sort=-creatordate",
+            "--format=%(refname:short)%1f%(objecttype)%1f%(objectname)%1f%(*objectname)%1f%(creatordate:iso)%1f%(contents:subject)%00",
+            "refs/tags",
+        ],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git list tags",
+    )?;
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "读取标签列表失败 / git for-each-ref refs/tags failed: {}",
+            stderr_text(&output)
+        )));
+    }
+    Ok(parse_git_tags_z(&output.stdout))
+}
+
+/// Creates a lightweight Git tag (when `message` is `None` or blank) or an annotated tag
+/// (`git tag -a -m <msg>`) pointing at `target_ref` (or `HEAD` when omitted).
+pub fn git_create_tag(
+    repo_path: impl AsRef<Path>,
+    name: &str,
+    target_ref: Option<&str>,
+    message: Option<&str>,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let tag_name = validate_tag_name(name)?;
+    let target_sha = match validate_optional_ref(target_ref)? {
+        Some(t) => Some(resolve_verified_commit_sha(&root, t)?),
+        None => None,
+    };
+
+    let clean_msg = match message {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return Err(CoreError::InvalidInput(
+                    "标签说明包含非法空字符 / Tag message contains NUL byte".to_string(),
+                ));
+            }
+            if raw.len() > MAX_TAG_MESSAGE_BYTES {
+                return Err(CoreError::InvalidInput(
+                    "标签说明超过 32 KB 上限 / Tag message exceeds 32 KB limit".to_string(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    let mut args = vec!["tag"];
+    if let Some(msg) = clean_msg {
+        args.push("-a");
+        args.push("-m");
+        args.push(msg);
+    }
+    args.push("--");
+    args.push(tag_name);
+    if let Some(ref sha) = target_sha {
+        args.push(sha.as_str());
+    }
+
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &args,
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git tag create",
+    )?;
+
+    let ok_summary = if clean_msg.is_some() {
+        format!("已创建附注标签 {tag_name} / Created annotated tag {tag_name}")
+    } else {
+        format!("已创建轻量标签 {tag_name} / Created lightweight tag {tag_name}")
+    };
+    Ok(build_action_result(
+        &output,
+        ok_summary,
+        "创建标签失败 / git tag failed",
+        false,
+        None,
+    ))
+}
+
+/// Deletes a local Git tag (`git tag -d -- <name>`).
+pub fn git_delete_tag(repo_path: impl AsRef<Path>, name: &str) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let tag_name = validate_tag_name(name)?;
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["tag", "-d", "--", tag_name],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git tag delete",
+    )?;
+    Ok(build_action_result(
+        &output,
+        format!("已删除标签 {tag_name} / Deleted tag {tag_name}"),
+        "删除标签失败 / git tag -d failed",
+        false,
+        None,
+    ))
+}
+
+/// Pushes a single validated Git tag (`refs/tags/<name>`) to `remote` with bounded timeout and
+/// credential scrubbing.
+pub fn git_push_tag(
+    repo_path: impl AsRef<Path>,
+    remote: &str,
+    name: &str,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let valid_remote = validate_remote_name(remote)?;
+    let tag_name = validate_tag_name(name)?;
+    let refspec = format!("refs/tags/{tag_name}");
+
+    let output = run_git_remote_timeout(
+        &root,
+        &[],
+        &["push", "--", valid_remote, refspec.as_str()],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_REMOTE_OP_TIMEOUT,
+        "git push tag",
+    )?;
+    Ok(build_action_result(
+        &output,
+        format!("已推送标签 {tag_name} 到 {valid_remote} / Pushed tag {tag_name} to {valid_remote}"),
+        "推送标签失败 / git push tag failed",
+        false,
+        None,
+    ))
+}
+
+// ============================================================================
+// Git Patch Series Export (`format-patch`) & Apply (`git am`)
+// ============================================================================
+
+enum ValidatedPatchRange {
+    TwoDot(String),
+    RootToHead,
+}
+
+fn validate_and_resolve_patch_range(
+    root: &Path,
+    range_spec: &str,
+) -> CoreResult<ValidatedPatchRange> {
+    let trimmed = range_spec.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "提交范围不能为空 / Patch range spec cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_REF_NAME_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "提交范围过长（最多 {MAX_REF_NAME_BYTES} 字节）/ Patch range spec too long"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的提交范围 / Invalid patch range spec: {trimmed}"
+        )));
+    }
+
+    // Safe `-N` shorthand (e.g. `-3` -> `HEAD~3..HEAD`, or `--root HEAD` when repo has <= N commits).
+    if let Some(count_str) = trimmed.strip_prefix('-') {
+        if count_str.is_empty() || !count_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CoreError::InvalidInput(format!(
+                "非法的补丁范围（仅允许 -N 或 A..B 格式）/ Invalid patch range spec: {trimmed}"
+            )));
+        }
+        let n = count_str.parse::<usize>().map_err(|_| {
+            CoreError::InvalidInput(format!("非法的提交数量 / Invalid commit count: {trimmed}"))
+        })?;
+        if n == 0 || n > MAX_FORMAT_PATCH_COUNT {
+            return Err(CoreError::InvalidInput(format!(
+                "导出补丁数量必须在 1 到 {MAX_FORMAT_PATCH_COUNT} 之间 / Patch count must be between 1 and {MAX_FORMAT_PATCH_COUNT}"
+            )));
+        }
+        if !has_head_commit(root)? {
+            return Err(CoreError::InvalidInput(
+                "当前仓库尚无提交记录 / Repository has no commits".to_string(),
+            ));
+        }
+        let base_ref = format!("HEAD~{n}");
+        if resolve_verified_commit_sha(root, &base_ref).is_ok() {
+            return Ok(ValidatedPatchRange::TwoDot(format!("{base_ref}..HEAD")));
+        }
+        return Ok(ValidatedPatchRange::RootToHead);
+    }
+
+    // Explicit `A..B` commit range (strictly rejecting `A...B` or multi-range).
+    if let Some((raw_left, raw_right)) = trimmed.split_once("..") {
+        if raw_left.is_empty() || raw_right.starts_with('.') || raw_right.contains("..") {
+            return Err(CoreError::InvalidInput(format!(
+                "非法的提交范围（请使用 A..B 格式）/ Invalid commit range: {trimmed}"
+            )));
+        }
+        let left_sha = resolve_verified_commit_sha(root, raw_left)?;
+        let right_ref = if raw_right.is_empty() {
+            "HEAD"
+        } else {
+            raw_right
+        };
+        let right_sha = resolve_verified_commit_sha(root, right_ref)?;
+        return Ok(ValidatedPatchRange::TwoDot(format!("{left_sha}..{right_sha}")));
+    }
+
+    // Single commit-ish `<since>` -> `<since>..HEAD`.
+    let since_sha = resolve_verified_commit_sha(root, trimmed)?;
+    let head_sha = resolve_verified_commit_sha(root, "HEAD")?;
+    Ok(ValidatedPatchRange::TwoDot(format!("{since_sha}..{head_sha}")))
+}
+
+/// Exports a validated commit range (such as `HEAD~3..HEAD`, `<sha1>..<sha2>`, or `-3`) as a
+/// numbered series of `.patch` files into `output_dir`, returning the generated file paths.
+pub fn git_format_patch(
+    repo_path: impl AsRef<Path>,
+    range_spec: &str,
+    output_dir: impl AsRef<Path>,
+) -> CoreResult<Vec<String>> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let out_raw = output_dir.as_ref();
+    validate_path(out_raw)?;
+    let resolved_out = if out_raw.is_absolute() {
+        out_raw.to_path_buf()
+    } else {
+        root.join(out_raw)
+    };
+    let validated_range = validate_and_resolve_patch_range(&root, range_spec)?;
+    if resolved_out.exists() && !resolved_out.is_dir() {
+        return Err(CoreError::InvalidInput(format!(
+            "输出路径不是有效目录 / Output path is not a directory: {}",
+            clean_display_path(&resolved_out)
+        )));
+    }
+    std::fs::create_dir_all(&resolved_out)?;
+    let canon_out = std::fs::canonicalize(&resolved_out).unwrap_or(resolved_out);
+    let out_str = clean_display_path(&canon_out);
+    let out_flag = format!("--output-directory={out_str}");
+
+    let output = match validated_range {
+        ValidatedPatchRange::TwoDot(ref range) => run_git_local_timeout(
+            &root,
+            NO_OPTIONAL_LOCKS,
+            &["format-patch", out_flag.as_str(), range.as_str(), "--"],
+            MAX_ACTION_OUTPUT_BYTES,
+            GIT_LOCAL_OP_TIMEOUT,
+            "git format-patch",
+        )?,
+        ValidatedPatchRange::RootToHead => run_git_local_timeout(
+            &root,
+            NO_OPTIONAL_LOCKS,
+            &["format-patch", out_flag.as_str(), "--root", "HEAD", "--"],
+            MAX_ACTION_OUTPUT_BYTES,
+            GIT_LOCAL_OP_TIMEOUT,
+            "git format-patch",
+        )?,
+    };
+
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "导出补丁系列失败 / git format-patch failed: {}",
+            stderr_text(&output)
+        )));
+    }
+
+    let mut generated = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        };
+        let normalized = std::fs::canonicalize(&abs).unwrap_or(abs);
+        generated.push(clean_display_path(&normalized));
+    }
+    Ok(generated)
+}
+
+/// Applies a mailbox `.patch` file onto the current branch via `git am -- <patch_path>`,
+/// reporting `has_conflicts: true` cleanly if the patch cannot be applied without conflicts.
+pub fn git_am_patch(
+    repo_path: impl AsRef<Path>,
+    patch_path: impl AsRef<Path>,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let raw_patch = patch_path.as_ref();
+    validate_path(raw_patch)?;
+    let candidate = if raw_patch.is_absolute() || raw_patch.is_file() {
+        raw_patch.to_path_buf()
+    } else {
+        root.join(raw_patch)
+    };
+    if !candidate.exists() {
+        return Err(CoreError::NotFound(format!(
+            "补丁文件不存在 / Patch file not found: {}",
+            clean_display_path(&candidate)
+        )));
+    }
+    if !candidate.is_file() {
+        return Err(CoreError::InvalidInput(format!(
+            "补丁路径不是有效文件 / Patch path is not a file: {}",
+            clean_display_path(&candidate)
+        )));
+    }
+    let meta = std::fs::metadata(&candidate)?;
+    if meta.len() > MAX_AM_PATCH_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(
+            "补丁文件超过 64 MiB 安全上限 / Patch file exceeds 64 MiB limit".to_string(),
+        ));
+    }
+    let canon_patch = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    let patch_str = clean_display_path(&canon_patch);
+
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["am", "--", patch_str.as_str()],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git am",
+    )?;
+
+    let conflicts = if output.status.success() {
+        Vec::new()
+    } else {
+        list_conflict_files(&root)
+    };
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let am_patch_failed = stdout_raw.contains("Patch failed at")
+        || stderr_raw.contains("Patch failed at")
+        || stderr_raw.contains("patch does not apply");
+    let has_conflicts = !output.status.success()
+        && (!conflicts.is_empty()
+            || output_mentions_conflict(&stdout_raw, &stderr_raw)
+            || am_patch_failed);
+    let conflict_summary = if has_conflicts {
+        Some(
+            "应用补丁时产生冲突，请解决冲突或中止补丁应用 / Applying patch resulted in conflicts; resolve or abort"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    Ok(build_action_result(
+        &output,
+        "已成功应用补丁提交 / Applied patch cleanly".to_string(),
+        "应用补丁失败 / git am failed",
+        has_conflicts,
+        conflict_summary,
+    ))
+}
+
+/// Aborts an in-progress `git am` patch application (`git am --abort`) and restores the repository.
+pub fn git_am_abort(repo_path: impl AsRef<Path>) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_path.as_ref())?;
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["am", "--abort"],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git am --abort",
+    )?;
+    let remaining_conflicts = list_conflict_files(&root);
+    Ok(build_action_result(
+        &output,
+        "已中止补丁应用并恢复工作区 / Aborted patch application and restored working tree"
+            .to_string(),
+        "中止补丁应用失败 / git am --abort failed",
+        !remaining_conflicts.is_empty(),
+        None,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2623,5 +3482,110 @@ mod tests {
             false,
         );
         assert!(matches!(too_big, Err(CoreError::FileTooLarge(_))));
+    }
+
+    #[test]
+    fn parses_bisect_culprit_and_log_across_git_versions() {
+        let sha_bad = "bb50a680a98104e268e6c100734bef2cdc416073";
+        let sha_good = "7dcccc40842c35f696c9f2d106f6922a27b2b186";
+        let sha_culprit = "ac676a2a18f1420894a6441efb0268ee72e08553";
+
+        // Unquoted (older Git) and single-quoted (newer Git) culprit lines
+        assert_eq!(
+            parse_bisect_culprit_from_output(&format!(
+                "{sha_culprit} is the first bad commit\ncommit {sha_culprit}\n"
+            ))
+            .as_deref(),
+            Some(sha_culprit)
+        );
+        assert_eq!(
+            parse_bisect_culprit_from_output(&format!(
+                "{sha_culprit} is the first 'bad' commit\ncommit {sha_culprit}\n"
+            ))
+            .as_deref(),
+            Some(sha_culprit)
+        );
+        assert_eq!(
+            parse_bisect_culprit_from_output(
+                "Bisecting: 2 revisions left to test after this (roughly 1 step)\n"
+            ),
+            None
+        );
+
+        let log_quoted = format!(
+            "# bad: [{sha_bad}] c5\n\
+             # good: [{sha_good}] c1\n\
+             git bisect start 'HEAD' 'HEAD~4'\n\
+             # first 'bad' commit: [{sha_culprit}] c3\n"
+        );
+        let parsed = parse_bisect_log(&log_quoted);
+        assert_eq!(parsed.bad_ref.as_deref(), Some(sha_bad));
+        assert_eq!(parsed.good_refs, vec![sha_good.to_string()]);
+        assert_eq!(parsed.culprit_hash.as_deref(), Some(sha_culprit));
+
+        let log_unquoted = format!("# first bad commit: [{sha_culprit}] c3\n");
+        assert_eq!(
+            parse_bisect_log(&log_unquoted).culprit_hash.as_deref(),
+            Some(sha_culprit)
+        );
+
+        assert_eq!(estimate_bisect_steps(0), 0);
+        assert_eq!(estimate_bisect_steps(1), 0);
+        assert_eq!(estimate_bisect_steps(2), 1);
+        assert_eq!(estimate_bisect_steps(3), 2);
+        assert_eq!(estimate_bisect_steps(4), 2);
+        assert_eq!(estimate_bisect_steps(5), 3);
+        assert_eq!(estimate_bisect_steps(8), 3);
+        assert_eq!(estimate_bisect_steps(9), 4);
+    }
+
+    #[test]
+    fn validates_tag_names_and_parses_tag_list_records() {
+        for ok in ["v1.0.0", "v1.13.0-rc.1", "release/2027-01", "build_42"] {
+            assert!(validate_tag_name(ok).is_ok(), "expected ok for {ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "--delete",
+            "HEAD",
+            "@",
+            REF_WORKING_TREE,
+            REF_INDEX,
+            "v1..v2",
+            "bad tag",
+            "bad\ntag",
+            ".hidden",
+            "release/.hidden",
+            "v1.lock",
+            "v1:bad",
+            "v1~1",
+            "v1^1",
+            "a//b",
+            "/lead",
+            "trail/",
+        ] {
+            assert!(
+                validate_tag_name(bad).is_err(),
+                "expected tag rejection for {bad:?}"
+            );
+        }
+
+        let raw = b"v1.0.0\x1ftag\x1f1111111111111111111111111111111111111111\x1f2222222222222222222222222222222222222222\x1f2027-01-02 10:00:00 +0800\x1fRelease v1.0.0\0\nv0.1.0\x1fcommit\x1f3333333333333333333333333333333333333333\x1f\x1f2027-01-01 09:00:00 +0800\x1fInitial commit\0\n";
+        let tags = parse_git_tags_z(raw);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].name, "v1.0.0");
+        assert_eq!(tags[0].hash, "2222222222222222222222222222222222222222");
+        assert!(tags[0].is_annotated);
+        assert_eq!(tags[0].message, "Release v1.0.0");
+
+        assert_eq!(tags[1].name, "v0.1.0");
+        assert_eq!(tags[1].hash, "3333333333333333333333333333333333333333");
+        assert!(!tags[1].is_annotated);
+        assert_eq!(tags[1].message, "Initial commit");
+
+        let tag_json = serde_json::to_string(&tags[0]).expect("serialize GitTagInfo");
+        assert!(tag_json.contains("\"isAnnotated\":true"));
+        assert!(tag_json.contains("\"name\":\"v1.0.0\""));
     }
 }

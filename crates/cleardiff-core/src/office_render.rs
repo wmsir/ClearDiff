@@ -1,23 +1,31 @@
-//! Built-in visual page preview renderer and page-by-page pixel diff comparator for Office
-//! and fixed-layout documents (`.docx`, `.doc`, `.pptx`, `.ppt`, `.ofd`, `.epub`, `.odt`, `.odp`, `.rtf`).
+//! Visual page preview renderer and page-by-page pixel diff comparator for Office
+//! and fixed-layout documents (`.docx`, `.doc`, `.pptx`, `.ppt`, `.xlsx`, `.ofd`, `.epub`, `.odt`, `.odp`, `.rtf`).
 //!
-//! Paginates extracted document content cleanly into visual pages (~45 lines or slide/page
-//! boundaries per page), renders crisp RGBA PNG page cards with clean margins, headers/footers,
-//! heading typography, and table cell borders, and computes side-by-side visual comparisons with
-//! a pixel diff overlay PNG and exact mismatch percentage.
+//! When LibreOffice (`soffice`) is installed locally, Office formats are converted headlessly
+//! inside an isolated temporary profile with a strict 20s timeout and rasterized via the PDF
+//! page renderer (`renderer: "libreoffice-pdf"`). Whenever LibreOffice is absent or conversion
+//! fails, rendering falls back seamlessly to the built-in zero-dependency RGBA visual page card
+//! (`renderer: "builtin-office-card"`).
 
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use zip::ZipArchive;
 
 use crate::document::{
     document_format_of_path, extract_document_bytes_with_options, extract_pptx_slide_texts,
     DocumentExtractOptions,
 };
-use crate::pdf_render::{encode_raw_pixels_to_png, RgbaCanvas};
+use crate::ocr::{run_command_with_timeout, TempDirGuard};
+use crate::pdf_render::{
+    encode_raw_pixels_to_png, inspect_pdf_pages, render_pdf_page_png, RgbaCanvas,
+};
 use crate::{clean_display_path, resolve_user_path, CoreError, CoreResult};
 
 const MAX_OFFICE_RENDER_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -30,7 +38,14 @@ const MAX_OFFICE_PAGE_HEIGHT: u32 = 2400;
 const LINES_PER_VISUAL_PAGE: usize = 45;
 const MAX_VISUAL_PAGES: usize = 2_000;
 const MAX_TABLE_COLUMNS: usize = 8;
-const OFFICE_RENDERER_ID: &str = "builtin-office-page-renderer";
+const OFFICE_RENDERER_ID: &str = "builtin-office-card";
+const LIBREOFFICE_PDF_RENDERER_ID: &str = "libreoffice-pdf";
+const LIBREOFFICE_TIMEOUT_SECS: u64 = 20;
+const LIBREOFFICE_DEFAULT_DPI: u32 = 144;
+const MAX_LIBREOFFICE_STDIO_BYTES: usize = 512 * 1024;
+const MAX_PNG_DECODE_PIXELS: usize = 4096 * 4096;
+const MAX_XLSX_PREVIEW_ROWS: usize = 600;
+const MAX_XLSX_XML_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A single rendered visual page of an Office / OFD / EPUB document encoded as a PNG data URL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,8 +145,663 @@ struct LoadedOfficePages {
 fn is_supported_office_format(fmt: &str) -> bool {
     matches!(
         fmt,
-        "docx" | "doc" | "pptx" | "ppt" | "ofd" | "epub" | "odt" | "odp" | "rtf"
+        "docx" | "doc" | "pptx" | "ppt" | "xlsx" | "ofd" | "epub" | "odt" | "odp" | "rtf"
     )
+}
+
+fn is_libreoffice_convertible_format(fmt: &str) -> bool {
+    matches!(
+        fmt,
+        "docx" | "doc" | "pptx" | "ppt" | "xlsx" | "odt" | "odp" | "rtf"
+    )
+}
+
+fn office_render_format_of_path(path: &Path) -> Option<&'static str> {
+    if let Some(fmt) = document_format_of_path(path) {
+        if is_supported_office_format(fmt) {
+            return Some(fmt);
+        }
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "xlsx" | "xlsm" => Some("xlsx"),
+        _ => None,
+    }
+}
+
+fn default_libreoffice_install_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(var) {
+                if !base.is_empty() {
+                    paths.push(
+                        PathBuf::from(base)
+                            .join("LibreOffice")
+                            .join("program")
+                            .join("soffice.exe"),
+                    );
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if !local.is_empty() {
+                paths.push(
+                    PathBuf::from(local)
+                        .join("Programs")
+                        .join("LibreOffice")
+                        .join("program")
+                        .join("soffice.exe"),
+                );
+            }
+        }
+        paths.push(PathBuf::from(
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+        ));
+        paths.push(PathBuf::from(
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        paths.push(PathBuf::from(
+            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        ));
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                paths.push(
+                    PathBuf::from(home)
+                        .join("Applications")
+                        .join("LibreOffice.app")
+                        .join("Contents")
+                        .join("MacOS")
+                        .join("soffice"),
+                );
+            }
+        }
+        paths.push(PathBuf::from("/opt/homebrew/bin/soffice"));
+        paths.push(PathBuf::from("/opt/homebrew/bin/libreoffice"));
+        paths.push(PathBuf::from("/usr/local/bin/soffice"));
+        paths.push(PathBuf::from("/usr/local/bin/libreoffice"));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        paths.push(PathBuf::from("/usr/bin/soffice"));
+        paths.push(PathBuf::from("/usr/bin/libreoffice"));
+        paths.push(PathBuf::from("/usr/local/bin/soffice"));
+        paths.push(PathBuf::from("/usr/local/bin/libreoffice"));
+        paths.push(PathBuf::from("/snap/bin/libreoffice"));
+        paths.push(PathBuf::from("/opt/libreoffice/program/soffice"));
+        paths.push(PathBuf::from(
+            "/var/lib/flatpak/exports/bin/org.libreoffice.LibreOffice",
+        ));
+    }
+    paths
+}
+
+fn detect_libreoffice_binary_in(
+    path_env: Option<&OsStr>,
+    extra_candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    const NAMES: &[&str] = &[
+        "soffice.exe",
+        "soffice.com",
+        "libreoffice.exe",
+        "soffice",
+        "libreoffice",
+    ];
+    #[cfg(not(target_os = "windows"))]
+    const NAMES: &[&str] = &["soffice", "libreoffice"];
+
+    if let Some(raw_path) = path_env {
+        // Bound PATH directory scanning to prevent pathological env lists.
+        for dir in std::env::split_paths(raw_path).take(256) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for name in NAMES {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    for candidate in extra_candidates.iter().take(32) {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+/// Detects an installed LibreOffice headless binary (`soffice` / `libreoffice`) by checking
+/// `PATH` and platform-standard installation directories without invoking any shell.
+pub fn detect_libreoffice_binary() -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let extras = default_libreoffice_install_paths();
+    detect_libreoffice_binary_in(path_env.as_deref(), &extras)
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = clean_display_path(path).replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    if raw.starts_with("//") {
+        encoded.push_str("file:");
+    } else if raw.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'/'
+            | b':' => encoded.push(b as char),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut encoded, "%{b:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+fn convert_office_to_pdf_via_libreoffice(
+    soffice_bin: &Path,
+    input_path: &Path,
+    work_dir: &Path,
+) -> Option<PathBuf> {
+    let profile_dir = work_dir.join("profile");
+    let out_dir = work_dir.join("out");
+    std::fs::create_dir_all(&profile_dir).ok()?;
+    std::fs::create_dir_all(&out_dir).ok()?;
+
+    // Ensure the input file path is absolute so filenames starting with '-' are never parsed as flags.
+    let abs_input = if input_path.is_absolute() {
+        input_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(input_path))
+            .unwrap_or_else(|_| input_path.to_path_buf())
+    };
+    let user_inst = format!("-env:UserInstallation={}", path_to_file_uri(&profile_dir));
+
+    let mut cmd = Command::new(soffice_bin);
+    cmd.arg(user_inst)
+        .arg("--headless")
+        .arg("--norestore")
+        .arg("--nofirststartwizard")
+        .arg("--convert-to")
+        .arg("pdf")
+        .arg("--outdir")
+        .arg(&out_dir)
+        .arg(&abs_input);
+
+    let output = run_command_with_timeout(
+        cmd,
+        None,
+        Duration::from_secs(LIBREOFFICE_TIMEOUT_SECS),
+        MAX_LIBREOFFICE_STDIO_BYTES,
+    )
+    .ok()?;
+    if !output.success {
+        return None;
+    }
+
+    if let Some(stem) = abs_input.file_stem() {
+        let mut expected = out_dir.join(stem);
+        expected.set_extension("pdf");
+        if expected.is_file() {
+            let len = std::fs::metadata(&expected).ok()?.len();
+            if len > 0 && len <= MAX_OFFICE_RENDER_FILE_BYTES {
+                return Some(expected);
+            }
+        }
+    }
+
+    // Fallback scan inside the isolated output directory for the generated PDF.
+    let entries = std::fs::read_dir(&out_dir).ok()?;
+    for entry in entries.flatten().take(32) {
+        let candidate = entry.path();
+        if candidate.is_file()
+            && candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            let len = std::fs::metadata(&candidate).ok()?.len();
+            if len > 0 && len <= MAX_OFFICE_RENDER_FILE_BYTES {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = i32::from(a);
+    let b = i32::from(b);
+    let c = i32::from(c);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Decodes a standard 8-bit non-interlaced PNG image into an `RgbaCanvas` using the workspace's
+/// built-in zlib decompressor so LibreOffice-rendered PDF PNGs produce exact pixel diff overlays.
+fn decode_png_to_rgba_canvas(bytes: &[u8]) -> Option<RgbaCanvas> {
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 33 || bytes[0..8] != PNG_SIG {
+        return None;
+    }
+
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut color_type = 0u8;
+    let mut saw_ihdr = false;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        let next_pos = data_end.checked_add(4)?;
+        if next_pos > bytes.len() {
+            return None;
+        }
+        let data = &bytes[data_start..data_end];
+        match chunk_type {
+            b"IHDR" => {
+                if len < 13 {
+                    return None;
+                }
+                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let bit_depth = data[8];
+                color_type = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                let interlace = data[12];
+                if width == 0
+                    || height == 0
+                    || bit_depth != 8
+                    || compression != 0
+                    || filter != 0
+                    || interlace != 0
+                {
+                    return None;
+                }
+                if (width as usize).checked_mul(height as usize)? > MAX_PNG_DECODE_PIXELS {
+                    return None;
+                }
+                saw_ihdr = true;
+            }
+            b"PLTE" => {
+                for &rgb in data.as_chunks::<3>().0 {
+                    palette.push(rgb);
+                }
+            }
+            b"tRNS" => {
+                trns.extend_from_slice(data);
+            }
+            b"IDAT" => {
+                if idat.len().saturating_add(len) > 32 * 1024 * 1024 {
+                    return None;
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    if !saw_ihdr || idat.is_empty() {
+        return None;
+    }
+    let bpp: usize = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+
+    let mut dict = lopdf::Dictionary::new();
+    dict.set("Filter", "FlateDecode");
+    let stream = lopdf::Stream::new(dict, idat);
+    let raw = stream.decompressed_content().ok()?;
+
+    let row_bytes = (width as usize).checked_mul(bpp)?;
+    let stride = row_bytes.checked_add(1)?;
+    let expected = stride.checked_mul(height as usize)?;
+    if raw.len() < expected {
+        return None;
+    }
+
+    let mut prev_row = vec![0u8; row_bytes];
+    let mut cur_row = vec![0u8; row_bytes];
+    let mut canvas = RgbaCanvas::new_white(width, height);
+
+    for y in 0..height as usize {
+        let src = &raw[y * stride..(y + 1) * stride];
+        let filter_type = src[0];
+        let line = &src[1..];
+        for x in 0..row_bytes {
+            let left = if x >= bpp { cur_row[x - bpp] } else { 0 };
+            let up = prev_row[x];
+            let up_left = if x >= bpp { prev_row[x - bpp] } else { 0 };
+            cur_row[x] = match filter_type {
+                0 => line[x],
+                1 => line[x].wrapping_add(left),
+                2 => line[x].wrapping_add(up),
+                3 => line[x].wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
+                4 => line[x].wrapping_add(paeth_predictor(left, up, up_left)),
+                _ => return None,
+            };
+        }
+
+        let row_out_base = y * (width as usize) * 4;
+        for x in 0..width as usize {
+            let dst = row_out_base + x * 4;
+            let px = match color_type {
+                0 => {
+                    let g = cur_row[x];
+                    [g, g, g, 255]
+                }
+                2 => [cur_row[x * 3], cur_row[x * 3 + 1], cur_row[x * 3 + 2], 255],
+                3 => {
+                    let idx = usize::from(cur_row[x]);
+                    let [r, g, b] = palette.get(idx).copied().unwrap_or([255, 255, 255]);
+                    let a = trns.get(idx).copied().unwrap_or(255);
+                    [r, g, b, a]
+                }
+                4 => {
+                    let g = cur_row[x * 2];
+                    let a = cur_row[x * 2 + 1];
+                    [g, g, g, a]
+                }
+                6 => [
+                    cur_row[x * 4],
+                    cur_row[x * 4 + 1],
+                    cur_row[x * 4 + 2],
+                    cur_row[x * 4 + 3],
+                ],
+                _ => return None,
+            };
+            canvas.pixels[dst..dst + 4].copy_from_slice(&px);
+        }
+        std::mem::swap(&mut prev_row, &mut cur_row);
+    }
+
+    Some(canvas)
+}
+
+fn decode_data_url_to_rgba_canvas(data_url: &str) -> Option<RgbaCanvas> {
+    let b64 = data_url.strip_prefix("data:image/png;base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    decode_png_to_rgba_canvas(&bytes)
+}
+
+fn xml_unescape_basic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let win = &rest.as_bytes()[..rest.len().min(12)];
+        let Some(end) = win.iter().position(|&b| b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let ent = &rest[1..end];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+            }
+            _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn read_zip_entry_capped(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    budget: &mut u64,
+) -> Option<String> {
+    let mut idx_match = None;
+    for i in 0..archive.len() {
+        if let Some(raw_name) = archive.name_for_index(i) {
+            if raw_name.replace('\\', "/").eq_ignore_ascii_case(name) {
+                idx_match = Some(i);
+                break;
+            }
+        }
+    }
+    let idx = idx_match?;
+    if *budget == 0 {
+        return None;
+    }
+    let mut file = archive.by_index(idx).ok()?;
+    let mut buf = Vec::new();
+    file.by_ref().take((*budget).min(8 * 1024 * 1024)).read_to_end(&mut buf).ok()?;
+    *budget = budget.saturating_sub(buf.len() as u64);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn extract_xlsx_shared_strings(xml: &str) -> Vec<String> {
+    let mut strings = Vec::new();
+    let mut rest = xml;
+    while let Some(si_start) = rest.find("<si") {
+        let after_si = &rest[si_start + 3..];
+        let Some(gt) = after_si.find('>') else {
+            break;
+        };
+        let body_start = &after_si[gt + 1..];
+        let Some(si_end) = body_start.find("</si>") else {
+            break;
+        };
+        let block = &body_start[..si_end];
+        let mut cell_text = String::new();
+        let mut cur = block;
+        while let Some(t_pos) = cur.find("<t") {
+            let after_t = &cur[t_pos + 2..];
+            if !after_t.starts_with(['>', ' ', '\t', '\r', '\n']) {
+                cur = after_t;
+                continue;
+            }
+            let Some(t_gt) = after_t.find('>') else {
+                break;
+            };
+            let inner = &after_t[t_gt + 1..];
+            let Some(t_end) = inner.find("</t>") else {
+                break;
+            };
+            cell_text.push_str(&xml_unescape_basic(&inner[..t_end]));
+            cur = &inner[t_end + 4..];
+        }
+        strings.push(cell_text);
+        rest = &body_start[si_end + 5..];
+    }
+    strings
+}
+
+fn extract_xlsx_sheet_rows(xml: &str, shared: &[String]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = xml;
+    while let Some(row_pos) = rest.find("<row") {
+        if lines.len() >= MAX_XLSX_PREVIEW_ROWS {
+            break;
+        }
+        let after_row = &rest[row_pos + 4..];
+        let Some(row_gt) = after_row.find('>') else {
+            break;
+        };
+        let row_body = &after_row[row_gt + 1..];
+        let Some(row_end) = row_body.find("</row>") else {
+            break;
+        };
+        let row_slice = &row_body[..row_end];
+        let mut cells: Vec<String> = Vec::new();
+        let mut c_cur = row_slice;
+        while let Some(c_pos) = c_cur.find("<c") {
+            let after_c = &c_cur[c_pos + 2..];
+            if !after_c.starts_with(['>', ' ', '\t', '\r', '\n']) {
+                c_cur = after_c;
+                continue;
+            }
+            let Some(c_gt) = after_c.find('>') else {
+                break;
+            };
+            let tag_header = &after_c[..c_gt];
+            let is_self_closing = tag_header.trim_end().ends_with('/');
+            if is_self_closing {
+                c_cur = &after_c[c_gt + 1..];
+                continue;
+            }
+            let c_body = &after_c[c_gt + 1..];
+            let Some(c_end) = c_body.find("</c>") else {
+                break;
+            };
+            let inner = &c_body[..c_end];
+            let cell_type = if tag_header.contains("t=\"s\"") || tag_header.contains("t='s'") {
+                "s"
+            } else if tag_header.contains("t=\"inlineStr\"") || tag_header.contains("t='inlineStr'")
+            {
+                "inlineStr"
+            } else {
+                ""
+            };
+            let value = if cell_type == "inlineStr" {
+                if let Some(ts) = inner.find("<t") {
+                    let after_ts = &inner[ts + 2..];
+                    after_ts
+                        .find('>')
+                        .and_then(|g| {
+                            let b = &after_ts[g + 1..];
+                            b.find("</t>").map(|e| xml_unescape_basic(&b[..e]))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else if let Some(vs) = inner.find("<v>") {
+                let after_v = &inner[vs + 3..];
+                let raw_v = after_v
+                    .find("</v>")
+                    .map(|e| xml_unescape_basic(&after_v[..e]))
+                    .unwrap_or_default();
+                if cell_type == "s" {
+                    raw_v
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| shared.get(i))
+                        .cloned()
+                        .unwrap_or(raw_v)
+                } else {
+                    raw_v
+                }
+            } else {
+                String::new()
+            };
+            cells.push(value.replace(['\r', '\n', '\t'], " "));
+            c_cur = &c_body[c_end + 4..];
+        }
+        if cells.iter().any(|c| !c.trim().is_empty()) {
+            lines.push(cells.join("\t"));
+        }
+        rest = &row_body[row_end + 6..];
+    }
+    lines.join("\n")
+}
+
+fn extract_xlsx_sections_for_visual_card(raw: &[u8]) -> CoreResult<Vec<(Option<String>, String, bool)>> {
+    let mut archive = ZipArchive::new(Cursor::new(raw)).map_err(|e| {
+        CoreError::ParseError(format!(
+            "无法读取电子表格压缩包 / Failed to read spreadsheet package: {e}"
+        ))
+    })?;
+    let mut budget = MAX_XLSX_XML_BYTES;
+    let shared = read_zip_entry_capped(&mut archive, "xl/sharedStrings.xml", &mut budget)
+        .map(|xml| extract_xlsx_shared_strings(&xml))
+        .unwrap_or_default();
+
+    let mut sheet_names: Vec<(u32, String)> = Vec::new();
+    for i in 0..archive.len() {
+        let Some(raw_name) = archive.name_for_index(i) else {
+            continue;
+        };
+        let norm = raw_name.replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("xl/worksheets/sheet") {
+            if let Some(num) = rest.strip_suffix(".xml") {
+                if let Ok(idx) = num.parse::<u32>() {
+                    sheet_names.push((idx, norm));
+                }
+            }
+        }
+    }
+    sheet_names.sort_by_key(|(idx, _)| *idx);
+    if sheet_names.is_empty() {
+        return Err(CoreError::ParseError(
+            "电子表格中缺少工作表内容 / Spreadsheet contains no worksheet entries".into(),
+        ));
+    }
+
+    let mut sections = Vec::with_capacity(sheet_names.len());
+    for (idx, path) in sheet_names.into_iter().take(64) {
+        if let Some(xml) = read_zip_entry_capped(&mut archive, &path, &mut budget) {
+            let text = extract_xlsx_sheet_rows(&xml, &shared);
+            sections.push((Some(format!("Sheet {idx}")), text, false));
+        }
+    }
+    if sections.is_empty() {
+        sections.push((Some("Sheet 1".to_string()), String::new(), false));
+    }
+    Ok(sections)
 }
 
 fn read_office_file_bounded(path: &Path) -> CoreResult<Vec<u8>> {
@@ -556,17 +1226,12 @@ fn split_text_by_explicit_markers(text: &str) -> Vec<(Option<String>, String, bo
 }
 
 fn load_office_pages(path: &Path, width: u32) -> CoreResult<LoadedOfficePages> {
-    let fmt = document_format_of_path(path).ok_or_else(|| {
+    let fmt = office_render_format_of_path(path).ok_or_else(|| {
         CoreError::Unsupported(format!(
             "不支持的文档视觉预览格式 / Unsupported format for office visual preview: {}",
             clean_display_path(path)
         ))
     })?;
-    if !is_supported_office_format(fmt) {
-        return Err(CoreError::Unsupported(format!(
-            "格式 .{fmt} 不在 Office 视觉预览支持范围内 / Format .{fmt} is not supported by office visual preview"
-        )));
-    }
 
     let raw = read_office_file_bounded(path)?;
     let file_name = path
@@ -588,6 +1253,8 @@ fn load_office_pages(path: &Path, width: u32) -> CoreResult<LoadedOfficePages> {
             .enumerate()
             .map(|(idx, text)| (Some(format!("Slide {}", idx + 1)), text, true))
             .collect()
+    } else if fmt == "xlsx" {
+        extract_xlsx_sections_for_visual_card(&raw)?
     } else {
         let opts = DocumentExtractOptions {
             include_formatting: fmt == "docx",
@@ -1060,15 +1727,90 @@ fn normalize_dimensions(width: u32, height: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Renders a single visual page (`0`-based `page_index`) of an Office / OFD / EPUB document
-/// into a crisp RGBA PNG page card returned as `data:image/png;base64,...`.
-pub fn render_office_document_page_png(
+fn validate_office_input_file(path: &Path) -> CoreResult<&'static str> {
+    let fmt = office_render_format_of_path(path).ok_or_else(|| {
+        CoreError::Unsupported(format!(
+            "不支持的文档视觉预览格式 / Unsupported format for office visual preview: {}",
+            clean_display_path(path)
+        ))
+    })?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(format!(
+            "文档文件不存在 / Document file not found: {}",
+            clean_display_path(path)
+        )));
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_OFFICE_RENDER_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(
+            "文档超过 64MB 视觉预览上限 / Document exceeds 64MB visual preview limit".into(),
+        ));
+    }
+    Ok(fmt)
+}
+
+fn target_dpi_for_dimensions(width: u32, height: u32) -> u32 {
+    if width == 0 && height == 0 {
+        return LIBREOFFICE_DEFAULT_DPI;
+    }
+    let (w, _) = normalize_dimensions(width, height);
+    ((f64::from(w) * 72.0 / 595.0).round() as u32).clamp(72, 240)
+}
+
+fn try_render_office_page_via_libreoffice(
+    soffice_bin: &Path,
+    resolved: &Path,
+    page_index: usize,
+    width: u32,
+    height: u32,
+) -> Option<CoreResult<OfficeVisualPageResult>> {
+    let temp = TempDirGuard::new("office-lo").ok()?;
+    let pdf_path = convert_office_to_pdf_via_libreoffice(soffice_bin, resolved, temp.path())?;
+    let info = inspect_pdf_pages(&pdf_path, None).ok()?;
+    if info.page_count == 0 {
+        return None;
+    }
+    if page_index >= info.page_count {
+        return Some(Err(CoreError::InvalidInput(format!(
+            "文档页码越界：请求第 {} 页，共 {} 页 / Page {} out of range (total {})",
+            page_index + 1,
+            info.page_count,
+            page_index + 1,
+            info.page_count
+        ))));
+    }
+    let dpi = target_dpi_for_dimensions(width, height);
+    let rendered = render_pdf_page_png(&pdf_path, page_index, dpi, None).ok()?;
+    Some(Ok(OfficeVisualPageResult {
+        page_index,
+        total_pages: info.page_count,
+        width: rendered.width_px,
+        height: rendered.height_px,
+        data_url: rendered.data_url,
+        renderer: LIBREOFFICE_PDF_RENDERER_ID.to_string(),
+    }))
+}
+
+fn render_office_document_page_png_with_soffice(
     path: &str,
     page_index: usize,
     width: u32,
     height: u32,
+    soffice_bin: Option<&Path>,
 ) -> CoreResult<OfficeVisualPageResult> {
     let resolved = resolve_user_path(path)?;
+    let fmt = validate_office_input_file(&resolved)?;
+
+    if is_libreoffice_convertible_format(fmt) {
+        if let Some(bin) = soffice_bin {
+            if let Some(result) =
+                try_render_office_page_via_libreoffice(bin, &resolved, page_index, width, height)
+            {
+                return result;
+            }
+        }
+    }
+
     let (w, h) = normalize_dimensions(width, height);
     let doc = load_office_pages(&resolved, w)?;
     let total_pages = doc.pages.len();
@@ -1091,28 +1833,56 @@ pub fn render_office_document_page_png(
     })
 }
 
+/// Renders a single visual page (`0`-based `page_index`) of an Office / OFD / EPUB document
+/// into a crisp RGBA PNG returned as `data:image/png;base64,...`.
+///
+/// Prefers LibreOffice headless PDF conversion + PDF rasterization (`renderer: "libreoffice-pdf"`)
+/// for Office formats when available, seamlessly falling back to the built-in zero-dependency
+/// visual page card (`renderer: "builtin-office-card"`).
+pub fn render_office_document_page_png(
+    path: &str,
+    page_index: usize,
+    width: u32,
+    height: u32,
+) -> CoreResult<OfficeVisualPageResult> {
+    let soffice = detect_libreoffice_binary();
+    render_office_document_page_png_with_soffice(
+        path,
+        page_index,
+        width,
+        height,
+        soffice.as_deref(),
+    )
+}
+
 fn build_pixel_diff_overlay(
     left: &RgbaCanvas,
     right: &RgbaCanvas,
 ) -> (RgbaCanvas, u64, u64) {
-    let w = left.width.min(right.width);
-    let h = left.height.min(right.height);
+    let w = left.width.max(right.width);
+    let h = left.height.max(right.height);
     let mut overlay = RgbaCanvas::new_white(w, h);
     let total_pixels = u64::from(w).saturating_mul(u64::from(h));
     let mut mismatch_pixels = 0u64;
 
+    let sample_rgb = |canvas: &RgbaCanvas, x: usize, y: usize| -> [u8; 3] {
+        if x < canvas.width as usize && y < canvas.height as usize {
+            let idx = (y * canvas.width as usize + x) * 4;
+            [
+                canvas.pixels[idx],
+                canvas.pixels[idx + 1],
+                canvas.pixels[idx + 2],
+            ]
+        } else {
+            [255, 255, 255]
+        }
+    };
+
     for y in 0..h as usize {
         for x in 0..w as usize {
-            let l_idx = (y * left.width as usize + x) * 4;
-            let r_idx = (y * right.width as usize + x) * 4;
+            let [lr, lg, lb] = sample_rgb(left, x, y);
+            let [rr, rg, rb] = sample_rgb(right, x, y);
             let o_idx = (y * w as usize + x) * 4;
-
-            let lr = left.pixels[l_idx];
-            let lg = left.pixels[l_idx + 1];
-            let lb = left.pixels[l_idx + 2];
-            let rr = right.pixels[r_idx];
-            let rg = right.pixels[r_idx + 1];
-            let rb = right.pixels[r_idx + 2];
 
             if lr == rr && lg == rg && lb == rb {
                 let luma = (u32::from(lr) * 299 + u32::from(lg) * 587 + u32::from(lb) * 114) / 1000;
@@ -1143,16 +1913,185 @@ fn build_pixel_diff_overlay(
     (overlay, mismatch_pixels, total_pixels)
 }
 
-/// Renders and visually compares the specified `0`-based `page_index` of two Office / OFD / EPUB
-/// documents side-by-side, producing both rendered PNGs, a pixel diff overlay PNG, and the exact
-/// pixel mismatch percentage.
-pub fn compare_office_pages_visual(
+#[allow(clippy::too_many_arguments)]
+fn format_visual_compare_summary(
+    page_index: usize,
+    left_present: bool,
+    right_present: bool,
+    left_total_pages: usize,
+    right_total_pages: usize,
+    visual_identical: bool,
+    mismatch_pixels: u64,
+    mismatch_percent: f64,
+) -> String {
+    match (left_present, right_present) {
+        (true, true) if visual_identical => format!(
+            "第 {} 页视觉渲染完全一致（差异像素 0.00%） / Page {} is visually identical (0.00% pixel diff)",
+            page_index + 1,
+            page_index + 1
+        ),
+        (true, true) => format!(
+            "第 {} 页存在视觉差异（差异像素 {mismatch_pixels}，占比 {mismatch_percent:.2}%） / Page {} differs visually ({mismatch_pixels} px, {mismatch_percent:.2}%)",
+            page_index + 1,
+            page_index + 1
+        ),
+        (true, false) => format!(
+            "右侧文档缺少第 {} 页（左 {left_total_pages} 页 / 右 {right_total_pages} 页） / Right document is missing page {}",
+            page_index + 1,
+            page_index + 1
+        ),
+        (false, true) => format!(
+            "左侧文档缺少第 {} 页（左 {left_total_pages} 页 / 右 {right_total_pages} 页） / Left document is missing page {}",
+            page_index + 1,
+            page_index + 1
+        ),
+        (false, false) => unreachable!(),
+    }
+}
+
+fn try_compare_office_pages_via_libreoffice(
+    soffice_bin: &Path,
+    left_resolved: &Path,
+    right_resolved: &Path,
+    page_index: usize,
+) -> Option<CoreResult<OfficeVisualPageCompare>> {
+    let temp = TempDirGuard::new("office-lo-cmp").ok()?;
+    let left_work = temp.path().join("left");
+    let right_work = temp.path().join("right");
+    let left_pdf = convert_office_to_pdf_via_libreoffice(soffice_bin, left_resolved, &left_work)?;
+    let right_pdf =
+        convert_office_to_pdf_via_libreoffice(soffice_bin, right_resolved, &right_work)?;
+
+    let left_info = inspect_pdf_pages(&left_pdf, None).ok()?;
+    let right_info = inspect_pdf_pages(&right_pdf, None).ok()?;
+    let left_total_pages = left_info.page_count;
+    let right_total_pages = right_info.page_count;
+    if left_total_pages == 0 || right_total_pages == 0 {
+        return None;
+    }
+
+    if page_index >= left_total_pages && page_index >= right_total_pages {
+        return Some(Err(CoreError::InvalidInput(format!(
+            "请求的第 {} 页超出两侧文档页数范围（左 {left_total_pages} 页 / 右 {right_total_pages} 页） / Requested page {} is out of range for both documents",
+            page_index + 1,
+            page_index + 1
+        ))));
+    }
+
+    let left_rendered = if page_index < left_total_pages {
+        let r = render_pdf_page_png(&left_pdf, page_index, LIBREOFFICE_DEFAULT_DPI, None).ok()?;
+        let canvas = decode_data_url_to_rgba_canvas(&r.data_url)?;
+        let res = OfficeVisualPageResult {
+            page_index,
+            total_pages: left_total_pages,
+            width: r.width_px,
+            height: r.height_px,
+            data_url: r.data_url,
+            renderer: LIBREOFFICE_PDF_RENDERER_ID.to_string(),
+        };
+        Some((canvas, res))
+    } else {
+        None
+    };
+
+    let right_rendered = if page_index < right_total_pages {
+        let r = render_pdf_page_png(&right_pdf, page_index, LIBREOFFICE_DEFAULT_DPI, None).ok()?;
+        let canvas = decode_data_url_to_rgba_canvas(&r.data_url)?;
+        let res = OfficeVisualPageResult {
+            page_index,
+            total_pages: right_total_pages,
+            width: r.width_px,
+            height: r.height_px,
+            data_url: r.data_url,
+            renderer: LIBREOFFICE_PDF_RENDERER_ID.to_string(),
+        };
+        Some((canvas, res))
+    } else {
+        None
+    };
+
+    let (width, height) = match (&left_rendered, &right_rendered) {
+        (Some((lc, _)), Some((rc, _))) => (lc.width.max(rc.width), lc.height.max(rc.height)),
+        (Some((lc, _)), None) => (lc.width, lc.height),
+        (None, Some((rc, _))) => (rc.width, rc.height),
+        (None, None) => unreachable!(),
+    };
+
+    let (left_canvas, left_result) = match left_rendered {
+        Some((c, res)) => (c, Some(res)),
+        None => (RgbaCanvas::new_white(width, height), None),
+    };
+    let (right_canvas, right_result) = match right_rendered {
+        Some((c, res)) => (c, Some(res)),
+        None => (RgbaCanvas::new_white(width, height), None),
+    };
+
+    let (overlay_canvas, mismatch_pixels, total_pixels) =
+        build_pixel_diff_overlay(&left_canvas, &right_canvas);
+    let diff_overlay_data_url = match encode_canvas_to_data_url(&overlay_canvas) {
+        Ok(u) => u,
+        Err(e) => return Some(Err(e)),
+    };
+    let mismatch_percent = if total_pixels == 0 {
+        0.0
+    } else {
+        ((mismatch_pixels as f64) / (total_pixels as f64) * 100.0).clamp(0.0, 100.0)
+    };
+    let visual_identical =
+        mismatch_pixels == 0 && left_result.is_some() && right_result.is_some();
+    let summary = format_visual_compare_summary(
+        page_index,
+        left_result.is_some(),
+        right_result.is_some(),
+        left_total_pages,
+        right_total_pages,
+        visual_identical,
+        mismatch_pixels,
+        mismatch_percent,
+    );
+
+    Some(Ok(OfficeVisualPageCompare {
+        page_index,
+        left_total_pages,
+        right_total_pages,
+        width,
+        height,
+        left: left_result,
+        right: right_result,
+        diff_overlay_data_url,
+        mismatch_pixels,
+        total_pixels,
+        mismatch_percent,
+        visual_identical,
+        renderer: LIBREOFFICE_PDF_RENDERER_ID.to_string(),
+        summary,
+    }))
+}
+
+fn compare_office_pages_visual_with_soffice(
     left_path: &str,
     right_path: &str,
     page_index: usize,
+    soffice_bin: Option<&Path>,
 ) -> CoreResult<OfficeVisualPageCompare> {
     let left_resolved = resolve_user_path(left_path)?;
     let right_resolved = resolve_user_path(right_path)?;
+    let left_fmt = validate_office_input_file(&left_resolved)?;
+    let right_fmt = validate_office_input_file(&right_resolved)?;
+
+    if is_libreoffice_convertible_format(left_fmt) && is_libreoffice_convertible_format(right_fmt) {
+        if let Some(bin) = soffice_bin {
+            if let Some(result) = try_compare_office_pages_via_libreoffice(
+                bin,
+                &left_resolved,
+                &right_resolved,
+                page_index,
+            ) {
+                return result;
+            }
+        }
+    }
+
     let width = DEFAULT_OFFICE_PAGE_WIDTH;
     let height = DEFAULT_OFFICE_PAGE_HEIGHT;
 
@@ -1212,29 +2151,16 @@ pub fn compare_office_pages_visual(
     let visual_identical =
         mismatch_pixels == 0 && left_result.is_some() && right_result.is_some();
 
-    let summary = match (&left_result, &right_result) {
-        (Some(_), Some(_)) if visual_identical => format!(
-            "第 {} 页视觉渲染完全一致（差异像素 0.00%） / Page {} is visually identical (0.00% pixel diff)",
-            page_index + 1,
-            page_index + 1
-        ),
-        (Some(_), Some(_)) => format!(
-            "第 {} 页存在视觉差异（差异像素 {mismatch_pixels}，占比 {mismatch_percent:.2}%） / Page {} differs visually ({mismatch_pixels} px, {mismatch_percent:.2}%)",
-            page_index + 1,
-            page_index + 1
-        ),
-        (Some(_), None) => format!(
-            "右侧文档缺少第 {} 页（左 {left_total_pages} 页 / 右 {right_total_pages} 页） / Right document is missing page {}",
-            page_index + 1,
-            page_index + 1
-        ),
-        (None, Some(_)) => format!(
-            "左侧文档缺少第 {} 页（左 {left_total_pages} 页 / 右 {right_total_pages} 页） / Left document is missing page {}",
-            page_index + 1,
-            page_index + 1
-        ),
-        (None, None) => unreachable!(),
-    };
+    let summary = format_visual_compare_summary(
+        page_index,
+        left_result.is_some(),
+        right_result.is_some(),
+        left_total_pages,
+        right_total_pages,
+        visual_identical,
+        mismatch_pixels,
+        mismatch_percent,
+    );
 
     Ok(OfficeVisualPageCompare {
         page_index,
@@ -1252,6 +2178,18 @@ pub fn compare_office_pages_visual(
         renderer: OFFICE_RENDERER_ID.to_string(),
         summary,
     })
+}
+
+/// Renders and visually compares the specified `0`-based `page_index` of two Office / OFD / EPUB
+/// documents side-by-side, producing both rendered PNGs, a pixel diff overlay PNG, and the exact
+/// pixel mismatch percentage.
+pub fn compare_office_pages_visual(
+    left_path: &str,
+    right_path: &str,
+    page_index: usize,
+) -> CoreResult<OfficeVisualPageCompare> {
+    let soffice = detect_libreoffice_binary();
+    compare_office_pages_visual_with_soffice(left_path, right_path, page_index, soffice.as_deref())
 }
 
 #[cfg(test)]
@@ -1315,16 +2253,30 @@ mod tests {
         let docx_path = tmp.join("report.docx");
         std::fs::write(&docx_path, build_zip(&[("word/document.xml", &docx_xml)])).unwrap();
 
-        let p0 = render_office_document_page_png(docx_path.to_str().unwrap(), 0, 720, 1020).unwrap();
+        let p0 = render_office_document_page_png_with_soffice(
+            docx_path.to_str().unwrap(),
+            0,
+            720,
+            1020,
+            None,
+        )
+        .unwrap();
         assert!(p0.total_pages >= 2, "expected pagination into >=2 pages");
         assert_eq!(p0.page_index, 0);
         assert_eq!(p0.width, 720);
         assert_eq!(p0.height, 1020);
-        assert_eq!(p0.renderer, OFFICE_RENDERER_ID);
+        assert_eq!(p0.renderer, "builtin-office-card");
         let p0_png = decode_data_url_png(&p0.data_url);
         assert_eq!(png_dims(&p0_png), (720, 1020));
 
-        let p1 = render_office_document_page_png(docx_path.to_str().unwrap(), 1, 720, 1020).unwrap();
+        let p1 = render_office_document_page_png_with_soffice(
+            docx_path.to_str().unwrap(),
+            1,
+            720,
+            1020,
+            None,
+        )
+        .unwrap();
         assert_eq!(p1.page_index, 1);
         assert_ne!(p0.data_url, p1.data_url);
 
@@ -1344,11 +2296,19 @@ mod tests {
             ]),
         )
         .unwrap();
-        let s1 = render_office_document_page_png(pptx_path.to_str().unwrap(), 1, 640, 480).unwrap();
+        let s1 = render_office_document_page_png_with_soffice(
+            pptx_path.to_str().unwrap(),
+            1,
+            640,
+            480,
+            None,
+        )
+        .unwrap();
         assert_eq!(s1.total_pages, 2);
+        assert_eq!(s1.renderer, "builtin-office-card");
         assert_eq!(png_dims(&decode_data_url_png(&s1.data_url)), (640, 480));
 
-        // 3. OFD with 2 pages
+        // 3. OFD with 2 pages (always builtin-office-card)
         let ofd_path = tmp.join("invoice.ofd");
         std::fs::write(
             &ofd_path,
@@ -1375,12 +2335,13 @@ mod tests {
         let ofd_res =
             render_office_document_page_png(ofd_path.to_str().unwrap(), 1, 0, 0).unwrap();
         assert_eq!(ofd_res.total_pages, 2);
+        assert_eq!(ofd_res.renderer, "builtin-office-card");
         assert_eq!(
             png_dims(&decode_data_url_png(&ofd_res.data_url)),
             (DEFAULT_OFFICE_PAGE_WIDTH, DEFAULT_OFFICE_PAGE_HEIGHT)
         );
 
-        // 4. EPUB, ODT, RTF
+        // 4. EPUB, ODT, RTF, XLSX
         let epub_path = tmp.join("book.epub");
         std::fs::write(
             &epub_path,
@@ -1400,12 +2361,10 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert_eq!(
-            render_office_document_page_png(epub_path.to_str().unwrap(), 0, 600, 800)
-                .unwrap()
-                .total_pages,
-            1
-        );
+        let epub_res =
+            render_office_document_page_png(epub_path.to_str().unwrap(), 0, 600, 800).unwrap();
+        assert_eq!(epub_res.total_pages, 1);
+        assert_eq!(epub_res.renderer, "builtin-office-card");
 
         let odt_path = tmp.join("memo.odt");
         std::fs::write(
@@ -1420,7 +2379,159 @@ mod tests {
 
         let rtf_path = tmp.join("note.rtf");
         std::fs::write(&rtf_path, br#"{\rtf1\ansi Hello RTF Visual Card\par Second line}"#).unwrap();
-        assert!(render_office_document_page_png(rtf_path.to_str().unwrap(), 0, 600, 800).is_ok());
+        let rtf_res =
+            render_office_document_page_png(rtf_path.to_str().unwrap(), 0, 600, 800).unwrap();
+        assert!(
+            rtf_res.renderer == "builtin-office-card" || rtf_res.renderer == "libreoffice-pdf"
+        );
+        assert_eq!(
+            png_dims(&decode_data_url_png(&rtf_res.data_url)),
+            (rtf_res.width, rtf_res.height)
+        );
+
+        let xlsx_path = tmp.join("budget.xlsx");
+        std::fs::write(
+            &xlsx_path,
+            build_zip(&[
+                (
+                    "xl/sharedStrings.xml",
+                    r#"<sst><si><t>Department</t></si><si><t>Budget</t></si><si><t>Engineering</t></si></sst>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>450000</v></c></row></sheetData></worksheet>"#,
+                ),
+            ]),
+        )
+        .unwrap();
+        let xlsx_res = render_office_document_page_png_with_soffice(
+            xlsx_path.to_str().unwrap(),
+            0,
+            700,
+            900,
+            None,
+        )
+        .unwrap();
+        assert_eq!(xlsx_res.total_pages, 1);
+        assert_eq!(xlsx_res.renderer, "builtin-office-card");
+        assert_eq!(png_dims(&decode_data_url_png(&xlsx_res.data_url)), (700, 900));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_libreoffice_binary_bounded_and_falls_back_cleanly_when_missing_or_failing() {
+        // Public probe must never panic and, if it returns a path, that path must be an existing file.
+        if let Some(found) = detect_libreoffice_binary() {
+            assert!(found.is_file());
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_lo_detect_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin_dir = tmp.join("bin");
+        let extra_dir = tmp.join("extra");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+
+        // Empty PATH + nonexistent extras -> None
+        assert_eq!(
+            detect_libreoffice_binary_in(
+                Some(OsStr::new("")),
+                &[tmp.join("does-not-exist-soffice")]
+            ),
+            None
+        );
+
+        // Directory with matching name is ignored (only regular files accepted).
+        #[cfg(target_os = "windows")]
+        let fake_name = "soffice.exe";
+        #[cfg(not(target_os = "windows"))]
+        let fake_name = "soffice";
+
+        let dir_impostor = bin_dir.join(fake_name);
+        std::fs::create_dir_all(&dir_impostor).unwrap();
+        assert_eq!(
+            detect_libreoffice_binary_in(Some(bin_dir.as_os_str()), &[]),
+            None
+        );
+        std::fs::remove_dir_all(&dir_impostor).unwrap();
+
+        // Fallback extra candidate located when PATH has no match.
+        let extra_bin = extra_dir.join(fake_name);
+        std::fs::write(&extra_bin, b"stub").unwrap();
+        assert_eq!(
+            detect_libreoffice_binary_in(Some(bin_dir.as_os_str()), std::slice::from_ref(&extra_bin)),
+            Some(extra_bin.clone())
+        );
+
+        // PATH takes precedence over fallback install path.
+        let path_bin = bin_dir.join(fake_name);
+        std::fs::write(&path_bin, b"stub").unwrap();
+        assert_eq!(
+            detect_libreoffice_binary_in(Some(bin_dir.as_os_str()), &[extra_bin]),
+            Some(path_bin.clone())
+        );
+
+        // Verify file:// URI encoding for isolated LibreOffice user profiles.
+        let uri_win = path_to_file_uri(Path::new(r"C:\Temp\my profile #1\lo"));
+        assert_eq!(uri_win, "file:///C:/Temp/my%20profile%20%231/lo");
+        let uri_unix = path_to_file_uri(Path::new("/tmp/my profile/lo"));
+        assert_eq!(uri_unix, "file:///tmp/my%20profile/lo");
+
+        // When soffice binary fails (non-executable stub or missing binary), rendering and
+        // visual comparison seamlessly fall back to builtin-office-card!
+        let docx_a = tmp.join("a.docx");
+        let docx_b = tmp.join("b.docx");
+        let xml_a = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Fallback Clause Alpha</w:t></w:r></w:p></w:body></w:document>"#;
+        let xml_b = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Fallback Clause Beta</w:t></w:r></w:p></w:body></w:document>"#;
+        std::fs::write(&docx_a, build_zip(&[("word/document.xml", xml_a)])).unwrap();
+        std::fs::write(&docx_b, build_zip(&[("word/document.xml", xml_b)])).unwrap();
+
+        let missing_bin = tmp.join("missing_soffice.exe");
+        let single_fb = render_office_document_page_png_with_soffice(
+            docx_a.to_str().unwrap(),
+            0,
+            640,
+            900,
+            Some(&missing_bin),
+        )
+        .unwrap();
+        assert_eq!(single_fb.renderer, "builtin-office-card");
+        assert_eq!(png_dims(&decode_data_url_png(&single_fb.data_url)), (640, 900));
+
+        let stub_fb = render_office_document_page_png_with_soffice(
+            docx_a.to_str().unwrap(),
+            0,
+            640,
+            900,
+            Some(&path_bin),
+        )
+        .unwrap();
+        assert_eq!(stub_fb.renderer, "builtin-office-card");
+
+        let cmp_fb = compare_office_pages_visual_with_soffice(
+            docx_a.to_str().unwrap(),
+            docx_b.to_str().unwrap(),
+            0,
+            Some(&missing_bin),
+        )
+        .unwrap();
+        assert_eq!(cmp_fb.renderer, "builtin-office-card");
+        assert!(!cmp_fb.visual_identical);
+        assert!(cmp_fb.mismatch_pixels > 0);
+
+        // Verify built-in PNG decoder round-trips RGBA & RGB buffers pixel-accurately.
+        let mut src_canvas = RgbaCanvas::new_white(6, 4);
+        src_canvas.fill_rect(1, 1, 5, 3, [220, 40, 90, 255]);
+        let png_bytes =
+            encode_raw_pixels_to_png(src_canvas.width, src_canvas.height, 4, &src_canvas.pixels)
+                .unwrap();
+        let decoded = decode_png_to_rgba_canvas(&png_bytes).unwrap();
+        assert_eq!(decoded.width, 6);
+        assert_eq!(decoded.height, 4);
+        assert_eq!(decoded.pixels, src_canvas.pixels);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1456,10 +2567,7 @@ mod tests {
         assert!(same.left.is_some());
         assert!(same.right.is_some());
         let same_overlay = decode_data_url_png(&same.diff_overlay_data_url);
-        assert_eq!(
-            png_dims(&same_overlay),
-            (DEFAULT_OFFICE_PAGE_WIDTH, DEFAULT_OFFICE_PAGE_HEIGHT)
-        );
+        assert_eq!(png_dims(&same_overlay), (same.width, same.height));
 
         // Differing documents -> non-zero mismatch percentage + valid overlay PNG
         let diff = compare_office_pages_visual(

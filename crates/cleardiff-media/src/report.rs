@@ -926,7 +926,7 @@ impl ImageReportLabels {
     }
 }
 
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
@@ -941,7 +941,7 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-fn is_safe_image_data_url(url: &str) -> bool {
+pub(crate) fn is_safe_image_data_url(url: &str) -> bool {
     const ALLOWED_PREFIXES: &[&str] = &[
         "data:image/png;base64,",
         "data:image/jpeg;base64,",

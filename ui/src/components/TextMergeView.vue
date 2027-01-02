@@ -20,6 +20,7 @@ import type {
   InlineSpan,
   MergeHunk,
   MergeOptions,
+  MergeRegexRule,
   MergeResolution,
   SessionKind,
   StructuredFormat,
@@ -29,6 +30,7 @@ import type {
 } from '../api/types';
 import { basename, countLines, detectLanguage, highlightCodeLine } from '../utils/format';
 import { clampPopoverToViewport } from '../utils/popoverPosition';
+import { isPotentiallyUnsafeRegex } from '../utils/safeRegex';
 import { appConfirm } from '../composables/useAppDialog';
 import {
   clearDraftSnapshot,
@@ -126,7 +128,103 @@ const localWordWrap = ref(Boolean(props.wordWrap));
 const mergeIgnoreCase = ref(false);
 const mergeIgnoreWhitespace = ref(false);
 const mergeAutoResolveWordLevel = ref(false);
+const onlyConflicts = ref(false);
 const showLineNums = computed(() => props.showLineNumbers !== false);
+
+// ---------- Regex Auto-Resolve Rules Popover (v1.13) ----------
+interface EditableMergeRegexRule extends MergeRegexRule {
+  id: string;
+  enabled: boolean;
+}
+
+const showRegexRulesPopover = ref(false);
+const regexRulesPopoverRef = ref<HTMLElement | null>(null);
+const regexAutoResolveRules = ref<EditableMergeRegexRule[]>([]);
+const newRegexRulePattern = ref('');
+const newRegexRulePrefer = ref<'left' | 'right' | 'base'>('left');
+const newRegexRuleCaseInsensitive = ref(false);
+const newRegexRuleError = ref<string | null>(null);
+let nextRegexRuleId = 1;
+
+const enabledRegexRules = computed<MergeRegexRule[]>(() =>
+  regexAutoResolveRules.value
+    .filter((r) => r.enabled && r.pattern.trim().length > 0)
+    .map((r) => ({
+      pattern: r.pattern.trim(),
+      prefer: r.prefer,
+      caseInsensitive: Boolean(r.caseInsensitive),
+    })),
+);
+
+function clampRegexRulesPopover() {
+  if (!showRegexRulesPopover.value) return;
+  void nextTick(() => {
+    const panel = regexRulesPopoverRef.value?.querySelector<HTMLElement>('.tm-regex-popover') ?? null;
+    clampPopoverToViewport(panel);
+  });
+}
+
+watch(showRegexRulesPopover, (isOpen) => {
+  if (!isOpen) return;
+  showStructuredPopover.value = false;
+  clampRegexRulesPopover();
+});
+
+function addRegexAutoResolveRule() {
+  const pattern = newRegexRulePattern.value.trim();
+  if (!pattern) {
+    newRegexRuleError.value = tr('请输入正则表达式', 'Enter a regular expression pattern');
+    return;
+  }
+  const unsafe = isPotentiallyUnsafeRegex(pattern);
+  if (unsafe) {
+    newRegexRuleError.value = tr('正则表达式存在性能风险，请简化后再添加', 'Unsafe regex pattern; simplify before adding');
+    return;
+  }
+  try {
+    new RegExp(pattern, newRegexRuleCaseInsensitive.value ? 'i' : '');
+  } catch {
+    newRegexRuleError.value = tr('无效的正则表达式语法', 'Invalid regular expression syntax');
+    return;
+  }
+  newRegexRuleError.value = null;
+  regexAutoResolveRules.value = [
+    ...regexAutoResolveRules.value,
+    {
+      id: `rr-${nextRegexRuleId++}`,
+      pattern,
+      prefer: newRegexRulePrefer.value,
+      caseInsensitive: newRegexRuleCaseInsensitive.value,
+      enabled: true,
+    },
+  ];
+  newRegexRulePattern.value = '';
+  void recomputeMerge();
+}
+
+function toggleRegexAutoResolveRule(id: string) {
+  regexAutoResolveRules.value = regexAutoResolveRules.value.map((r) =>
+    r.id === id ? { ...r, enabled: !r.enabled } : r,
+  );
+  void recomputeMerge();
+}
+
+function deleteRegexAutoResolveRule(id: string) {
+  regexAutoResolveRules.value = regexAutoResolveRules.value.filter((r) => r.id !== id);
+  void recomputeMerge();
+}
+
+function clearRegexAutoResolveRules() {
+  if (regexAutoResolveRules.value.length === 0) return;
+  regexAutoResolveRules.value = [];
+  void recomputeMerge();
+}
+
+function regexPreferLabel(prefer: 'left' | 'right' | 'base'): string {
+  if (prefer === 'left') return tr('采用左侧', 'Prefer Left');
+  if (prefer === 'right') return tr('采用右侧', 'Prefer Right');
+  return tr('保留基准', 'Prefer Base');
+}
 
 // ---------- Large-File (>64 MB) 3-Way Window Streaming Mode ----------
 const largeThreeWayActive = ref(false);
@@ -192,6 +290,7 @@ let tmRibbonRafId: number | null = null;
 
 function resolveMergeRibbonTone(hunk: MergeHunk): MergeRibbonTone {
   if (hunk.wordAutoMerged) return 'wordMerged';
+  if (hunk.regexAutoResolved) return 'resolved';
   if (hunk.kind === 'conflict') {
     return hunk.resolution !== 'unresolved' ? 'resolved' : 'conflict';
   }
@@ -426,6 +525,7 @@ const showStructuredPopover = ref(false);
 const structuredPopoverRef = ref<HTMLElement | null>(null);
 watch(showStructuredPopover, (isOpen) => {
   if (!isOpen) return;
+  showRegexRulesPopover.value = false;
   void nextTick(() => {
     const panel = structuredPopoverRef.value?.querySelector<HTMLElement>('.tm-struct-popover') ?? null;
     clampPopoverToViewport(panel);
@@ -512,8 +612,8 @@ const anchorLeftInput = ref('');
 const anchorBaseInput = ref('');
 const anchorRightInput = ref('');
 
-function parsePositiveLineOpt(raw: string): number | null {
-  const trimmed = raw.trim();
+function parsePositiveLineOpt(raw: string | number): number | null {
+  const trimmed = String(raw ?? '').trim();
   if (!trimmed) return null;
   const n = Number.parseInt(trimmed, 10);
   if (!Number.isFinite(n) || n < 1) return null;
@@ -710,7 +810,7 @@ function hunkVisualLines(h: MergeHunk): number {
 }
 
 const minimapMarkers = computed<MergeMinimapMarker[]>(() => {
-  const hunks = result.value?.hunks ?? [];
+  const hunks = visibleMergeHunks.value;
   if (hunks.length === 0) return [];
   let totalWeight = 0;
   const weights = hunks.map((h) => {
@@ -854,8 +954,11 @@ const customOutputDirty = ref(false);
 const hasManualResolutions = ref(false);
 const activeConflictHunkId = ref<number | null>(null);
 
-watch([localWordWrap, showLineNums, activeConflictHunkId], () => {
-  void nextTick(scheduleMergeRibbonUpdate);
+watch([localWordWrap, showLineNums, activeConflictHunkId, onlyConflicts], () => {
+  void nextTick(() => {
+    updateTopViewportThumb();
+    scheduleMergeRibbonUpdate();
+  });
 });
 
 interface MergeUndoSnapshot {
@@ -1231,12 +1334,16 @@ async function loadAllAndMerge(promptIfDirty = false) {
 async function recomputeMerge(existingSeq?: number) {
   const seq = existingSeq ?? ++mergeSeq;
   try {
+    const activeRegexRules = enabledRegexRules.value;
     const mergeOpts: MergeOptions = {
       ignoreCase: mergeIgnoreCase.value,
       ignoreWhitespace: mergeIgnoreWhitespace.value,
       autoResolveWordLevel: mergeAutoResolveWordLevel.value,
       ...(manualAnchors.value.length > 0
         ? { manualAnchors: manualAnchors.value.map((a) => ({ ...a })) }
+        : {}),
+      ...(activeRegexRules.length > 0
+        ? { regexAutoResolveRules: activeRegexRules }
         : {}),
     };
     const merged = await mergeThreeWayEx(leftText.value, baseText.value, rightText.value, mergeOpts);
@@ -1405,6 +1512,23 @@ const resolvedConflictsCount = computed(
 const wordAutoMergedCount = computed<number>(
   () => (result.value?.hunks ?? []).filter((h) => Boolean(h.wordAutoMerged)).length,
 );
+
+const regexAutoResolvedCount = computed<number>(
+  () => (result.value?.hunks ?? []).filter((h) => Boolean(h.regexAutoResolved)).length,
+);
+
+watch(
+  () => [regexAutoResolveRules.value.length, regexAutoResolvedCount.value, wordAutoMergedCount.value],
+  () => {
+    clampRegexRulesPopover();
+  },
+);
+
+const visibleMergeHunks = computed<MergeHunk[]>(() => {
+  const hunks = result.value?.hunks ?? [];
+  if (!onlyConflicts.value) return hunks;
+  return hunks.filter((h) => h.kind === 'conflict' && h.resolution === 'unresolved');
+});
 
 const mergedPreviewLines = computed<string[]>(() => {
   const txt = mergedPreviewText.value;
@@ -1917,6 +2041,9 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'y') {
     ev.preventDefault();
     redoMerge();
+  } else if (ev.key === 'Escape' && showRegexRulesPopover.value) {
+    ev.preventDefault();
+    showRegexRulesPopover.value = false;
   } else if (ev.key === 'Escape' && showStructuredPopover.value) {
     ev.preventDefault();
     showStructuredPopover.value = false;
@@ -1930,10 +2057,22 @@ function handleKeydown(ev: KeyboardEvent) {
 }
 
 function handleDocumentClick(ev: MouseEvent) {
-  if (!showStructuredPopover.value) return;
   const target = ev.target as Node | null;
-  if (structuredPopoverRef.value && target && !structuredPopoverRef.value.contains(target)) {
+  if (
+    showStructuredPopover.value &&
+    structuredPopoverRef.value &&
+    target &&
+    !structuredPopoverRef.value.contains(target)
+  ) {
     showStructuredPopover.value = false;
+  }
+  if (
+    showRegexRulesPopover.value &&
+    regexRulesPopoverRef.value &&
+    target &&
+    !regexRulesPopoverRef.value.contains(target)
+  ) {
+    showRegexRulesPopover.value = false;
   }
 }
 
@@ -2086,6 +2225,17 @@ onBeforeUnmount(() => {
         <input v-model="mergeIgnoreWhitespace" type="checkbox" @change="recomputeMerge()" /> {{ t('wsAll') }}
       </label>
       <label
+        class="tm-rule-check"
+        :title="tr('仅显示当前未解决的冲突块，便于聚焦处理剩余冲突', 'Filter rendered merge view to show only unresolved conflict hunks')"
+      >
+        <input
+          v-model="onlyConflicts"
+          type="checkbox"
+          data-testid="chk-tm-only-conflicts"
+        />
+        {{ tr('仅看冲突块', 'Only Conflicts') }}
+      </label>
+      <label
         class="tm-rule-check tm-word-merge-check"
         :title="tr('当左右两侧修改同一行内的不同词段时，自动执行行内词级三路合并以减少冲突', 'Auto-resolve non-overlapping intra-line word edits into clean merged lines')"
       >
@@ -2104,6 +2254,136 @@ onBeforeUnmount(() => {
       >
         {{ wordAutoMergedCount }} {{ tr('词级合并', 'Word-Merged') }}
       </span>
+      <span
+        v-if="regexAutoResolvedCount > 0"
+        class="tm-regex-resolved-pill"
+        data-testid="stat-tm-regex-resolved-count"
+      >
+        {{ regexAutoResolvedCount }} {{ tr('正则消解', 'Regex-Resolved') }}
+      </span>
+
+      <!-- Regex Auto-Resolve Rules Popover -->
+      <div ref="regexRulesPopoverRef" class="tm-struct-dropdown">
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showRegexRulesPopover || enabledRegexRules.length > 0 }"
+          :aria-expanded="showRegexRulesPopover"
+          data-testid="btn-tm-regex-rules"
+          :title="tr('配置正则规则自动消解匹配模式的冲突块（如版本号、时间戳、注释）', 'Configure regex rules to automatically resolve matching conflict hunks')"
+          @click.stop="showRegexRulesPopover = !showRegexRulesPopover"
+        >
+          {{ tr('正则自动消解', 'Regex Auto-Resolve') }}
+          <span v-if="enabledRegexRules.length > 0" class="anchor-count-pill">
+            {{ enabledRegexRules.length }}
+          </span>
+        </button>
+        <div
+          v-if="showRegexRulesPopover"
+          class="tm-regex-popover"
+          data-testid="tm-regex-rules-popover"
+          role="region"
+          :aria-label="tr('正则自动消解规则', 'Regex Auto-Resolve Rules')"
+          @click.stop
+        >
+          <div class="tm-struct-pop-head">
+            <span class="tm-struct-pop-title">{{ tr('正则自动消解规则', 'Regex Auto-Resolve Rules') }}</span>
+            <button
+              type="button"
+              class="btn ghost xs"
+              :aria-label="t('close')"
+              @click="showRegexRulesPopover = false"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+          <div class="tm-regex-form">
+            <input
+              v-model="newRegexRulePattern"
+              class="input mono"
+              data-testid="input-tm-regex-pattern"
+              :placeholder="tr('正则模式（如 ^version\\s*=）...', 'Regex pattern (e.g. ^version\\s*=)...')"
+              :aria-label="tr('正则模式', 'Regex pattern')"
+              @keydown.enter.prevent="addRegexAutoResolveRule"
+            />
+            <div class="tm-regex-form-row">
+              <select
+                v-model="newRegexRulePrefer"
+                class="select"
+                data-testid="select-tm-regex-prefer"
+                :aria-label="tr('消解策略', 'Preference')"
+              >
+                <option value="left">{{ tr('采用左侧', 'Prefer Left') }}</option>
+                <option value="right">{{ tr('采用右侧', 'Prefer Right') }}</option>
+                <option value="base">{{ tr('保留基准', 'Prefer Base') }}</option>
+              </select>
+              <label class="tm-rule-check">
+                <input
+                  v-model="newRegexRuleCaseInsensitive"
+                  type="checkbox"
+                  data-testid="chk-tm-regex-ci"
+                />
+                {{ tr('忽略大小写', 'Ignore Case') }}
+              </label>
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-tm-regex-add"
+                @click="addRegexAutoResolveRule"
+              >
+                {{ tr('添加', 'Add') }}
+              </button>
+            </div>
+            <div v-if="newRegexRuleError" class="tm-regex-error" data-testid="tm-regex-error">
+              {{ newRegexRuleError }}
+            </div>
+          </div>
+
+          <div v-if="regexAutoResolveRules.length === 0" class="tm-regex-empty">
+            {{ tr('尚未配置正则自动消解规则', 'No regex auto-resolve rules configured yet') }}
+          </div>
+          <ul v-else class="tm-regex-list" role="list">
+            <li
+              v-for="rule in regexAutoResolveRules"
+              :key="rule.id"
+              class="tm-regex-item"
+              data-testid="tm-regex-rule-item"
+            >
+              <input
+                type="checkbox"
+                :checked="rule.enabled"
+                :data-testid="`chk-tm-regex-toggle-${rule.id}`"
+                :aria-label="tr('启用规则', 'Enable rule')"
+                @change="toggleRegexAutoResolveRule(rule.id)"
+              />
+              <code class="tm-regex-pat mono" :class="{ disabled: !rule.enabled }" :title="rule.pattern">
+                {{ rule.pattern }}
+              </code>
+              <span class="stat-pill blue">{{ regexPreferLabel(rule.prefer) }}</span>
+              <span v-if="rule.caseInsensitive" class="tm-regex-ci-tag mono" :title="tr('忽略大小写', 'Case-insensitive')">i</span>
+              <button
+                type="button"
+                class="btn ghost xs"
+                :data-testid="`btn-tm-regex-del-${rule.id}`"
+                :aria-label="t('trRemove')"
+                @click="deleteRegexAutoResolveRule(rule.id)"
+              >
+                ×
+              </button>
+            </li>
+          </ul>
+          <div v-if="regexAutoResolveRules.length > 0" class="tm-regex-foot">
+            <button
+              type="button"
+              class="btn xs ghost"
+              data-testid="btn-tm-regex-clear"
+              @click="clearRegexAutoResolveRules"
+            >
+              {{ tr('清空规则', 'Clear Rules') }}
+            </button>
+          </div>
+        </div>
+      </div>
       <button
         type="button"
         class="btn sm"
@@ -2580,7 +2860,23 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          v-for="hunk in result.hunks"
+          v-if="onlyConflicts && visibleMergeHunks.length === 0"
+          class="tm-only-conflicts-empty"
+          data-testid="tm-only-conflicts-empty"
+        >
+          <span>{{ tr('✓ 当前没有未解决的冲突块', '✓ No unresolved conflicts remaining') }}</span>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-tm-show-all-hunks"
+            @click="onlyConflicts = false"
+          >
+            {{ tr('显示全部区块', 'Show All Hunks') }}
+          </button>
+        </div>
+
+        <div
+          v-for="hunk in visibleMergeHunks"
           :key="hunk.id"
           :data-merge-hunk="hunk.id"
           class="merge-hunk-block"
@@ -2589,6 +2885,7 @@ onBeforeUnmount(() => {
             {
               resolved: hunk.kind === 'conflict' && hunk.resolution !== 'unresolved',
               'is-word-merged': Boolean(hunk.wordAutoMerged),
+              'is-regex-resolved': Boolean(hunk.regexAutoResolved),
               'merge-hunk-active': activeConflictHunkId === hunk.id,
               'merge-hunk-match': !customOutputMode && mergeSearchHunkSet.has(hunk.id),
               'merge-hunk-match-active': activeSearchHunkId === hunk.id,
@@ -2616,6 +2913,13 @@ onBeforeUnmount(() => {
                 data-testid="badge-tm-word-merged"
               >
                 {{ tr('词级合并', 'Word-Merged') }}
+              </span>
+              <span
+                v-if="hunk.regexAutoResolved"
+                class="tm-regex-resolved-pill"
+                data-testid="badge-tm-regex-resolved"
+              >
+                {{ tr('正则消解', 'Regex-Resolved') }}
               </span>
             </span>
             <div class="mh-actions">
@@ -3053,6 +3357,123 @@ onBeforeUnmount(() => {
 }
 .merge-hunk-block.is-word-merged .mh-bar {
   background: rgba(13, 148, 136, 0.1);
+}
+.tm-regex-resolved-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  margin-inline-start: 6px;
+  border-radius: 10px;
+  background: var(--diff-purple-bg);
+  border: 1px solid color-mix(in srgb, var(--diff-purple) 50%, transparent);
+  color: var(--diff-purple);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.merge-hunk-block.is-regex-resolved .mh-bar {
+  background: color-mix(in srgb, var(--diff-purple-bg) 75%, transparent);
+}
+.tm-only-conflicts-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 16px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.tm-regex-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  inset-inline-start: 0;
+  z-index: 82;
+  width: min(370px, calc(100vw - 24px));
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow-modal);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text-primary);
+}
+:global(:root[data-theme='dark']) .tm-regex-popover {
+  background: var(--bg-elevated);
+}
+.tm-regex-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tm-regex-form-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tm-regex-form-row .select {
+  flex: 1;
+  min-width: 108px;
+}
+.tm-regex-error {
+  font-size: 11.5px;
+  color: var(--diff-red);
+}
+.tm-regex-empty {
+  font-size: 11.8px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 6px 0;
+}
+.tm-regex-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.tm-regex-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+.tm-regex-pat {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tm-regex-pat.disabled {
+  opacity: 0.5;
+  text-decoration: line-through;
+}
+.tm-regex-ci-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+.tm-regex-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
 }
 .tm-large-window-bar {
   display: flex;

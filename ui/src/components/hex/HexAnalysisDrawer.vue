@@ -6,7 +6,9 @@ import {
   computeHexChecksums,
   computeHexEntropyProfile,
   disassembleHexSlice,
+  exportHexSliceAsCodeSync,
   extractAndCompareHexStrings,
+  inspectHexExtendedTypesSync,
   parseBinaryCustomTemplate,
   readHexPage,
   writeClipboardText,
@@ -17,14 +19,22 @@ import type {
   DisasmArch,
   DisasmInstruction,
   HexChecksumReport,
+  HexCodeSnippetFormat,
   HexEntropyBin,
   HexEntropyProfile,
+  HexExtendedInspector,
   HexExtractedString,
   HexStringsCompareResult,
 } from '../../api/types';
 import { formatBytes } from '../../utils/format';
 
-type AnalysisTab = 'checksums' | 'entropy' | 'strings' | 'customTemplate' | 'disasm';
+type AnalysisTab =
+  | 'checksums'
+  | 'entropy'
+  | 'strings'
+  | 'customTemplate'
+  | 'disasm'
+  | 'extInspector';
 type ChecksumScope = 'full' | 'selection';
 type StringStatusFilter = 'all' | 'diffs' | 'leftOnly' | 'rightOnly';
 
@@ -59,11 +69,16 @@ const props = defineProps<{
   selectionSide: 'left' | 'right';
   selectionLeftOffset?: number | null;
   selectionRightOffset?: number | null;
+  activeBytes?: number[];
+  selectionBytes?: number[];
+  littleEndian?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'jump-offset', offset: number, side?: 'left' | 'right', length?: number): void;
+  (e: 'patch-byte', side: 'left' | 'right', offset: number, value: number): void;
+  (e: 'update:little-endian', value: boolean): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
 }>();
 
@@ -73,10 +88,13 @@ const tabEntropyId = `${uid}-tab-entropy`;
 const tabStringsId = `${uid}-tab-strings`;
 const tabCustomTemplateId = `${uid}-tab-custom-template`;
 const tabDisasmId = `${uid}-tab-disasm`;
+const tabExtInspectorId = `${uid}-tab-ext-inspector`;
 const minLenInputId = `${uid}-min-len`;
 const utf16CheckId = `${uid}-utf16`;
 const stringSearchId = `${uid}-str-search`;
 const disasmArchSelectId = `${uid}-disasm-arch`;
+const codeFmtSelectId = `${uid}-code-fmt`;
+const codeVarInputId = `${uid}-code-var`;
 
 const activeTab = ref<AnalysisTab>('checksums');
 const expanded = ref(false);
@@ -87,6 +105,7 @@ const TAB_ORDER: readonly AnalysisTab[] = [
   'strings',
   'customTemplate',
   'disasm',
+  'extInspector',
 ];
 
 function tabElementId(tab: AnalysisTab): string {
@@ -101,6 +120,8 @@ function tabElementId(tab: AnalysisTab): string {
       return tabCustomTemplateId;
     case 'disasm':
       return tabDisasmId;
+    case 'extInspector':
+      return tabExtInspectorId;
   }
 }
 
@@ -581,6 +602,175 @@ async function copyDisasmListing() {
 }
 
 // ---------------------------------------------------------------------------
+// Tab 6: Extended Data Inspector (Bit-Flip + Multi-Type) & Code Snippet Export
+// ---------------------------------------------------------------------------
+const extLittleEndian = ref<boolean>(props.littleEndian ?? true);
+const fallbackExtBytes = shallowRef<number[]>([]);
+const fallbackSelBytes = shallowRef<number[]>([]);
+const extLoadingFallback = ref(false);
+let extFallbackSeq = 0;
+
+watch(
+  () => props.littleEndian,
+  (val) => {
+    if (typeof val === 'boolean') extLittleEndian.value = val;
+  },
+);
+
+function toggleExtEndian() {
+  extLittleEndian.value = !extLittleEndian.value;
+  emit('update:little-endian', extLittleEndian.value);
+}
+
+const activeExtFileOffset = computed(() =>
+  props.selectionSide === 'right'
+    ? effectiveRightSelOffset.value
+    : effectiveLeftSelOffset.value,
+);
+
+async function loadFallbackExtBytes() {
+  if (props.activeBytes !== undefined) return;
+  const sidePath =
+    props.selectionSide === 'right' ? props.rightPath.trim() : props.leftPath.trim();
+  if (!sidePath) {
+    fallbackExtBytes.value = [];
+    fallbackSelBytes.value = [];
+    return;
+  }
+  const seq = ++extFallbackSeq;
+  extLoadingFallback.value = true;
+  try {
+    const startOff = activeExtFileOffset.value;
+    const reqLen = Math.max(16, Math.min(effectiveSelLen.value, 4096));
+    const res = await readHexPage(sidePath, sidePath, startOff, reqLen);
+    if (seq !== extFallbackSeq) return;
+    fallbackExtBytes.value = res.leftBytes.slice(0, 16);
+    fallbackSelBytes.value = res.leftBytes.slice(0, Math.min(effectiveSelLen.value, res.leftBytes.length));
+  } catch {
+    if (seq !== extFallbackSeq) return;
+    fallbackExtBytes.value = [];
+    fallbackSelBytes.value = [];
+  } finally {
+    if (seq === extFallbackSeq) extLoadingFallback.value = false;
+  }
+}
+
+const effectiveExtBytes = computed<number[]>(() =>
+  props.activeBytes !== undefined ? props.activeBytes : fallbackExtBytes.value,
+);
+
+const effectiveSnippetBytes = computed<number[]>(() => {
+  if (props.selectionBytes !== undefined) {
+    return props.selectionBytes;
+  }
+  if (fallbackSelBytes.value.length > 0) return fallbackSelBytes.value;
+  return effectiveExtBytes.value;
+});
+
+const extInspector = computed<HexExtendedInspector>(() =>
+  inspectHexExtendedTypesSync(effectiveExtBytes.value, extLittleEndian.value),
+);
+
+const activeLeadByte = computed<number | null>(() =>
+  effectiveExtBytes.value.length > 0 ? effectiveExtBytes.value[0] & 0xff : null,
+);
+
+const activeLeadByteHex = computed(() =>
+  activeLeadByte.value != null
+    ? `0x${activeLeadByte.value.toString(16).toUpperCase().padStart(2, '0')}`
+    : '—',
+);
+
+const activeLeadByteBin = computed(() =>
+  activeLeadByte.value != null
+    ? `0b${activeLeadByte.value.toString(2).padStart(8, '0')}`
+    : '—',
+);
+
+function formatFloat16Display(val: number | null): string {
+  if (val === null) return '—';
+  if (Number.isNaN(val)) return 'NaN';
+  if (!Number.isFinite(val)) return val < 0 ? '-Infinity' : '+Infinity';
+  if (Object.is(val, -0)) return '-0';
+  return Number(val.toPrecision(6)).toString();
+}
+
+function flipLeadByteBit(bitIdxFromMsb: number) {
+  const cur = activeLeadByte.value;
+  if (cur === null) return;
+  const bitPos = 7 - bitIdxFromMsb;
+  const nextByte = (cur ^ (1 << bitPos)) & 0xff;
+  if (props.activeBytes === undefined && fallbackExtBytes.value.length > 0) {
+    const nextExt = [...fallbackExtBytes.value];
+    nextExt[0] = nextByte;
+    fallbackExtBytes.value = nextExt;
+    if (fallbackSelBytes.value.length > 0) {
+      const nextSel = [...fallbackSelBytes.value];
+      nextSel[0] = nextByte;
+      fallbackSelBytes.value = nextSel;
+    }
+  }
+  emit('patch-byte', props.selectionSide, activeExtFileOffset.value, nextByte);
+}
+
+const codeSnippetFormat = ref<HexCodeSnippetFormat>('c_array');
+const codeSnippetVarName = ref('data');
+const expandSingleByteWindow = ref(false);
+
+const snippetExportTargetBytes = computed<number[]>(() => {
+  if (
+    expandSingleByteWindow.value &&
+    effectiveSnippetBytes.value.length <= 1 &&
+    effectiveExtBytes.value.length > 1
+  ) {
+    return effectiveExtBytes.value;
+  }
+  return effectiveSnippetBytes.value;
+});
+
+const codeSnippetPreview = computed<string>(() => {
+  const bytes = snippetExportTargetBytes.value;
+  if (bytes.length === 0) return '';
+  try {
+    const varName = String(codeSnippetVarName.value ?? '').trim() || 'data';
+    return exportHexSliceAsCodeSync(bytes, codeSnippetFormat.value, varName);
+  } catch (err) {
+    return String(err);
+  }
+});
+
+interface ExtInspectorFieldItem {
+  key: string;
+  label: string;
+  value: string | null;
+  swatchColor?: string | null;
+  hasAlphaSwatch?: boolean;
+}
+
+const extInspectorFields = computed<ExtInspectorFieldItem[]>(() => {
+  const d = extInspector.value;
+  return [
+    { key: 'float16', label: 'Float16 (f16)', value: d.float16 !== null ? formatFloat16Display(d.float16) : null },
+    { key: 'unix32', label: 'Unix Timestamp (32-bit UTC)', value: d.unixTs32Utc },
+    { key: 'unix64', label: 'Unix Timestamp (64-bit UTC)', value: d.unixTs64Utc },
+    { key: 'filetime', label: 'Windows FILETIME (UTC)', value: d.winFiletimeUtc },
+    { key: 'rgb565', label: 'RGB565', value: d.rgb565Hex, swatchColor: d.rgb565Hex },
+    {
+      key: 'rgba8888',
+      label: 'RGBA8888',
+      value: d.rgba8888Hex,
+      swatchColor: d.rgba8888Hex,
+      hasAlphaSwatch: true,
+    },
+    { key: 'ipv4', label: 'IPv4', value: d.ipv4 },
+    { key: 'ipv6', label: 'IPv6', value: d.ipv6 },
+    { key: 'guid', label: 'GUID / UUID', value: d.guidUuid },
+    { key: 'uleb128', label: 'ULEB128', value: d.uleb128 },
+    { key: 'sleb128', label: 'SLEB128', value: d.sleb128 },
+  ];
+});
+
+// ---------------------------------------------------------------------------
 // Lifecycle & Reactive Refresh
 // ---------------------------------------------------------------------------
 function ensureCurrentTabLoaded() {
@@ -594,6 +784,8 @@ function ensureCurrentTabLoaded() {
     void runCustomTemplateParse();
   } else if (activeTab.value === 'disasm' && disasmInstructions.value.length === 0 && !disasmLoading.value) {
     void runDisassembly();
+  } else if (activeTab.value === 'extInspector' && props.activeBytes === undefined && fallbackExtBytes.value.length === 0 && !extLoadingFallback.value) {
+    void loadFallbackExtBytes();
   }
 }
 
@@ -612,6 +804,8 @@ watch(
     templateError.value = null;
     disasmInstructions.value = [];
     disasmError.value = null;
+    fallbackExtBytes.value = [];
+    fallbackSelBytes.value = [];
     hoveredBin.value = null;
     ensureCurrentTabLoaded();
   },
@@ -624,6 +818,7 @@ watch(
     props.selectionLength,
     props.selectionLeftOffset,
     props.selectionRightOffset,
+    props.selectionSide,
   ],
   () => {
     if (activeTab.value === 'checksums' && checksumScope.value === 'selection') {
@@ -638,6 +833,8 @@ watch(
         disasmDebounce = null;
         void runDisassembly();
       }, 220);
+    } else if (activeTab.value === 'extInspector' && props.activeBytes === undefined) {
+      void loadFallbackExtBytes();
     }
   },
 );
@@ -666,7 +863,8 @@ function refreshActiveTab() {
   else if (activeTab.value === 'entropy') void runEntropy();
   else if (activeTab.value === 'strings') void runStrings();
   else if (activeTab.value === 'customTemplate') void runCustomTemplateParse();
-  else void runDisassembly();
+  else if (activeTab.value === 'disasm') void runDisassembly();
+  else if (props.activeBytes === undefined) void loadFallbackExtBytes();
 }
 
 onBeforeUnmount(() => {
@@ -758,6 +956,18 @@ onBeforeUnmount(() => {
         >
           {{ tr('反汇编视图', 'Disassembly') }}
           <span v-if="disasmInstructions.length" class="had-tab-count">{{ disasmInstructions.length }}</span>
+        </button>
+        <button
+          :id="tabExtInspectorId"
+          type="button"
+          role="tab"
+          class="had-tab"
+          data-testid="tab-hex-ext-inspector"
+          :aria-selected="activeTab === 'extInspector'"
+          :tabindex="activeTab === 'extInspector' ? 0 : -1"
+          @click="activeTab = 'extInspector'"
+        >
+          {{ tr('高级检视与代码导出', 'Inspector & Export') }}
         </button>
       </div>
 
@@ -1457,6 +1667,169 @@ onBeforeUnmount(() => {
         </table>
       </div>
     </div>
+
+    <!-- Panel 6: Extended Data Inspector & Export Code Snippet -->
+    <div
+      v-show="activeTab === 'extInspector'"
+      role="tabpanel"
+      class="had-panel"
+      :aria-labelledby="tabExtInspectorId"
+      data-testid="had-panel-ext-inspector"
+    >
+      <div class="had-subbar">
+        <span class="stat-pill blue mono">
+          {{ selectionSide === 'right' ? 'R' : 'L' }}:{{ fmtHexOff(activeExtFileOffset) }}
+          · {{ extInspector.byteCount }} B
+        </span>
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-hex-ext-endian"
+          :title="tr('切换大端/小端字节序解析', 'Toggle Little-Endian / Big-Endian decoding')"
+          @click="toggleExtEndian"
+        >
+          {{ extLittleEndian ? tr('小端 (LE)', 'Little-Endian (LE)') : tr('大端 (BE)', 'Big-Endian (BE)') }}
+        </button>
+        <span v-if="activeLeadByte !== null" class="stat-pill mono">
+          {{ activeLeadByteHex }} · {{ activeLeadByte }} · {{ activeLeadByteBin }}
+        </span>
+        <span class="had-hint-inline">
+          {{ tr('点击 b7..b0 位开关可实时翻转当前字节位并暂存修改', 'Click b7..b0 bit switches to toggle bits on the active byte live') }}
+        </span>
+      </div>
+
+      <div v-if="extLoadingFallback && effectiveExtBytes.length === 0" class="had-empty">
+        {{ tr('正在读取当前偏移字节…', 'Reading bytes at active offset…') }}
+      </div>
+      <div v-else-if="effectiveExtBytes.length === 0" class="had-empty">
+        {{ tr('当前偏移没有可检视的字节数据', 'No bytes available at the active offset') }}
+      </div>
+      <div v-else class="had-ext-split">
+        <!-- Left: 8-bit Bitfield Flip + Extended Types -->
+        <div class="had-ext-left">
+          <div class="had-bitfield-box" data-testid="hex-ext-bitfield">
+            <div class="had-bitfield-head">
+              <strong>{{ tr('8-Bit 位翻转开关', '8-Bit Toggle Switches') }}</strong>
+              <span class="mono had-muted">{{ activeLeadByteHex }} ({{ activeLeadByteBin }})</span>
+            </div>
+            <div class="had-bitfield-grid">
+              <button
+                v-for="(bitVal, idx) in extInspector.bitfield"
+                :key="idx"
+                type="button"
+                role="switch"
+                class="had-bit-btn mono"
+                :class="{ on: bitVal }"
+                :aria-checked="bitVal"
+                :aria-label="`b${7 - idx}`"
+                :data-testid="`btn-hex-bit-${7 - idx}`"
+                :title="`${tr('点击翻转位', 'Click to flip bit')} b${7 - idx}`"
+                @click="flipLeadByteBit(idx)"
+              >
+                <span class="had-bit-lbl">b{{ 7 - idx }}</span>
+                <span class="had-bit-val">{{ bitVal ? '1' : '0' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="had-ext-grid" data-testid="hex-ext-types-grid">
+            <div
+              v-for="field in extInspectorFields"
+              :key="field.key"
+              class="had-ext-row"
+              :data-testid="`hex-ext-field-${field.key}`"
+            >
+              <span class="had-ext-key">{{ field.label }}</span>
+              <div class="had-ext-val-wrap">
+                <span
+                  v-if="field.swatchColor"
+                  class="had-color-swatch"
+                  :class="{ alpha: field.hasAlphaSwatch }"
+                  :title="field.swatchColor"
+                >
+                  <span
+                    class="had-color-swatch-fill"
+                    :style="{ backgroundColor: field.swatchColor }"
+                  />
+                </span>
+                <span class="had-ext-val mono" :class="{ muted: !field.value }" :title="field.value ?? ''">
+                  {{ field.value ?? '—' }}
+                </span>
+                <button
+                  v-if="field.value"
+                  type="button"
+                  class="btn xs ghost had-copy-btn"
+                  :aria-label="`${tr('复制', 'Copy')} ${field.label}`"
+                  :title="tr('复制解析值', 'Copy decoded value')"
+                  @click="copyHashOrText(field.label, field.value)"
+                >
+                  <Icon name="copy" :size="11" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Export Selection as Code Snippet -->
+        <div class="had-ext-right">
+          <div class="had-code-bar">
+            <label :for="codeFmtSelectId" class="had-ctrl-lbl">
+              {{ tr('导出代码格式', 'Export Format') }}
+            </label>
+            <select
+              :id="codeFmtSelectId"
+              v-model="codeSnippetFormat"
+              class="select had-arch-select"
+              data-testid="select-hex-code-format"
+            >
+              <option value="c_array">{{ tr('C 数组', 'C Array') }}</option>
+              <option value="rust_slice">{{ tr('字节切片 (u8)', 'Byte Slice (u8)') }}</option>
+              <option value="python_bytes">{{ tr('Python 字节串', 'Python Bytes') }}</option>
+              <option value="base64">Base64</option>
+              <option value="hexdump">{{ tr('十六进制转储', 'Hex Dump') }}</option>
+            </select>
+
+            <label :for="codeVarInputId" class="had-ctrl-lbl">
+              {{ tr('变量名', 'Var') }}
+            </label>
+            <input
+              :id="codeVarInputId"
+              v-model="codeSnippetVarName"
+              class="input mono had-var-input"
+              data-testid="input-hex-code-varname"
+              placeholder="data"
+              :disabled="codeSnippetFormat === 'base64' || codeSnippetFormat === 'hexdump'"
+            />
+
+            <label
+              v-if="effectiveSnippetBytes.length <= 1 && effectiveExtBytes.length > 1"
+              class="had-check-lbl"
+            >
+              <input v-model="expandSingleByteWindow" type="checkbox" />
+              <span>{{ tr('16B 窗口', '16B Window') }}</span>
+            </label>
+
+            <span class="stat-pill mono">{{ snippetExportTargetBytes.length }} B</span>
+
+            <button
+              type="button"
+              class="btn xs primary"
+              style="margin-inline-start: auto"
+              data-testid="btn-hex-copy-code-snippet"
+              :disabled="!codeSnippetPreview"
+              @click="copyHashOrText(tr('选区代码片段', 'Code Snippet'), codeSnippetPreview)"
+            >
+              <Icon name="copy" :size="11" />
+              {{ tr('一键复制', 'Copy') }}
+            </button>
+          </div>
+          <pre
+            class="had-code-preview mono"
+            data-testid="hex-code-snippet-preview"
+          >{{ codeSnippetPreview }}</pre>
+        </div>
+      </div>
+    </div>
   </section>
 </template>
 
@@ -2043,6 +2416,180 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Tab 6: Extended Data Inspector & Export Code Snippet */
+.had-ext-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(290px, 50%) minmax(260px, 1fr);
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.had-ext-left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 10px;
+  border-inline-end: 1px solid var(--border);
+}
+.had-bitfield-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+.had-bitfield-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.4px;
+}
+.had-bitfield-grid {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 4px;
+}
+.had-bit-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 4px 2px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.had-bit-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.had-bit-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.had-bit-lbl {
+  font-size: 9.5px;
+  opacity: 0.78;
+}
+.had-bit-val {
+  font-size: 12px;
+  line-height: 1.1;
+}
+.had-ext-grid {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+.had-ext-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.4px;
+}
+.had-ext-row:last-child {
+  border-bottom: none;
+}
+.had-ext-key {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.had-ext-val-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 68%;
+}
+.had-ext-val {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.had-ext-val.muted {
+  color: var(--text-muted);
+}
+.had-color-swatch {
+  position: relative;
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.had-color-swatch.alpha {
+  background-image:
+    linear-gradient(45deg, #888 25%, transparent 25%),
+    linear-gradient(-45deg, #888 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #888 75%),
+    linear-gradient(-45deg, transparent 75%, #888 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+.had-color-swatch-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.had-ext-right {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.had-code-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.had-var-input {
+  width: 96px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11.4px;
+}
+.had-code-preview {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 11.4px;
+  line-height: 1.5;
+  white-space: pre;
+  user-select: text;
 }
 .mono {
   font-family: var(--font-mono);

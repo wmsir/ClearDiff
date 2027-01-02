@@ -1,7 +1,7 @@
 cask "cleardiff" do
   arch arm: "arm64", intel: "x64"
 
-  version "1.12.0"
+  version "1.13.0"
   # Replace sha256 values with the published digests from:
   # https://fwpt.cn/downloads/cleardiff/SHA256SUMS.txt
   sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",
@@ -10,7 +10,7 @@ cask "cleardiff" do
   url "https://fwpt.cn/downloads/cleardiff/ClearDiff-#{version}-macos-#{arch}.dmg"
   name "ClearDiff"
   name "明镜比对"
-  desc "Offline file, folder, table, SQLite, hex, picture, registry, and Git compare & merge suite"
+  desc "Offline file, folder, table, database, hex, picture, video, registry, and Git compare & merge suite"
   homepage "https://fwpt.cn/cleardiff.html"
 
   livecheck do

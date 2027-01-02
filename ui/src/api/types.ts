@@ -799,6 +799,7 @@ export interface MergeHunk {
   rightLines: string[];
   mergedLines: string[];
   wordAutoMerged?: boolean;
+  regexAutoResolved?: boolean;
 }
 
 export interface ThreeWayAlignmentAnchor {
@@ -812,6 +813,7 @@ export interface MergeOptions {
   ignoreWhitespace: boolean;
   manualAnchors?: ThreeWayAlignmentAnchor[];
   autoResolveWordLevel?: boolean;
+  regexAutoResolveRules?: MergeRegexRule[];
 }
 
 export type ThreeWayMergeOptions = MergeOptions;
@@ -962,6 +964,7 @@ export interface FolderCompareOptions {
   ignoreDstOneHour?: boolean;
   timezoneOffsetHours?: number;
   compareWinAttributes?: boolean;
+  respectGitignore?: boolean;
 }
 
 export interface CopyToFolderReport {
@@ -1318,6 +1321,7 @@ export interface SyncOptions {
   maxParallelJobs?: number | null;
   syncWinAttributes?: boolean;
   useStatefulTwoWayDb?: boolean;
+  conflictPolicy?: SyncConflictPolicy;
 }
 
 export interface SyncExecutionReport {
@@ -1328,6 +1332,7 @@ export interface SyncExecutionReport {
   backedUpCount?: number;
   verifiedFiles?: number;
   verificationFailures?: number;
+  conflictCopiesCreated?: number;
   errors: string[];
 }
 
@@ -2692,6 +2697,252 @@ export interface SvnBlameLine {
   revision: number;
   author: string;
   text: string;
+}
+
+// ============================================================================
+// ClearDiff v1.13.0 DTOs
+// ============================================================================
+
+export type LiveDbKind = 'postgres' | 'mysql';
+
+export interface LiveDbConfig {
+  kind: LiveDbKind;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password?: string;
+  schema?: string | null;
+  timeoutSecs?: number | null;
+  maxRows?: number | null;
+}
+
+export interface LiveDbColumnInfo {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultValue: string | null;
+  isPrimaryKey: boolean;
+  ordinalPosition: number;
+}
+
+export interface LiveDbTableInfo {
+  schema: string;
+  name: string;
+  rowEstimate: number;
+  columns: LiveDbColumnInfo[];
+}
+
+export interface LiveDbConnectionStatus {
+  connected: boolean;
+  kind: LiveDbKind;
+  serverVersion: string;
+  database: string;
+  schema: string;
+  latencyMs: number;
+  tableCount: number;
+}
+
+export type LiveDbSchemaDiffKind = 'equal' | 'modified' | 'leftOnly' | 'rightOnly';
+
+export interface LiveDbSchemaDiffItem {
+  schema: string;
+  name: string;
+  status: LiveDbSchemaDiffKind;
+  leftDdl: string | null;
+  rightDdl: string | null;
+  addedColumns: string[];
+  removedColumns: string[];
+  modifiedColumns: string[];
+}
+
+export interface LiveDbSchemaDiffResult {
+  leftLabel: string;
+  rightLabel: string;
+  leftKind: LiveDbKind;
+  rightKind: LiveDbKind;
+  equalCount: number;
+  modifiedCount: number;
+  leftOnlyCount: number;
+  rightOnlyCount: number;
+  items: LiveDbSchemaDiffItem[];
+  migrationSqlLr: string;
+  migrationSqlRl: string;
+}
+
+export interface DocumentHeading {
+  level: number;
+  text: string;
+}
+
+export interface DocumentStructureInfo {
+  path: string;
+  format: string;
+  wordCount: number;
+  charCount: number;
+  lineCount: number;
+  paragraphCount: number;
+  pageCount: number;
+  tableCount: number;
+  imageCount: number;
+  commentCount: number;
+  author: string | null;
+  title: string | null;
+  headings: DocumentHeading[];
+  hyperlinks: string[];
+  imageHashes: string[];
+}
+
+export interface DocumentMetricDiff {
+  key: string;
+  leftValue: string;
+  rightValue: string;
+  changed: boolean;
+}
+
+export interface DocumentStructureCompare {
+  left: DocumentStructureInfo;
+  right: DocumentStructureInfo;
+  metrics: DocumentMetricDiff[];
+  addedHeadings: DocumentHeading[];
+  removedHeadings: DocumentHeading[];
+  addedLinks: string[];
+  removedLinks: string[];
+  addedImages: string[];
+  removedImages: string[];
+}
+
+export type CrossFormatChangeKind = 'equal' | 'added' | 'removed' | 'modified' | 'typeChanged';
+
+export interface CrossFormatDiffEntry {
+  path: string;
+  kind: CrossFormatChangeKind;
+  leftValue: string | null;
+  rightValue: string | null;
+  leftType: string | null;
+  rightType: string | null;
+}
+
+export interface CrossFormatCompareResult {
+  leftFormat: string;
+  rightFormat: string;
+  canonicalLeft: string;
+  canonicalRight: string;
+  equalCount: number;
+  addedCount: number;
+  removedCount: number;
+  modifiedCount: number;
+  typeChangedCount: number;
+  entries: CrossFormatDiffEntry[];
+  textDiff: TextDiffResult;
+}
+
+export interface MergeRegexRule {
+  pattern: string;
+  prefer: 'left' | 'right' | 'base';
+  caseInsensitive?: boolean;
+}
+
+export interface RegexReplaceResult {
+  text: string;
+  replacementCount: number;
+  previewSamples: [number, string, string][];
+}
+
+export type SyncConflictPolicy = 'skip' | 'keepNewer' | 'keepLarger' | 'renameBoth';
+
+export type ImageGalleryItemStatus =
+  | 'identical'
+  | 'different'
+  | 'leftOnly'
+  | 'rightOnly'
+  | 'error';
+
+export interface ImageGalleryItem {
+  relPath: string;
+  leftPath?: string | null;
+  rightPath?: string | null;
+  status: ImageGalleryItemStatus;
+  leftWidth?: number | null;
+  leftHeight?: number | null;
+  rightWidth?: number | null;
+  rightHeight?: number | null;
+  mismatchPercent: number;
+  ssim?: number | null;
+  psnrDb?: number | null;
+  leftThumbUrl?: string | null;
+  rightThumbUrl?: string | null;
+  diffThumbUrl?: string | null;
+  error?: string | null;
+}
+
+export interface ImageGalleryReport {
+  leftDir: string;
+  rightDir: string;
+  totalItems: number;
+  identicalCount: number;
+  differentCount: number;
+  leftOnlyCount: number;
+  rightOnlyCount: number;
+  errorCount: number;
+  truncated: boolean;
+  avgSsim?: number | null;
+  items: ImageGalleryItem[];
+}
+
+export interface HexWildcardMatch {
+  offset: number;
+  matchedHex: string;
+  previewAscii: string;
+}
+
+export interface HexPatternSearchResult {
+  totalMatches: number;
+  truncated: boolean;
+  scannedBytes: number;
+  matches: HexWildcardMatch[];
+}
+
+export interface HexExtendedInspector {
+  byteCount: number;
+  bitfield: [boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean];
+  float16: number | null;
+  unixTs32Utc: string | null;
+  unixTs64Utc: string | null;
+  winFiletimeUtc: string | null;
+  rgb565Hex: string | null;
+  rgba8888Hex: string | null;
+  ipv4: string | null;
+  ipv6: string | null;
+  guidUuid: string | null;
+  uleb128: string | null;
+  sleb128: string | null;
+}
+
+export type HexCodeSnippetFormat =
+  | 'c_array'
+  | 'rust_slice'
+  | 'python_bytes'
+  | 'base64'
+  | 'hexdump';
+
+export interface GitBisectStatus {
+  active: boolean;
+  currentHash: string | null;
+  currentSubject: string | null;
+  badRef: string | null;
+  goodRefs: string[];
+  remainingSteps: number | null;
+  culpritHash: string | null;
+  logSummary: string;
+}
+
+export interface GitTagInfo {
+  name: string;
+  hash: string;
+  isAnnotated: boolean;
+  date: string;
+  message: string;
 }
 
 export type {

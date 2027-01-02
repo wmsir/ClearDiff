@@ -16,6 +16,7 @@ const props = defineProps<{
   ignoreFolderStructure: boolean;
   compareExtendedAttrs: boolean;
   compareWinAttributes: boolean;
+  respectGitignore?: boolean;
   ignoreDstOneHour: boolean;
   timezoneOffsetHours: number;
   archiveCompareMode: ArchiveCompareMode;
@@ -34,6 +35,7 @@ const emit = defineEmits<{
   (e: 'update:ignoreFolderStructure', value: boolean): void;
   (e: 'update:compareExtendedAttrs', value: boolean): void;
   (e: 'update:compareWinAttributes', value: boolean): void;
+  (e: 'update:respectGitignore', value: boolean): void;
   (e: 'update:ignoreDstOneHour', value: boolean): void;
   (e: 'update:timezoneOffsetHours', value: number): void;
   (e: 'update:archiveCompareMode', value: ArchiveCompareMode): void;
@@ -81,6 +83,11 @@ function onToggleCompareExtendedAttrs(ev: Event) {
 
 function onToggleCompareWinAttributes(ev: Event) {
   emit('update:compareWinAttributes', (ev.target as HTMLInputElement).checked);
+  emit('rule-changed');
+}
+
+function onToggleRespectGitignore(ev: Event) {
+  emit('update:respectGitignore', (ev.target as HTMLInputElement).checked);
   emit('rule-changed');
 }
 
@@ -213,6 +220,23 @@ function submitAlignmentOverride() {
           @change="onToggleCompareWinAttributes"
         />
         {{ tr('比对文件属性 (只读/隐藏/系统/归档)', 'Compare File Attributes (RHSA)') }}
+      </label>
+      <label
+        class="fc-rules-check"
+        :title="
+          tr(
+            '自动读取目录中的 .gitignore 文件并排除被忽略的路径',
+            'Automatically honor .gitignore rules when scanning folders',
+          )
+        "
+      >
+        <input
+          :checked="Boolean(props.respectGitignore)"
+          type="checkbox"
+          data-testid="chk-fc-respect-gitignore"
+          @change="onToggleRespectGitignore"
+        />
+        {{ tr('遵循 .gitignore 规则', 'Respect .gitignore') }}
       </label>
       <div class="fc-rules-row">
         <span class="fc-rules-label">{{ tr('压缩包比对模式', 'Archive Compare Mode') }}</span>

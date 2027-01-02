@@ -2,6 +2,7 @@ pub mod archive;
 pub mod archive_write;
 pub mod checksum_manifest;
 pub mod compare;
+pub mod gitignore;
 pub mod insights;
 pub mod merge;
 pub mod mtp;
@@ -18,10 +19,10 @@ pub use archive::{
     MAX_ARCHIVE_ENTRY_BYTES, MAX_NESTED_ARCHIVE_DEPTH, MAX_NESTED_ARCHIVE_TOTAL_BYTES,
 };
 pub use archive_write::{
-    apply_archive_batch_ops_any, apply_sevenz_batch_ops, apply_tar_batch_ops, apply_zip_batch_ops,
-    apply_zip_batch_ops_with_password, apply_zip_mutations, copy_file_into_zip, delete_zip_entry,
-    rename_zip_entry, validate_zip_inner_path, write_zip_entry, ArchiveMutation,
-    ArchiveWriteSummary, ZipBatchOp, ZipMutationReport,
+    apply_archive_batch_ops_any, apply_gzip_batch_ops, apply_sevenz_batch_ops, apply_tar_batch_ops,
+    apply_zip_batch_ops, apply_zip_batch_ops_with_password, apply_zip_mutations,
+    copy_file_into_zip, delete_zip_entry, rename_zip_entry, validate_zip_inner_path,
+    write_zip_entry, ArchiveMutation, ArchiveWriteSummary, ZipBatchOp, ZipMutationReport,
 };
 pub use checksum_manifest::{
     generate_checksum_manifest, verify_checksum_manifest, ChecksumManifestEntry,
@@ -38,6 +39,7 @@ pub use compare::{
     SideFileMeta, WIN_ATTR_ARCHIVE, WIN_ATTR_HIDDEN, WIN_ATTR_READONLY, WIN_ATTR_RHSA_MASK,
     WIN_ATTR_SYSTEM,
 };
+pub use gitignore::GitIgnoreMatcher;
 pub use insights::{
     analyze_folder_insights, DuplicateFileEntry, DuplicateFileGroup, ExtensionSizeStat,
     FolderInsightsReport, LargestDirEntry, LargestFileEntry, DEFAULT_INSIGHTS_MAX_FILES,
@@ -56,7 +58,11 @@ pub use ops::{
     BatchRenameCase, BatchRenameItem, BatchRenameOptions, BatchRenameReport, CopyStructureReport,
     CopyToFolderReport,
 };
-pub use report::{export_linked_folder_html_report, LinkedHtmlReportResult};
+pub use report::{
+    export_folder_diff_json_summary, export_folder_diff_markdown,
+    export_linked_folder_html_report, FolderDiffJsonEntry, FolderDiffJsonSummary,
+    FolderDiffSummaryCounts, LinkedHtmlReportResult,
+};
 pub use snapshot::{
     compute_file_checksum, create_folder_snapshot, save_folder_snapshot, FileChecksumDto,
     FolderSnapshot, FolderSnapshotEntry, SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
@@ -64,8 +70,8 @@ pub use snapshot::{
 pub use sync::{
     execute_folder_sync, execute_folder_sync_with_config, execute_folder_sync_with_options,
     export_sync_plan_html, export_sync_plan_html_localized, plan_folder_sync,
-    plan_stateful_two_way_sync, SyncActionItem, SyncActionKind, SyncExecutionReport,
-    SyncExecutionResult, SyncOptions, SyncPlan, SyncPreset,
+    plan_stateful_two_way_sync, SyncActionItem, SyncActionKind, SyncConflictPolicy,
+    SyncExecutionReport, SyncExecutionResult, SyncOptions, SyncPlan, SyncPreset,
 };
 pub use sync_db::{
     build_sync_state_db_from_compare, default_sync_state_db_path, load_sync_state_db,

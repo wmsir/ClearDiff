@@ -22,6 +22,7 @@ import type {
   RealtimeSyncEventPayload,
   SessionKind,
   SyncActionItem,
+  SyncConflictPolicy,
   SyncExecutionReport,
   SyncOptions,
   SyncPlan,
@@ -39,6 +40,12 @@ const PRESET_VALUES: readonly SyncPreset[] = [
   'twoWayUpdate',
 ];
 const PARALLEL_VALUES = [1, 2, 4, 8] as const;
+const CONFLICT_POLICY_VALUES: readonly SyncConflictPolicy[] = [
+  'skip',
+  'keepNewer',
+  'keepLarger',
+  'renameBoth',
+];
 const ROW_HEIGHT = 31;
 const VIRTUAL_THRESHOLD = 250;
 const VIRTUAL_OVERSCAN = 14;
@@ -72,6 +79,7 @@ function readEnumOpt<T>(key: string, allowed: readonly T[], fallback: T): T {
 
 const maxMbpsInputId = useId();
 const parallelSelectId = useId();
+const conflictPolicySelectId = useId();
 
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
@@ -137,6 +145,9 @@ const maxParallelJobs = ref<number>(
 const parallelUserConfigured = ref(
   typeof props.defaultOptions?.['folderSync.maxParallelJobs'] === 'number',
 );
+const conflictPolicy = ref<SyncConflictPolicy>(
+  readEnumOpt('folderSync.conflictPolicy', CONFLICT_POLICY_VALUES, 'skip'),
+);
 const hasRemoteRoot = computed(
   () => leftInput.value.trim().startsWith('remote://') || rightInput.value.trim().startsWith('remote://'),
 );
@@ -200,6 +211,7 @@ function persistOptions() {
     'folderSync.syncWinAttributes': syncWinAttributes.value,
     'folderSync.maxMbps': String(maxMbps.value ?? '').trim(),
     'folderSync.maxParallelJobs': maxParallelJobs.value,
+    'folderSync.conflictPolicy': conflictPolicy.value,
   });
 }
 
@@ -230,6 +242,9 @@ const currentSyncOptions = computed<SyncOptions>(() => {
   }
   if (useStatefulTwoWayDb.value) {
     opts.useStatefulTwoWayDb = true;
+  }
+  if (conflictPolicy.value !== 'skip') {
+    opts.conflictPolicy = conflictPolicy.value;
   }
   return opts;
 });
@@ -449,7 +464,11 @@ async function previewSync(opts: { silent?: boolean; preserveReport?: boolean } 
 async function runSyncNow() {
   if (!plan.value) return;
   const enabledItems = plan.value.items.filter((i) => i.enabled && isActionSelectable(i.action));
-  if (enabledItems.length === 0) {
+  const conflictCountToResolve =
+    conflictPolicy.value !== 'skip'
+      ? plan.value.items.filter((i) => i.action === 'conflict').length
+      : 0;
+  if (enabledItems.length === 0 && conflictCountToResolve === 0) {
     emit('notify', tr('没有勾选任何同步项', 'No sync actions selected'), 'info');
     return;
   }
@@ -517,7 +536,15 @@ async function runSyncNow() {
             ? ' / ' + tr('校验失败 ', 'Verify Failed ') + String(verifyFail)
             : '')
         : '';
-    emit('notify', baseNotify + verifySuffix, totalErrCount > 0 ? 'error' : 'success');
+    const conflictCopiesSuffix =
+      (report.conflictCopiesCreated ?? 0) > 0
+        ? ' · ' + tr('冲突副本 ', 'Conflict Copies ') + String(report.conflictCopiesCreated)
+        : '';
+    emit(
+      'notify',
+      baseNotify + verifySuffix + conflictCopiesSuffix,
+      totalErrCount > 0 ? 'error' : 'success',
+    );
     // Preserve lastReport (and any errors) while refreshing the preview list!
     await previewSync({ preserveReport: true });
   } catch (err) {
@@ -535,7 +562,11 @@ async function onScheduledTriggerSync() {
   const refreshed = await previewSync({ silent: true, preserveReport: true });
   if (!refreshed || !plan.value) return;
   const enabledItems = plan.value.items.filter((i) => i.enabled && isActionSelectable(i.action));
-  if (enabledItems.length === 0) {
+  const conflictCountToResolve =
+    conflictPolicy.value !== 'skip'
+      ? plan.value.items.filter((i) => i.action === 'conflict').length
+      : 0;
+  if (enabledItems.length === 0 && conflictCountToResolve === 0) {
     emit('status', tr('定时自动同步检查：两侧目录已一致，无需变更', 'Scheduled sync check: folders already in sync'));
     return;
   }
@@ -634,8 +665,16 @@ function setItemEnabled(item: SyncActionItem, enabled: boolean) {
   }
 }
 
+const resolvableConflictCount = computed(() =>
+  conflictPolicy.value !== 'skip'
+    ? (plan.value?.items.filter((i) => i.action === 'conflict').length ?? 0)
+    : 0,
+);
+
 const activeItemsCount = computed(
-  () => plan.value?.items.filter((i) => i.enabled && isActionSelectable(i.action)).length ?? 0,
+  () =>
+    (plan.value?.items.filter((i) => i.enabled && isActionSelectable(i.action)).length ?? 0) +
+    resolvableConflictCount.value,
 );
 
 function joinRootAndRel(root: string, rel: string): string {
@@ -752,7 +791,11 @@ function actionLabel(a: SyncActionItem['action']): string {
     case 'copyRightToLeft': return tr('← 复制到左侧', '← Copy to Left');
     case 'deleteLeft': return tr('删除左侧', 'Delete Left');
     case 'deleteRight': return tr('删除右侧', 'Delete Right');
-    case 'conflict': return tr('冲突跳过', 'Conflict (Skip)');
+    case 'conflict':
+      if (conflictPolicy.value === 'keepNewer') return tr('冲突 · 保留较新', 'Conflict (Keep Newer)');
+      if (conflictPolicy.value === 'keepLarger') return tr('冲突 · 保留较大', 'Conflict (Keep Larger)');
+      if (conflictPolicy.value === 'renameBoth') return tr('冲突 · 保留双副本', 'Conflict (Keep Both)');
+      return tr('冲突跳过', 'Conflict (Skip)');
     default: return tr('跳过', 'Skip');
   }
 }
@@ -967,6 +1010,24 @@ onMounted(() => {
           <option v-for="n in PARALLEL_VALUES" :key="n" :value="n">{{ n }}</option>
         </select>
       </div>
+      <div class="sync-compact-field">
+        <label :for="conflictPolicySelectId" class="sync-adv-label">
+          {{ tr('冲突处理策略', 'Conflict Policy') }}
+        </label>
+        <select
+          :id="conflictPolicySelectId"
+          v-model="conflictPolicy"
+          class="select sync-conflict-select"
+          data-testid="select-sync-conflict-policy"
+          :title="tr('当两侧同时修改同一文件时的零数据丢失冲突处理策略', 'Zero-data-loss conflict resolution policy when both sides modified the same file')"
+          @change="persistOptions"
+        >
+          <option value="skip">{{ tr('跳过冲突', 'Skip') }}</option>
+          <option value="keepNewer">{{ tr('保留较新', 'Keep Newer') }}</option>
+          <option value="keepLarger">{{ tr('保留较大', 'Keep Larger') }}</option>
+          <option value="renameBoth">{{ tr('双方重命名保留副本', 'Keep Both Copies') }}</option>
+        </select>
+      </div>
       <label class="sync-del-mode">
         <input
           v-model="syncPermissions"
@@ -1071,6 +1132,14 @@ onMounted(() => {
           </template>
         </template>
         / {{ tr('错误', 'Errors') }} {{ lastReport.errors.length }}
+      </span>
+      <span
+        v-if="lastReport && (lastReport.conflictCopiesCreated ?? 0) > 0"
+        class="stat-pill purple"
+        data-testid="sync-conflict-copies-pill"
+        :title="tr('冲突处理策略自动重命名保留的副本数量', 'Conflict copies preserved with unique names to avoid data loss')"
+      >
+        {{ tr('冲突副本', 'Conflict Copies') }}: {{ lastReport.conflictCopiesCreated }}
       </span>
     </div>
 
@@ -1236,6 +1305,11 @@ onMounted(() => {
   text-align: right;
 }
 .sync-parallel-select {
+  height: 24px;
+  font-size: 11.5px;
+  padding: 0 6px;
+}
+.sync-conflict-select {
   height: 24px;
   font-size: 11.5px;
   padding: 0 6px;

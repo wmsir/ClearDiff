@@ -20,6 +20,11 @@ import {
 import { assertFullReadableWeb } from './bridgeDemo';
 import { readRawBytesWeb, readTextFileWeb, saveTextFileWeb, writeRawBytesWeb } from './encodingBinary';
 import {
+  isParquetBytesWeb,
+  isParquetPathWeb,
+  loadParquetTableFromBytesWeb,
+} from './parquetWeb';
+import {
   canonicalizeDateStringWeb,
   computeTableColumnSummariesWeb,
   isJsonlPathWeb,
@@ -39,6 +44,18 @@ import {
   type TableColumnSummaryWeb,
 } from './sqliteTableWeb';
 import { lcsDiffOps } from './textDiffAlgo';
+
+export {
+  inspectParquetMetadataWeb,
+  isParquetBytesWeb,
+  isParquetPathWeb,
+  loadParquetTableFromBytesWeb,
+  type LoadedParquetTableWeb,
+  type ParquetColumnInfoWeb,
+  type ParquetCompressionWeb,
+  type ParquetFileMetaInfoWeb,
+  type ParquetPhysicalTypeWeb,
+} from './parquetWeb';
 
 export {
   canonicalizeDateStringWeb,
@@ -731,6 +748,17 @@ export async function compareTableFilesWeb(
   opts: TableCompareOptionsWeb,
 ): Promise<TableCompareResultWeb> {
   const loadSide = async (path: string, requestedSheet?: string | null): Promise<ParsedTableMatrix> => {
+    if (isParquetPathWeb(path)) {
+      await assertFullReadableWeb(path);
+      const bytes = await readRawBytesWeb(path);
+      const parsed = await loadParquetTableFromBytesWeb(bytes);
+      return {
+        headers: parsed.headers,
+        rows: parsed.rows,
+        sheets: [],
+        activeSheet: null,
+      };
+    }
     if (isSqlitePathWeb(path)) {
       await assertFullReadableWeb(path);
       const bytes = await readRawBytesWeb(path);
@@ -770,9 +798,18 @@ export async function compareTableFilesWeb(
       const doc = await readTextFileWeb(path);
       return parseTableTextToMatrix(doc.content, 'fixedWidth', opts, requestedSheet);
     }
-    // Check magic bytes for SQLite files with non-standard extension
+    // Check magic bytes for SQLite or Apache Parquet files with non-standard extension
     try {
       const raw = await readRawBytesWeb(path);
+      if (isParquetBytesWeb(raw)) {
+        const parsed = await loadParquetTableFromBytesWeb(raw);
+        return {
+          headers: parsed.headers,
+          rows: parsed.rows,
+          sheets: [],
+          activeSheet: null,
+        };
+      }
       if (isSqlite3Bytes(raw)) {
         const parsed = parseSqlite3SheetWeb(raw, requestedSheet);
         return {
@@ -858,6 +895,11 @@ export async function saveTableCellEditsWeb(
 ): Promise<number> {
   if (!edits || edits.length === 0) return 0;
   const lower = path.toLowerCase();
+  if (lower.endsWith('.parquet') || lower.endsWith('.parq')) {
+    throw new Error(
+      '离线预览环境暂不支持直接写回 Parquet 列式文件，请导出为 CSV / TSV / JSON / Direct Parquet write-back is read-only; export to CSV / TSV / JSON instead',
+    );
+  }
   if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
     throw new Error(
       '离线预览环境暂不支持直接写回 Excel 二进制工作簿，请使用 CSV / TSV / JSON / ODS 或导出新文件 / Direct Excel workbook write-back requires the desktop edition; CSV / TSV / JSON / ODS save is supported',

@@ -9,12 +9,14 @@ import TextRulesPopover from './text/TextRulesPopover.vue';
 import MarkdownDiffPreview from './text/MarkdownDiffPreview.vue';
 import ReviewCommentsDrawer from './text/ReviewCommentsDrawer.vue';
 import TextFindReplaceBar from './text/TextFindReplaceBar.vue';
+import CrossFormatCompareModal from './text/CrossFormatCompareModal.vue';
+import DocStructureModal from './text/DocStructureModal.vue';
+import OfficeVisualDiffModal from './text/OfficeVisualDiffModal.vue';
 import { localeTag, localizeDisplayText, t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
 import { clampPopoverToViewport } from '../utils/popoverPosition';
 import {
   applyLargeTextWindowEdits,
-  compareOfficePagesVisual,
   compareSemanticCode,
   dedupeTextLines,
   detectOcrEngine,
@@ -37,6 +39,7 @@ import {
   readLargeTextWindow,
   readTextFile,
   replaceInLargeText,
+  replaceTextWithCaptures,
   runOcrOnFile,
   saveExportReport,
   saveFileDialog,
@@ -62,7 +65,6 @@ import type {
   InlineSpan,
   LargeTextLineEdit,
   LargeTextSearchMatch,
-  OfficeVisualPageCompare,
   ReplacementRule,
   SemanticDiffEntry,
   SemanticDiffResult,
@@ -1042,17 +1044,15 @@ const leftArchivePassword = ref('');
 const rightArchivePassword = ref('');
 const showPdfVisual = ref(false);
 const showOfficeVisual = ref(false);
-const officeVisualPageIndex = ref(0);
-const officeVisualOverlay = ref(false);
-const officeVisualLoading = ref(false);
-const officeVisualError = ref<string | null>(null);
-const officeVisualResult = shallowRef<OfficeVisualPageCompare | null>(null);
-let officeVisualSeq = 0;
+const showCrossFormatModal = ref(false);
+const showDocStructureModal = ref(false);
 const showMarkdownPreview = ref(false);
 const dedupeCaseInsensitive = ref(false);
 const ocrRunning = ref(false);
 
 const MARKDOWN_EXT_RE = /\.(?:md|markdown|mdx)$/i;
+const DOC_STRUCTURE_EXT_RE = /\.(?:docx|pptx|pdf|ofd|epub|odt|rtf|md|markdown)$/i;
+const DOC_STRUCTURE_FORMATS = new Set(['docx', 'pptx', 'pdf', 'ofd', 'epub', 'odt', 'rtf']);
 
 const isMarkdownDoc = computed<boolean>(
   () =>
@@ -1062,6 +1062,15 @@ const isMarkdownDoc = computed<boolean>(
     MARKDOWN_EXT_RE.test(rightPathInput.value.trim()) ||
     MARKDOWN_EXT_RE.test(leftLabel.value.trim()) ||
     MARKDOWN_EXT_RE.test(rightLabel.value.trim()),
+);
+
+const isDocStructureHighlighted = computed<boolean>(
+  () =>
+    isMarkdownDoc.value ||
+    DOC_STRUCTURE_EXT_RE.test(leftPathInput.value.trim()) ||
+    DOC_STRUCTURE_EXT_RE.test(rightPathInput.value.trim()) ||
+    DOC_STRUCTURE_FORMATS.has(leftSourceFormat.value) ||
+    DOC_STRUCTURE_FORMATS.has(rightSourceFormat.value),
 );
 
 function toggleMarkdownPreview() {
@@ -1112,12 +1121,6 @@ const hasOfficeVisualDoc = computed<boolean>(
     isOfficeVisualSide(rightPathInput.value, rightSourceFormat.value),
 );
 
-const officeVisualTotalPages = computed<number>(() => {
-  const r = officeVisualResult.value;
-  if (!r) return 1;
-  return Math.max(1, r.leftTotalPages, r.rightTotalPages);
-});
-
 const hasPdfDoc = computed<boolean>(
   () =>
     isPdfSide(leftPathInput.value, leftSourceFormat.value) ||
@@ -1142,57 +1145,13 @@ watch(hasOfficeVisualDoc, (eligible) => {
   }
 });
 
-async function loadOfficeVisualPage(targetIndex = officeVisualPageIndex.value) {
-  const seq = ++officeVisualSeq;
-  const lp = leftPathInput.value.trim();
-  const rp = rightPathInput.value.trim();
-  if (!lp && !rp) {
-    officeVisualResult.value = null;
-    officeVisualError.value = tr('请先选择待对比的文档文件', 'Select document files to preview');
-    return;
-  }
-  const safePage = Math.max(0, targetIndex);
-  officeVisualPageIndex.value = safePage;
-  officeVisualLoading.value = true;
-  officeVisualError.value = null;
-  try {
-    const res = await compareOfficePagesVisual(lp || rp, rp || lp, safePage);
-    if (seq !== officeVisualSeq) return;
-    officeVisualResult.value = res;
-    officeVisualPageIndex.value = res.pageIndex;
-  } catch (err) {
-    if (seq !== officeVisualSeq) return;
-    officeVisualResult.value = null;
-    officeVisualError.value = localizeDisplayText(err instanceof Error ? err.message : String(err));
-  } finally {
-    if (seq === officeVisualSeq) officeVisualLoading.value = false;
-  }
-}
-
 function toggleOfficeVisual() {
   if (!hasOfficeVisualDoc.value) return;
   showOfficeVisual.value = !showOfficeVisual.value;
   if (showOfficeVisual.value) {
-    editRawMode.value = false;
-    showPdfVisual.value = false;
-    showMarkdownPreview.value = false;
     activePopover.value = null;
-    void loadOfficeVisualPage(0);
   }
 }
-
-function stepOfficeVisualPage(delta: -1 | 1) {
-  const next = Math.max(0, Math.min(officeVisualTotalPages.value - 1, officeVisualPageIndex.value + delta));
-  if (next !== officeVisualPageIndex.value) {
-    void loadOfficeVisualPage(next);
-  }
-}
-
-watch([leftPathInput, rightPathInput], () => {
-  if (showOfficeVisual.value && hasOfficeVisualDoc.value) {
-    void loadOfficeVisualPage(0);
-  }
-});
 
 async function toggleRichDocFormat() {
   includeRichDocFormat.value = !includeRichDocFormat.value;
@@ -4185,7 +4144,6 @@ const showHScrollBar = computed<boolean>(
     !editRawMode.value &&
     !showMarkdownPreview.value &&
     !(showPdfVisual.value && hasPdfDoc.value) &&
-    !(showOfficeVisual.value && hasOfficeVisualDoc.value) &&
     hScrollOverflowPx.value > 0,
 );
 
@@ -5506,7 +5464,7 @@ async function replaceCurrentMatch(advanceAfter: boolean) {
   }
 }
 
-function replaceAll(side: 'left' | 'right') {
+async function replaceAll(side: 'left' | 'right') {
   if (!guardWritable(side)) return;
   const q = findQuery.value;
   if (!q || computing.value) return;
@@ -5520,13 +5478,33 @@ function replaceAll(side: 'left' | 'right') {
     return;
   }
   const src = side === 'left' ? leftText.value : rightText.value;
+  let next = src;
   let replacements = 0;
-  const singleFlags = findCaseSensitive.value ? '' : 'i';
-  const singleRe = findRegex.value ? new RegExp(compiled.re.source, singleFlags) : null;
-  const next = src.replace(compiled.re, (match) => {
-    replacements += 1;
-    return singleRe ? match.replace(singleRe, replaceQuery.value) : replaceQuery.value;
-  });
+
+  if (findRegex.value) {
+    try {
+      const res = await replaceTextWithCaptures(
+        src,
+        q,
+        replaceQuery.value,
+        findCaseSensitive.value,
+        true,
+        findWholeWord.value,
+        false,
+      );
+      next = res.text;
+      replacements = res.replacementCount;
+    } catch (err) {
+      emit('notify', localizeDisplayText(err instanceof Error ? err.message : String(err)), 'error');
+      return;
+    }
+  } else {
+    next = src.replace(compiled.re, () => {
+      replacements += 1;
+      return replaceQuery.value;
+    });
+  }
+
   if (replacements === 0) {
     emit(
       'notify',
@@ -6280,6 +6258,32 @@ onBeforeUnmount(() => {
           @click="toggleOfficeVisual"
         >
           {{ tr('文档版式视觉对比', 'Visual Page Diff') }}
+        </button>
+
+        <!-- Cross-Format Structured Config Compare Modal Trigger -->
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showCrossFormatModal }"
+          :aria-pressed="showCrossFormatModal"
+          data-testid="btn-cross-format-compare"
+          :title="tr('跨格式对比 JSON / YAML / TOML / INI 配置文件语义键路径与规范化源码', 'Compare JSON / YAML / TOML / INI configs semantically across formats')"
+          @click="showCrossFormatModal = true; activePopover = null"
+        >
+          <Icon name="sparkle" :size="13" /> {{ tr('跨格式配置对比', 'Cross-Format') }}
+        </button>
+
+        <!-- Document Structural Metadata Diff Modal Trigger -->
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showDocStructureModal, 'md-detected-btn': isDocStructureHighlighted && !showDocStructureModal }"
+          :aria-pressed="showDocStructureModal"
+          data-testid="btn-doc-structure-diff"
+          :title="tr('对比文档字数、页数、段落、表格、标题大纲、超链接与内嵌媒体哈希变化', 'Compare document word/page/table metrics, heading outlines, hyperlinks & embedded media digests')"
+          @click="showDocStructureModal = true; activePopover = null"
+        >
+          <Icon name="file" :size="13" /> {{ tr('文档结构对比', 'Doc Structure') }}
         </button>
 
         <!-- Side-by-Side Markdown Rendered Diff Preview Toggle -->
@@ -7073,6 +7077,8 @@ onBeforeUnmount(() => {
       :find-match-counter-text="findMatchCounterText"
       :computing="computing"
       :is-single-file-mode="isSingleFileMode"
+      :left-text="leftText"
+      :right-text="rightText"
       @find-step="findStep"
       @replace-current="replaceCurrentMatch"
       @replace-all="replaceAll"
@@ -7602,147 +7608,6 @@ onBeforeUnmount(() => {
       @close="showPdfVisual = false"
       @ocr-text="handleOcrTextApplied"
     />
-
-    <!-- Visual Office / OFD / EPUB Page Diff Pane -->
-    <div
-      v-else-if="showOfficeVisual && hasOfficeVisualDoc"
-      class="ov-pane"
-      data-testid="office-visual-pane"
-      role="region"
-      :aria-label="tr('文档版式视觉对比', 'Visual Page Diff')"
-    >
-      <div class="ov-toolbar">
-        <span class="ov-title">{{ tr('文档版式视觉对比', 'Visual Page Diff') }}</span>
-        <div class="ov-nav">
-          <button
-            type="button"
-            class="btn sm"
-            data-testid="btn-office-visual-prev"
-            :disabled="officeVisualLoading || officeVisualPageIndex <= 0"
-            @click="stepOfficeVisualPage(-1)"
-          >
-            {{ tr('上一页', 'Prev Page') }}
-          </button>
-          <span class="mono ov-page-label" data-testid="office-visual-page-label">
-            {{ officeVisualPageIndex + 1 }} / {{ officeVisualTotalPages }}
-          </span>
-          <button
-            type="button"
-            class="btn sm"
-            data-testid="btn-office-visual-next"
-            :disabled="officeVisualLoading || officeVisualPageIndex + 1 >= officeVisualTotalPages"
-            @click="stepOfficeVisualPage(1)"
-          >
-            {{ tr('下一页', 'Next Page') }}
-          </button>
-        </div>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ active: officeVisualOverlay }"
-          :aria-pressed="officeVisualOverlay"
-          data-testid="btn-office-visual-overlay"
-          :disabled="!officeVisualResult?.diffOverlayDataUrl"
-          @click="officeVisualOverlay = !officeVisualOverlay"
-        >
-          {{ tr('差异叠加层', 'Diff Overlay') }}
-        </button>
-        <span
-          v-if="officeVisualResult"
-          class="stat-pill"
-          :class="officeVisualResult.visualIdentical ? 'green' : officeVisualResult.mismatchPercent > 5 ? 'red' : 'amber'"
-          data-testid="office-visual-mismatch-pill"
-        >
-          {{
-            officeVisualResult.visualIdentical
-              ? tr('0.00% 视觉一致', '0.00% Identical')
-              : `${officeVisualResult.mismatchPercent.toFixed(2)}% ${tr('差异', 'Diff')}`
-          }}
-        </span>
-        <span v-if="officeVisualResult?.renderer" class="ov-renderer-tag mono">
-          {{ officeVisualResult.renderer }}
-        </span>
-        <div style="flex: 1" />
-        <button
-          type="button"
-          class="btn sm"
-          :disabled="officeVisualLoading"
-          @click="loadOfficeVisualPage(officeVisualPageIndex)"
-        >
-          <Icon name="refresh" :size="12" /> {{ tr('刷新', 'Refresh') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm ghost"
-          data-testid="btn-office-visual-close"
-          :aria-label="t('close')"
-          @click="showOfficeVisual = false"
-        >
-          <Icon name="close" :size="13" />
-        </button>
-      </div>
-
-      <div v-if="officeVisualLoading" class="ov-state">
-        {{ tr('正在渲染文档页面对比...', 'Rendering visual document pages...') }}
-      </div>
-      <div v-else-if="officeVisualError" class="ov-state ov-error">
-        {{ officeVisualError }}
-      </div>
-      <div v-else-if="officeVisualResult" class="ov-canvas">
-        <div v-if="officeVisualOverlay && officeVisualResult.diffOverlayDataUrl" class="ov-overlay-wrap">
-          <div class="ov-card-head">
-            <span class="side-pill out">{{ tr('差异叠加图', 'Diff Overlay') }}</span>
-            <span class="mono ov-dim">{{ officeVisualResult.width }} × {{ officeVisualResult.height }}</span>
-          </div>
-          <img
-            :src="officeVisualResult.diffOverlayDataUrl"
-            class="ov-page-img"
-            :alt="tr('文档差异叠加预览图', 'Visual page diff overlay')"
-          />
-        </div>
-        <div v-else class="ov-side-grid">
-          <div class="ov-page-card">
-            <div class="ov-card-head">
-              <span class="side-pill left">{{ t('leftSide') }}</span>
-              <span class="ov-card-name mono">{{ basename(leftPathInput) || leftLabel || t('leftSide') }}</span>
-              <span v-if="officeVisualResult.left" class="mono ov-dim">
-                {{ officeVisualResult.left.width }} × {{ officeVisualResult.left.height }}
-              </span>
-            </div>
-            <img
-              v-if="officeVisualResult.left?.dataUrl"
-              :src="officeVisualResult.left.dataUrl"
-              class="ov-page-img"
-              :alt="tr('左侧文档页面预览', 'Left document page preview')"
-            />
-            <div v-else class="ov-missing">
-              {{ tr('左侧文档无此页', 'No page on Left document') }}
-            </div>
-          </div>
-          <div class="ov-page-card">
-            <div class="ov-card-head">
-              <span class="side-pill right">{{ t('rightSide') }}</span>
-              <span class="ov-card-name mono">{{ basename(rightPathInput) || rightLabel || t('rightSide') }}</span>
-              <span v-if="officeVisualResult.right" class="mono ov-dim">
-                {{ officeVisualResult.right.width }} × {{ officeVisualResult.right.height }}
-              </span>
-            </div>
-            <img
-              v-if="officeVisualResult.right?.dataUrl"
-              :src="officeVisualResult.right.dataUrl"
-              class="ov-page-img"
-              :alt="tr('右侧文档页面预览', 'Right document page preview')"
-            />
-            <div v-else class="ov-missing">
-              {{ tr('右侧文档无此页', 'No page on Right document') }}
-            </div>
-          </div>
-        </div>
-        <div v-if="officeVisualResult.summary" class="ov-summary">
-          {{ officeVisualResult.summary }}
-        </div>
-      </div>
-    </div>
 
     <!-- Zero-XSS Side-by-Side Markdown Rendered Diff Preview -->
     <MarkdownDiffPreview
@@ -8563,7 +8428,7 @@ onBeforeUnmount(() => {
 
     <!-- Bottom Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler (B6) -->
     <LineDetailsRuler
-      v-if="showLineDetails && activeRow && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc) && !(showOfficeVisual && hasOfficeVisualDoc)"
+      v-if="showLineDetails && activeRow && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc)"
       :active-row="activeRow"
       :show-whitespace="showWhitespaceLocal"
       :computing="computing"
@@ -8574,7 +8439,7 @@ onBeforeUnmount(() => {
 
     <!-- Bottom 2-Way Merge Output Drawer (B9) -->
     <TwoWayMergeDrawer
-      v-if="showTwoWayMerge && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc) && !(showOfficeVisual && hasOfficeVisualDoc)"
+      v-if="showTwoWayMerge && !isSingleFileMode && !showMarkdownPreview && !(showPdfVisual && hasPdfDoc)"
       :left-text="leftText"
       :right-text="rightText"
       :left-path="leftPathInput"
@@ -8739,6 +8604,40 @@ onBeforeUnmount(() => {
         </button>
       </template>
     </div>
+
+    <!-- Cross-Format Structured Config Compare Modal -->
+    <CrossFormatCompareModal
+      :open="showCrossFormatModal"
+      :left-text="leftText"
+      :right-text="rightText"
+      :left-path="leftPathInput"
+      :right-path="rightPathInput"
+      :left-label="leftLabel"
+      :right-label="rightLabel"
+      @close="showCrossFormatModal = false"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
+
+    <!-- Document Structural Metadata Diff Modal -->
+    <DocStructureModal
+      :open="showDocStructureModal"
+      :left-path="leftPathInput"
+      :right-path="rightPathInput"
+      :left-label="leftLabel"
+      :right-label="rightLabel"
+      @close="showDocStructureModal = false"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
+
+    <!-- Modularized Office / OFD / EPUB Visual Page Diff Modal -->
+    <OfficeVisualDiffModal
+      :open="showOfficeVisual && hasOfficeVisualDoc"
+      :left-path="leftPathInput"
+      :right-path="rightPathInput"
+      :left-label="leftLabel"
+      :right-label="rightLabel"
+      @close="showOfficeVisual = false"
+    />
   </div>
 </template>
 
@@ -10043,140 +9942,5 @@ mark.find-hl {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-}
-
-/* Office / OFD / EPUB Visual Page Preview Pane */
-.ov-pane {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-panel);
-  overflow: hidden;
-}
-.ov-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  background: var(--bg-toolbar);
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-  flex-shrink: 0;
-}
-.ov-title {
-  font-size: 12.2px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-.ov-nav {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.ov-page-label {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  min-width: 48px;
-  text-align: center;
-}
-.ov-renderer-tag {
-  font-size: 11px;
-  color: var(--text-muted);
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-}
-.ov-state {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  color: var(--text-secondary);
-  font-size: 13px;
-}
-.ov-error {
-  color: var(--diff-red);
-}
-.ov-canvas {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  background: var(--bg-surface);
-}
-.ov-side-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  align-items: start;
-}
-@media (max-width: 780px) {
-  .ov-side-grid {
-    grid-template-columns: 1fr;
-  }
-}
-.ov-page-card,
-.ov-overlay-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-panel);
-}
-.ov-overlay-wrap {
-  max-width: 960px;
-  width: 100%;
-  margin: 0 auto;
-}
-.ov-card-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.ov-card-name {
-  flex: 1;
-  min-width: 0;
-  font-size: 11.5px;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ov-dim {
-  font-size: 11px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-.ov-page-img {
-  display: block;
-  max-width: 100%;
-  height: auto;
-  margin: 0 auto;
-  border-radius: 4px;
-  border: 1px solid var(--border-subtle);
-  background: #ffffff;
-}
-.ov-missing {
-  padding: 40px 16px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-.ov-summary {
-  padding: 7px 10px;
-  border-radius: 6px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  font-size: 12px;
-  color: var(--text-secondary);
 }
 </style>

@@ -819,6 +819,15 @@ pub fn export_three_way_merge_html_localized(
             (MergeHunkKind::BothSame, _) if h.word_auto_merged => "Auto-Merged (Word-Level)",
             (MergeHunkKind::BothSame, _) => "Both Identical",
             (MergeHunkKind::Conflict, MergeResolution::Unresolved) => "Conflict (Unresolved)",
+            (MergeHunkKind::Conflict, MergeResolution::TakeLeft) if h.regex_auto_resolved => {
+                "Auto-Resolved (Regex → Left)"
+            }
+            (MergeHunkKind::Conflict, MergeResolution::TakeRight) if h.regex_auto_resolved => {
+                "Auto-Resolved (Regex → Right)"
+            }
+            (MergeHunkKind::Conflict, MergeResolution::TakeBase) if h.regex_auto_resolved => {
+                "Auto-Resolved (Regex → Base)"
+            }
             (MergeHunkKind::Conflict, MergeResolution::TakeLeft) => "Conflict → Left",
             (MergeHunkKind::Conflict, MergeResolution::TakeRight) => "Conflict → Right",
             (MergeHunkKind::Conflict, MergeResolution::TakeBase) => "Conflict → Base",

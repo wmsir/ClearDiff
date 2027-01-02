@@ -52,6 +52,7 @@ import {
   LARGE_FILE_THRESHOLD_BYTES,
   registerScanJobWeb,
   SLICE_CHUNK_BYTES,
+  statFileWeb,
 } from './bridgeDemo';
 import {
   compareFilesChunkedWeb,
@@ -311,6 +312,7 @@ export interface FolderCompareOptionsWeb extends FolderCompareOptions {
   ignoredRelPaths?: string[];
   ignoreDstOneHour?: boolean;
   timezoneOffsetHours?: number;
+  respectGitignore?: boolean;
 }
 
 /**
@@ -533,6 +535,40 @@ export async function compareFoldersWeb(
   for (const [rawRel, item] of rmRaw.entries()) {
     const norm = cleanRelKey(rawRel, normalizeUnicode);
     if (!rm.has(norm)) rm.set(norm, item);
+  }
+
+  // Optional `.gitignore` filtering per side (root and nested `.gitignore` files)
+  if (opts.respectGitignore) {
+    const filterMapWithGitIgnore = async (sideMap: Map<string, WebFsItem>): Promise<void> => {
+      const matcher = createGitIgnoreMatcherWeb('');
+      const gitignoreEntries: Array<{ baseRel: string; fullPath: string }> = [];
+      for (const [rel, item] of sideMap.entries()) {
+        if (item.isDir) continue;
+        if (rel === '.gitignore') {
+          gitignoreEntries.push({ baseRel: '', fullPath: item.fullPath });
+        } else if (rel.endsWith('/.gitignore')) {
+          gitignoreEntries.push({ baseRel: rel.slice(0, -'/.gitignore'.length), fullPath: item.fullPath });
+        }
+      }
+      gitignoreEntries.sort((a, b) => a.baseRel.length - b.baseRel.length || a.baseRel.localeCompare(b.baseRel));
+      for (const gi of gitignoreEntries) {
+        try {
+          const bytes = await readFolderEntryBytesWeb(gi.fullPath);
+          if (bytes.byteLength <= MAX_GITIGNORE_BYTES_WEB) {
+            addGitIgnoreRulesWeb(matcher, gi.baseRel, decUtf8(bytes).replace(/^\uFEFF/, ''));
+          }
+        } catch {
+          // skip unreadable .gitignore cleanly
+        }
+      }
+      if (matcher.scopes.size === 0) return;
+      for (const [rel, item] of Array.from(sideMap.entries())) {
+        if (isPathIgnoredByGitIgnoreWeb(matcher, rel, item.isDir)) {
+          sideMap.delete(rel);
+        }
+      }
+    };
+    await Promise.all([filterMapWithGitIgnore(lm), filterMapWithGitIgnore(rm)]);
   }
 
   const pairedItems: FilteredItem[] = [];
@@ -1367,9 +1403,22 @@ export async function executeFolderSyncWeb(
   leftRoot: string,
   rightRoot: string,
   items: SyncActionItem[],
-  optionsOrPermanent?: boolean | { useTrash?: boolean; permanentDelete?: boolean },
-): Promise<SyncExecutionReport> {
-  const report: SyncExecutionReport = { copiedFiles: 0, deletedItems: 0, skippedItems: 0, bytesTransferred: 0, errors: [] };
+  optionsOrPermanent?:
+    | boolean
+    | {
+        useTrash?: boolean;
+        permanentDelete?: boolean;
+        conflictPolicy?: SyncConflictPolicyWeb;
+      },
+): Promise<SyncExecutionReportExtendedWeb> {
+  const report: SyncExecutionReportExtendedWeb = {
+    copiedFiles: 0,
+    deletedItems: 0,
+    skippedItems: 0,
+    bytesTransferred: 0,
+    errors: [],
+    conflictCopiesCreated: 0,
+  };
   const sepL = leftRoot.endsWith('/') ? '' : '/';
   const sepR = rightRoot.endsWith('/') ? '' : '/';
   const harmony = getHarmonyBridge();
@@ -1381,12 +1430,60 @@ export async function executeFolderSyncWeb(
         : optionsOrPermanent?.permanentDelete !== undefined
           ? !optionsOrPermanent.permanentDelete
           : true;
+  const conflictPolicy: SyncConflictPolicyWeb =
+    typeof optionsOrPermanent === 'object' && optionsOrPermanent?.conflictPolicy
+      ? optionsOrPermanent.conflictPolicy
+      : 'skip';
+  const reservedConflictPaths = new Set<string>();
+
+  const copySingleFile = async (src: string, dst: string, fallbackSize: number): Promise<void> => {
+    if (harmony && isNativeFsPath(src) && isNativeFsPath(dst)) {
+      const ok = await harmony.copyFile(src, dst);
+      if (!ok) throw new Error('复制失败 / Copy failed');
+      report.copiedFiles++;
+      report.bytesTransferred += fallbackSize;
+    } else {
+      const b = await readFolderEntryBytesWeb(src);
+      await writeRawBytesWeb(dst, b, false);
+      report.copiedFiles++;
+      report.bytesTransferred += b.byteLength;
+    }
+  };
+
+  const allocateUniqueConflictTarget = async (
+    targetRoot: string,
+    sep: string,
+    rel: string,
+    side: 'left' | 'right',
+  ): Promise<string> => {
+    for (let attempt = 1; attempt <= 9999; attempt++) {
+      const candRel = buildConflictCopyNameWeb(rel, side, attempt);
+      const candFull = `${targetRoot}${sep}${candRel}`;
+      if (reservedConflictPaths.has(candFull)) continue;
+      const existing = await statFileWeb(candFull).catch(() => null);
+      if (!existing) {
+        reservedConflictPaths.add(candFull);
+        return candFull;
+      }
+    }
+    throw new Error(`无法为冲突副本分配唯一文件名 / Exhausted unique conflict copy names for: ${rel}`);
+  };
 
   for (const item of items) {
-    if (!item.enabled || item.action === 'skip' || item.action === 'conflict') {
+    if (item.action === 'skip') {
       report.skippedItems++;
       continue;
     }
+    if (item.action === 'conflict') {
+      if (conflictPolicy === 'skip') {
+        report.skippedItems++;
+        continue;
+      }
+    } else if (!item.enabled) {
+      report.skippedItems++;
+      continue;
+    }
+
     const rel = String(item.relPath ?? '');
     if (
       !rel ||
@@ -1402,31 +1499,51 @@ export async function executeFolderSyncWeb(
     const rp = `${rightRoot}${sepR}${rel}`;
     try {
       if (item.action === 'copyLeftToRight') {
-        if (harmony && isNativeFsPath(lp) && isNativeFsPath(rp)) {
-          const ok = await harmony.copyFile(lp, rp);
-          if (!ok) throw new Error('复制失败 / Copy failed');
-        } else {
-          const b = await readFolderEntryBytesWeb(lp);
-          await writeRawBytesWeb(rp, b, false);
-        }
-        report.copiedFiles++;
-        report.bytesTransferred += item.size;
+        await copySingleFile(lp, rp, item.size);
       } else if (item.action === 'copyRightToLeft') {
-        if (harmony && isNativeFsPath(rp) && isNativeFsPath(lp)) {
-          const ok = await harmony.copyFile(rp, lp);
-          if (!ok) throw new Error('复制失败 / Copy failed');
-        } else {
-          const b = await readFolderEntryBytesWeb(rp);
-          await writeRawBytesWeb(lp, b, false);
-        }
-        report.copiedFiles++;
-        report.bytesTransferred += item.size;
+        await copySingleFile(rp, lp, item.size);
       } else if (item.action === 'deleteLeft') {
         await deletePathWithTrashWeb(lp, useTrash);
         report.deletedItems++;
       } else if (item.action === 'deleteRight') {
         await deletePathWithTrashWeb(rp, useTrash);
         report.deletedItems++;
+      } else if (item.action === 'conflict') {
+        const [lStat, rStat] = await Promise.all([
+          statFileWeb(lp).catch(() => null),
+          statFileWeb(rp).catch(() => null),
+        ]);
+        if (!lStat || !rStat || lStat.isDir || rStat.isDir) {
+          report.skippedItems++;
+          continue;
+        }
+        if (conflictPolicy === 'keepNewer') {
+          if (lStat.modifiedMs > rStat.modifiedMs) {
+            await copySingleFile(lp, rp, lStat.size);
+          } else if (rStat.modifiedMs > lStat.modifiedMs) {
+            await copySingleFile(rp, lp, rStat.size);
+          } else {
+            report.skippedItems++;
+          }
+        } else if (conflictPolicy === 'keepLarger') {
+          if (lStat.size > rStat.size) {
+            await copySingleFile(lp, rp, lStat.size);
+          } else if (rStat.size > lStat.size) {
+            await copySingleFile(rp, lp, rStat.size);
+          } else {
+            report.skippedItems++;
+          }
+        } else if (conflictPolicy === 'renameBoth') {
+          const rightTarget = await allocateUniqueConflictTarget(rightRoot, sepR, rel, 'left');
+          await copySingleFile(lp, rightTarget, lStat.size);
+          report.conflictCopiesCreated = (report.conflictCopiesCreated ?? 0) + 1;
+
+          const leftTarget = await allocateUniqueConflictTarget(leftRoot, sepL, rel, 'right');
+          await copySingleFile(rp, leftTarget, rStat.size);
+          report.conflictCopiesCreated = (report.conflictCopiesCreated ?? 0) + 1;
+        } else {
+          report.skippedItems++;
+        }
       }
     } catch (err) {
       report.errors.push(`${item.relPath}: ${err instanceof Error ? err.message : String(err)}`);
@@ -3012,6 +3129,7 @@ export interface CopyStructureReportWeb {
 export interface SyncExecutionReportExtendedWeb extends SyncExecutionReport {
   verifiedFiles?: number;
   verificationFailures?: number;
+  conflictCopiesCreated?: number;
 }
 
 function extractFileExtensionWeb(relPath: string): string {
@@ -4821,6 +4939,621 @@ export function verifyChecksumManifestWeb(
     errorCount,
     items,
   };
+}
+
+// ============================================================================
+// .gitignore Matcher, Sync Conflict Copy Naming & Folder Markdown/JSON Summary
+// (v1.13.0)
+// ============================================================================
+
+const MAX_GITIGNORE_BYTES_WEB = 2 * 1024 * 1024;
+const DEFAULT_FOLDER_MD_MAX_ROWS_WEB = 500;
+
+export type SyncConflictPolicyWeb = 'skip' | 'keepNewer' | 'keepLarger' | 'renameBoth';
+
+type GitIgnoreTokenWeb =
+  | { kind: 'lit'; ch: string }
+  | { kind: 'qmark' }
+  | { kind: 'star' }
+  | { kind: 'globstar' }
+  | { kind: 'globstarSlash' }
+  | { kind: 'slashGlobstar' }
+  | { kind: 'charClass'; negated: boolean; ranges: Array<[number, number]> };
+
+export interface GitIgnoreRuleWeb {
+  rawPattern: string;
+  negated: boolean;
+  dirOnly: boolean;
+  anchored: boolean;
+  tokens: GitIgnoreTokenWeb[];
+}
+
+export interface GitIgnoreMatcherWeb {
+  scopes: Map<string, GitIgnoreRuleWeb[]>;
+}
+
+function stripUnescapedTrailingSpacesWeb(line: string): string {
+  let s = line.replace(/\r$/, '');
+  while (s.endsWith(' ')) {
+    const prefix = s.slice(0, -1);
+    let bsCount = 0;
+    for (let i = prefix.length - 1; i >= 0 && prefix[i] === '\\'; i--) bsCount++;
+    if (bsCount % 2 === 0) s = prefix;
+    else break;
+  }
+  return s;
+}
+
+function tokenizeGitIgnoreGlobWeb(pattern: string): GitIgnoreTokenWeb[] {
+  const tokens: GitIgnoreTokenWeb[] = [];
+  const n = pattern.length;
+  let i = 0;
+
+  while (i < n) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      if (i + 1 < n) {
+        tokens.push({ kind: 'lit', ch: pattern[i + 1] });
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      let negated = false;
+      if (j < n && (pattern[j] === '!' || pattern[j] === '^')) {
+        negated = true;
+        j++;
+      }
+      const ranges: Array<[number, number]> = [];
+      let closed = false;
+      let first = true;
+      while (j < n) {
+        if (pattern[j] === ']' && !first) {
+          closed = true;
+          j++;
+          break;
+        }
+        first = false;
+        let c1 = pattern.charCodeAt(j);
+        if (pattern[j] === '\\' && j + 1 < n) {
+          j++;
+          c1 = pattern.charCodeAt(j);
+        }
+        if (j + 2 < n && pattern[j + 1] === '-' && pattern[j + 2] !== ']') {
+          j += 2;
+          let c2 = pattern.charCodeAt(j);
+          if (pattern[j] === '\\' && j + 1 < n) {
+            j++;
+            c2 = pattern.charCodeAt(j);
+          }
+          ranges.push(c1 <= c2 ? [c1, c2] : [c2, c1]);
+        } else {
+          ranges.push([c1, c1]);
+        }
+        j++;
+      }
+      if (closed) {
+        tokens.push({ kind: 'charClass', negated, ranges });
+        i = j;
+        continue;
+      }
+      tokens.push({ kind: 'lit', ch: '[' });
+      i++;
+      continue;
+    }
+    // Handle `/**` at segment boundary (matches zero or more trailing segments)
+    if (
+      ch === '/' &&
+      i + 2 < n &&
+      pattern[i + 1] === '*' &&
+      pattern[i + 2] === '*' &&
+      (i + 3 === n || pattern[i + 3] === '/')
+    ) {
+      if (i + 3 === n) {
+        tokens.push({ kind: 'slashGlobstar' });
+        i += 3;
+      } else {
+        // `/**/` matches `/` OR `/anything/`
+        tokens.push({ kind: 'lit', ch: '/' });
+        tokens.push({ kind: 'globstarSlash' });
+        i += 4;
+      }
+      continue;
+    }
+    if (ch === '*' && i + 1 < n && pattern[i + 1] === '*') {
+      let end = i + 2;
+      while (end < n && pattern[end] === '*') end++;
+      if (end < n && pattern[end] === '/') {
+        tokens.push({ kind: 'globstarSlash' });
+        i = end + 1;
+      } else {
+        tokens.push({ kind: 'globstar' });
+        i = end;
+      }
+      continue;
+    }
+    if (ch === '*') {
+      if (tokens.length === 0 || tokens[tokens.length - 1].kind !== 'star') {
+        tokens.push({ kind: 'star' });
+      }
+      i++;
+      continue;
+    }
+    if (ch === '?') {
+      tokens.push({ kind: 'qmark' });
+      i++;
+      continue;
+    }
+    tokens.push({ kind: 'lit', ch });
+    i++;
+  }
+
+  return tokens;
+}
+
+function charClassMatchesCode(
+  tok: { negated: boolean; ranges: Array<[number, number]> },
+  code: number,
+): boolean {
+  if (code === 47 /* '/' */) return false;
+  let hit = false;
+  for (let i = 0; i < tok.ranges.length; i++) {
+    const [lo, hi] = tok.ranges[i];
+    if (code >= lo && code <= hi) {
+      hit = true;
+      break;
+    }
+  }
+  return tok.negated ? !hit : hit;
+}
+
+/**
+ * Guaranteed linear/polynomial DP glob matcher for `.gitignore` tokens (zero regex backtracking).
+ */
+function matchGitIgnoreTokensWeb(tokens: GitIgnoreTokenWeb[], text: string): boolean {
+  const tLen = tokens.length;
+  const n = text.length;
+  let prev = new Uint8Array(n + 1);
+  let curr = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  for (let ti = 0; ti < tLen; ti++) {
+    const tok = tokens[ti];
+    curr.fill(0);
+
+    if (tok.kind === 'globstar') {
+      let seen = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) seen = 1;
+        curr[j] = seen;
+      }
+    } else if (tok.kind === 'globstarSlash') {
+      // Matches empty string OR any prefix ending at `/`
+      let seen = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) {
+          curr[j] = 1;
+          seen = 1;
+        }
+        if (seen && j > 0 && text.charCodeAt(j - 1) === 47) {
+          curr[j] = 1;
+        }
+      }
+    } else if (tok.kind === 'slashGlobstar') {
+      // Matches empty OR `/` followed by anything
+      let activeAfterSlash = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) curr[j] = 1;
+        if (activeAfterSlash) curr[j] = 1;
+        if (prev[j] && j < n && text.charCodeAt(j) === 47) {
+          activeAfterSlash = 1;
+        }
+      }
+    } else if (tok.kind === 'star') {
+      let active = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) active = 1;
+        curr[j] = active;
+        if (j < n && text.charCodeAt(j) === 47) active = 0;
+      }
+    } else if (tok.kind === 'qmark') {
+      for (let j = 0; j < n; j++) {
+        if (prev[j] && text.charCodeAt(j) !== 47) curr[j + 1] = 1;
+      }
+    } else if (tok.kind === 'charClass') {
+      for (let j = 0; j < n; j++) {
+        if (prev[j] && charClassMatchesCode(tok, text.charCodeAt(j))) curr[j + 1] = 1;
+      }
+    } else {
+      const want = tok.ch.charCodeAt(0);
+      for (let j = 0; j < n; j++) {
+        if (prev[j] && text.charCodeAt(j) === want) curr[j + 1] = 1;
+      }
+    }
+
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[n] === 1;
+}
+
+function parseGitIgnoreRulesFromStrWeb(content: string): GitIgnoreRuleWeb[] {
+  const rules: GitIgnoreRuleWeb[] = [];
+  for (const rawLine of content.split('\n')) {
+    const line = stripUnescapedTrailingSpacesWeb(rawLine);
+    if (!line || line.startsWith('#')) continue;
+
+    let negated = false;
+    let pat = line;
+    if (pat.startsWith('!')) {
+      negated = true;
+      pat = pat.slice(1);
+    }
+    if (!pat) continue;
+
+    let dirOnly = false;
+    if (pat.endsWith('/')) {
+      dirOnly = true;
+      pat = pat.replace(/\/+$/, '');
+      if (!pat) continue;
+    }
+
+    const anchored = pat.includes('/');
+    if (pat.startsWith('/')) {
+      pat = pat.slice(1);
+      if (!pat) continue;
+    }
+
+    rules.push({
+      rawPattern: pat,
+      negated,
+      dirOnly,
+      anchored,
+      tokens: tokenizeGitIgnoreGlobWeb(pat),
+    });
+  }
+  return rules;
+}
+
+function normalizeGitIgnoreRelWeb(raw: string): string {
+  let s = raw.replace(/\\/g, '/');
+  while (s.startsWith('./')) s = s.slice(2);
+  return s.replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Adds scoped `.gitignore` rules to an existing `GitIgnoreMatcherWeb` (e.g. `baseRel = ""`
+ * for root `.gitignore` or `"packages/app"` for a nested `.gitignore`).
+ */
+export function addGitIgnoreRulesWeb(
+  matcher: GitIgnoreMatcherWeb,
+  baseRel: string,
+  gitignoreText: string,
+): GitIgnoreMatcherWeb {
+  const key = normalizeGitIgnoreRelWeb(baseRel.trim());
+  const parsed = parseGitIgnoreRulesFromStrWeb(gitignoreText.replace(/^\uFEFF/, ''));
+  if (parsed.length > 0) {
+    const existing = matcher.scopes.get(key);
+    if (existing) existing.push(...parsed);
+    else matcher.scopes.set(key, parsed);
+  }
+  return matcher;
+}
+
+/**
+ * Creates a `.gitignore` matcher initialized from `gitignoreText` (scoped to `baseRel`, default root `""`).
+ */
+export function createGitIgnoreMatcherWeb(
+  gitignoreText: string,
+  baseRel = '',
+): GitIgnoreMatcherWeb {
+  const matcher: GitIgnoreMatcherWeb = { scopes: new Map() };
+  return addGitIgnoreRulesWeb(matcher, baseRel, gitignoreText);
+}
+
+function evaluateGitIgnoreScopeWeb(
+  rules: GitIgnoreRuleWeb[],
+  subRel: string,
+  isDir: boolean,
+): boolean | null {
+  const slashIdx = subRel.lastIndexOf('/');
+  const basename = slashIdx >= 0 ? subRel.slice(slashIdx + 1) : subRel;
+  let decision: boolean | null = null;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    if (rule.dirOnly && !isDir) continue;
+    const candidate = rule.anchored ? subRel : basename;
+    if (matchGitIgnoreTokensWeb(rule.tokens, candidate)) {
+      decision = !rule.negated;
+    }
+  }
+  return decision;
+}
+
+function isIgnoredDirectGitIgnoreWeb(
+  matcher: GitIgnoreMatcherWeb,
+  normRel: string,
+  isDir: boolean,
+): boolean {
+  if (matcher.scopes.size === 0 || !normRel) return false;
+  let ignored = false;
+
+  const rootRules = matcher.scopes.get('');
+  if (rootRules) {
+    const dec = evaluateGitIgnoreScopeWeb(rootRules, normRel, isDir);
+    if (dec !== null) ignored = dec;
+  }
+
+  let slashIdx = normRel.indexOf('/');
+  while (slashIdx >= 0) {
+    const scopeKey = normRel.slice(0, slashIdx);
+    const subRel = normRel.slice(slashIdx + 1);
+    if (subRel) {
+      const scopeRules = matcher.scopes.get(scopeKey);
+      if (scopeRules) {
+        const dec = evaluateGitIgnoreScopeWeb(scopeRules, subRel, isDir);
+        if (dec !== null) ignored = dec;
+      }
+    }
+    slashIdx = normRel.indexOf('/', slashIdx + 1);
+  }
+  return ignored;
+}
+
+/**
+ * Returns `true` if `relPath` is ignored under `matcher`, including when any ancestor directory
+ * of `relPath` is ignored.
+ */
+export function isPathIgnoredByGitIgnoreWeb(
+  matcher: GitIgnoreMatcherWeb,
+  relPath: string,
+  isDir = false,
+): boolean {
+  if (!matcher || matcher.scopes.size === 0) return false;
+  const norm = normalizeGitIgnoreRelWeb(relPath);
+  if (!norm) return false;
+
+  let slashIdx = norm.indexOf('/');
+  while (slashIdx >= 0) {
+    const ancestor = norm.slice(0, slashIdx);
+    if (isIgnoredDirectGitIgnoreWeb(matcher, ancestor, true)) return true;
+    slashIdx = norm.indexOf('/', slashIdx + 1);
+  }
+  return isIgnoredDirectGitIgnoreWeb(matcher, norm, isDir);
+}
+
+/**
+ * Builds a deterministic zero-loss conflict copy relative path for `renameBoth` sync conflicts,
+ * matching desktop naming (`<stem> (conflict-left)<ext>`, `<stem> (conflict-right)<ext>`,
+ * and `-2`/`-3` suffix fallback when `attempt > 1`).
+ */
+export function buildConflictCopyNameWeb(
+  relPath: string,
+  side: 'left' | 'right',
+  attempt = 1,
+): string {
+  const norm = normalizeGitIgnoreRelWeb(relPath);
+  const slashIdx = norm.lastIndexOf('/');
+  const parent = slashIdx >= 0 ? norm.slice(0, slashIdx) : '';
+  const fileName = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+  const dotIdx = fileName.lastIndexOf('.');
+  const hasExt = dotIdx > 0 && dotIdx < fileName.length - 1;
+  const stem = hasExt ? fileName.slice(0, dotIdx) : fileName;
+  const extPart = hasExt ? fileName.slice(dotIdx) : '';
+  const tag = side === 'left' ? 'conflict-left' : 'conflict-right';
+  const n = Math.max(1, Math.floor(Number(attempt) || 1));
+  const suffix = n === 1 ? `(${tag})` : `(${tag}-${n})`;
+  const nextName = `${stem} ${suffix}${extPart}`;
+  return parent ? `${parent}/${nextName}` : nextName;
+}
+
+// --- Folder Diff Markdown & JSON Summary Exporters ---
+
+export interface FolderDiffSummaryCountsWeb {
+  totalItems: number;
+  sameFiles: number;
+  diffFiles: number;
+  contentDiffFiles: number;
+  leftNewerFiles: number;
+  rightNewerFiles: number;
+  leftOrphanFiles: number;
+  rightOrphanFiles: number;
+  renamedFiles: number;
+  changedFiles: number;
+  totalLeftBytes: number;
+  totalRightBytes: number;
+  elapsedMs: number;
+}
+
+export interface FolderDiffJsonEntryWeb {
+  relPath: string;
+  name: string;
+  isDir: boolean;
+  isArchive: boolean;
+  status: FolderDiffStatus;
+  contentDiff: boolean;
+  leftSize?: number;
+  rightSize?: number;
+  leftModifiedMs?: number;
+  rightModifiedMs?: number;
+  pairedRelPath?: string;
+  detail?: string;
+}
+
+export interface FolderDiffJsonSummaryWeb {
+  leftRoot: string;
+  rightRoot: string;
+  leftIsArchive: boolean;
+  rightIsArchive: boolean;
+  counts: FolderDiffSummaryCountsWeb;
+  changedEntries: FolderDiffJsonEntryWeb[];
+}
+
+function escapeMarkdownCellWeb(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\|/g, '\\|')
+    .replace(/\r\n/g, ' ')
+    .replace(/[\r\n]/g, ' ');
+}
+
+function statusMarkdownLabelWeb(status: FolderDiffStatus): string {
+  switch (status) {
+    case 'same':
+      return 'Same';
+    case 'diff':
+      return 'Diff';
+    case 'leftNewer':
+      return 'Left Newer';
+    case 'rightNewer':
+      return 'Right Newer';
+    case 'leftOrphan':
+      return 'Left Only';
+    case 'rightOrphan':
+      return 'Right Only';
+    case 'renamed':
+      return 'Renamed';
+    case 'error':
+      return 'Error';
+    default:
+      return String(status);
+  }
+}
+
+/**
+ * Exports a folder comparison result as GFM Markdown containing roots, aggregate summary counts,
+ * and a pipe/newline-escaped status table capped at `maxRows` (`0` or omitted defaults to `500`).
+ */
+export function exportFolderDiffMarkdownWeb(
+  compare: FolderCompareResult,
+  maxRows = 0,
+): string {
+  const cap = maxRows > 0 ? Math.floor(maxRows) : DEFAULT_FOLDER_MD_MAX_ROWS_WEB;
+  const s = compare.stats;
+  const renamedFiles = s.renamedFiles ?? 0;
+  const changedFiles =
+    s.diffFiles +
+    s.leftNewerFiles +
+    s.rightNewerFiles +
+    s.leftOrphanFiles +
+    s.rightOrphanFiles +
+    renamedFiles;
+
+  const lines: string[] = [
+    '# Folder Diff Summary',
+    '',
+    `- **Left**: \`${escapeMarkdownCellWeb(compare.leftRoot)}\``,
+    `- **Right**: \`${escapeMarkdownCellWeb(compare.rightRoot)}\``,
+    `- **Totals**: ${s.totalItems} items (${s.sameFiles} same, ${changedFiles} changed: ${s.diffFiles} diff, ${s.leftNewerFiles} left newer, ${s.rightNewerFiles} right newer, ${s.leftOrphanFiles} left only, ${s.rightOrphanFiles} right only, ${renamedFiles} renamed)`,
+    `- **Bytes**: left ${s.totalLeftBytes} B / right ${s.totalRightBytes} B`,
+    '',
+  ];
+
+  if (compare.entries.length === 0) {
+    lines.push('_No entries._', '');
+    return lines.join('\n');
+  }
+
+  lines.push('| Path | Type | Status | Left Size | Right Size | Detail |');
+  lines.push('| --- | --- | --- | ---: | ---: | --- |');
+
+  const shown = Math.min(compare.entries.length, cap);
+  for (let i = 0; i < shown; i++) {
+    const entry = compare.entries[i];
+    const entryType = entry.isDir ? 'dir' : entry.isArchive ? 'archive' : 'file';
+    const leftSize = entry.left && !entry.left.isDir ? `${entry.left.size} B` : '-';
+    const rightSize = entry.right && !entry.right.isDir ? `${entry.right.size} B` : '-';
+    const detailRaw = entry.detail ?? entry.pairedRelPath ?? '';
+    lines.push(
+      `| ${escapeMarkdownCellWeb(entry.relPath)} | ${entryType} | ${statusMarkdownLabelWeb(entry.status)} | ${leftSize} | ${rightSize} | ${escapeMarkdownCellWeb(detailRaw)} |`,
+    );
+  }
+
+  if (compare.entries.length > cap) {
+    const omitted = compare.entries.length - cap;
+    lines.push(
+      '',
+      `_Showing ${shown} of ${compare.entries.length} entries (${omitted} omitted; cap: ${cap})._`,
+    );
+  }
+
+  lines.push('');
+  return lines.join('\n');
+}
+
+/**
+ * Exports a pretty-printed structured JSON summary of a folder comparison containing root
+ * metadata, aggregate counts, and changed entries (excluding identical files, manually ignored
+ * entries, and matched container directories).
+ */
+export function exportFolderDiffJsonSummaryWeb(compare: FolderCompareResult): string {
+  const s = compare.stats;
+  const renamedFiles = s.renamedFiles ?? 0;
+  const contentDiffFiles = s.contentDiffFiles ?? 0;
+  const changedFiles =
+    s.diffFiles +
+    s.leftNewerFiles +
+    s.rightNewerFiles +
+    s.leftOrphanFiles +
+    s.rightOrphanFiles +
+    renamedFiles;
+
+  const changedEntries: FolderDiffJsonEntryWeb[] = [];
+  for (const rawEntry of compare.entries) {
+    const e = rawEntry as FolderEntryNodeWeb;
+    if (e.manuallyIgnored || e.status === 'same') continue;
+    const isMatchedDir = Boolean(e.isDir && e.left?.isDir && e.right?.isDir);
+    if (isMatchedDir) continue;
+
+    const item: FolderDiffJsonEntryWeb = {
+      relPath: e.relPath,
+      name: e.name,
+      isDir: e.isDir,
+      isArchive: e.isArchive,
+      status: e.status,
+      contentDiff: Boolean(e.contentDiff),
+    };
+    if (e.left && !e.left.isDir) {
+      item.leftSize = e.left.size;
+      item.leftModifiedMs = e.left.modifiedMs;
+    }
+    if (e.right && !e.right.isDir) {
+      item.rightSize = e.right.size;
+      item.rightModifiedMs = e.right.modifiedMs;
+    }
+    if (e.pairedRelPath) item.pairedRelPath = e.pairedRelPath;
+    if (e.detail) item.detail = e.detail;
+    changedEntries.push(item);
+  }
+
+  const summary: FolderDiffJsonSummaryWeb = {
+    leftRoot: compare.leftRoot,
+    rightRoot: compare.rightRoot,
+    leftIsArchive: compare.leftIsArchive,
+    rightIsArchive: compare.rightIsArchive,
+    counts: {
+      totalItems: s.totalItems,
+      sameFiles: s.sameFiles,
+      diffFiles: s.diffFiles,
+      contentDiffFiles,
+      leftNewerFiles: s.leftNewerFiles,
+      rightNewerFiles: s.rightNewerFiles,
+      leftOrphanFiles: s.leftOrphanFiles,
+      rightOrphanFiles: s.rightOrphanFiles,
+      renamedFiles,
+      changedFiles,
+      totalLeftBytes: s.totalLeftBytes,
+      totalRightBytes: s.totalRightBytes,
+      elapsedMs: s.elapsedMs,
+    },
+    changedEntries,
+  };
+
+  return JSON.stringify(summary, null, 2);
 }
 
 

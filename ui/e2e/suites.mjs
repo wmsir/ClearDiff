@@ -105,6 +105,11 @@ async function scenarioHomeWorkbench({ browser, baseUrl, viewport }) {
     assert(sectionCount >= 3, `Expected >= 3 sidebar sections, got ${sectionCount}`);
     const cardCount = await page.locator('.session-grid .session-card').count();
     assert(cardCount === 12, `Expected 12 session cards on Home, got ${cardCount}`);
+    // v1.13.0: Updated format hints (.parquet on Table card, .mp4/.webm on Picture card)
+    const tblHintText = await page.locator('[data-testid="card-formats-tableCompare"]').innerText();
+    assert(tblHintText.includes('.parquet'), `Table card format hints should include .parquet (got "${tblHintText}")`);
+    const picHintText = await page.locator('[data-testid="card-formats-pictureCompare"]').innerText();
+    assert(picHintText.includes('.mp4') && picHintText.includes('.webm'), `Picture card format hints should include .mp4/.webm (got "${picHintText}")`);
     await session.assertHealthy('Home Workbench initial');
 
     // Launch Folder Compare Demo from Home
@@ -137,6 +142,27 @@ async function scenarioHomeWorkbench({ browser, baseUrl, viewport }) {
     await session.assertHealthy('Home Workbench v1.12.0 Split Workbench swapped');
     await splitBar.locator('[data-testid="btn-split-close"]').click();
     await splitBar.waitFor({ state: 'hidden' });
+
+    // v1.13.0: Compare Two Open Tabs modal (swap, target mode badge & launch fresh compare tab)
+    const compareTwoBtn = page.locator('[data-testid="btn-compare-two-tabs"]');
+    await compareTwoBtn.waitFor({ state: 'visible' });
+    await compareTwoBtn.click();
+    const compareTwoModal = page.locator('[data-testid="compare-two-tabs-modal"]');
+    await compareTwoModal.waitFor({ state: 'visible' });
+    await compareTwoModal.locator('[data-testid="select-compare-tab-a"]').waitFor({ state: 'visible' });
+    await compareTwoModal.locator('[data-testid="select-compare-tab-b"]').waitFor({ state: 'visible' });
+    await compareTwoModal.locator('[data-testid="compare-tabs-target-kind"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Home Workbench v1.13.0 Compare Two Open Tabs modal');
+    await compareTwoModal.locator('[data-testid="btn-compare-tabs-swap"]').click();
+    await page.waitForTimeout(60);
+    const tabCountBeforeCompareTwo = await page.locator('.wb-tab').count();
+    await compareTwoModal.locator('[data-testid="btn-compare-tabs-confirm"]').click();
+    await compareTwoModal.waitFor({ state: 'hidden' });
+    assert(
+      (await page.locator('.wb-tab').count()) === tabCountBeforeCompareTwo + 1,
+      'Compare Two Open Tabs should launch a new comparison tab',
+    );
+    await session.assertHealthy('Home Workbench v1.13.0 Compare Two Tabs launched');
 
     // v1.9.0: Launch Registry Compare Demo from HomeView -> verify clean render & zero header clipping
     await launchHomeDemo(page, 'registryCompare');
@@ -232,7 +258,7 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await page.keyboard.press('Escape');
     await presetsPopover.waitFor({ state: 'hidden' });
 
-    // v1.10.0: Open FolderRulesPopover & toggle xattr/ADS comparison
+    // v1.10.0 + v1.13.0: Open FolderRulesPopover & toggle xattr/ADS + .gitignore rule
     const fcRulesBtn = page.locator('.session-view:visible [data-testid="btn-fc-rules-panel"]');
     await fcRulesBtn.waitFor({ state: 'visible' });
     await fcRulesBtn.click();
@@ -242,10 +268,38 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await xattrChk.waitFor({ state: 'visible' });
     await xattrChk.check();
     assert(await xattrChk.isChecked(), 'FolderRulesPopover xattr/ADS checkbox should check');
-    await session.assertHealthy('Folder Compare Rules & xattr/ADS popover');
+    const gitignoreChk = fcRulesPopover.locator('[data-testid="chk-fc-respect-gitignore"]');
+    await gitignoreChk.waitFor({ state: 'visible' });
+    await gitignoreChk.check();
+    assert(await gitignoreChk.isChecked(), 'FolderRulesPopover .gitignore checkbox should check');
+    await session.assertHealthy('Folder Compare Rules (xattr/ADS + .gitignore) popover');
+    await gitignoreChk.uncheck();
     await xattrChk.uncheck();
     await fcRulesBtn.click();
     await fcRulesPopover.waitFor({ state: 'hidden' });
+
+    // v1.13.0: Verify Folder Diff Markdown & JSON Summary copy buttons are visible & enabled
+    const copyMdBtn = page.locator('.session-view:visible [data-testid="btn-fc-copy-md"]');
+    const copyJsonBtn = page.locator('.session-view:visible [data-testid="btn-fc-copy-json"]');
+    await copyMdBtn.waitFor({ state: 'visible' });
+    await copyJsonBtn.waitFor({ state: 'visible' });
+    assert((await copyMdBtn.isDisabled()) === false, 'Copy Markdown Summary button should be enabled');
+    assert((await copyJsonBtn.isDisabled()) === false, 'Copy JSON Summary button should be enabled');
+
+    // v1.13.0: Batch Visual Image Regression Gallery Modal
+    const galleryBtn = page.locator('.session-view:visible [data-testid="btn-fc-image-gallery"]');
+    await galleryBtn.waitFor({ state: 'visible' });
+    await galleryBtn.click();
+    const galleryModal = page.locator('[data-testid="image-gallery-modal"]');
+    await galleryModal.waitFor({ state: 'visible' });
+    await galleryModal.locator('[data-testid="gallery-summary-cards"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Folder Compare v1.13.0 Image Gallery Modal');
+    await galleryModal.locator('[data-testid="filter-gallery-different"]').click();
+    await page.waitForTimeout(50);
+    await galleryModal.locator('[data-testid="filter-gallery-all"]').click();
+    await page.waitForTimeout(50);
+    await galleryModal.locator('[data-testid="btn-gallery-close"]').click();
+    await galleryModal.waitFor({ state: 'hidden' });
 
     // v1.7.0: Open & close MTP Portable Devices popover
     const mtpBtn = page.locator('.session-view:visible [data-testid="btn-mtp-devices"]');
@@ -367,6 +421,18 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await maxMbpsInput.dispatchEvent('change');
     const parallelSelect = page.locator('.session-view:visible [data-testid="select-sync-parallel"]');
     await parallelSelect.selectOption('4');
+
+    // v1.13.0: Zero-Data-Loss Sync Conflict Policy selector
+    const conflictPolicySel = page.locator('.session-view:visible [data-testid="select-sync-conflict-policy"]');
+    await conflictPolicySel.waitFor({ state: 'visible' });
+    const policyOpts = await conflictPolicySel.locator('option').evaluateAll((els) => els.map((o) => o.value));
+    for (const expectedPol of ['skip', 'keepNewer', 'keepLarger', 'renameBoth']) {
+      assert(policyOpts.includes(expectedPol), `Sync conflict policy missing "${expectedPol}"`);
+    }
+    await conflictPolicySel.selectOption('renameBoth');
+    await page.waitForTimeout(60);
+    await session.assertHealthy('Folder Sync v1.13.0 Conflict Policy renameBoth');
+    await conflictPolicySel.selectOption('skip');
 
     const rtBar = page.locator('.session-view:visible [data-testid="realtime-sync-bar"]');
     await rtBar.waitFor({ state: 'visible' });
@@ -662,13 +728,60 @@ async function scenarioTextCompare({ browser, baseUrl, viewport }) {
     await scopedBanner.locator('[data-testid="btn-restore-full-file"]').click();
     await scopedBanner.waitFor({ state: 'hidden' });
 
-    // Command Palette (Ctrl+K): open, filter, close
+    // v1.13.0: Cross-Format Structured Config Compare Modal
+    const crossFmtBtn = page.locator('.session-view:visible [data-testid="btn-cross-format-compare"]');
+    await crossFmtBtn.waitFor({ state: 'visible' });
+    await crossFmtBtn.click();
+    const crossFmtModal = page.locator('[data-testid="cross-format-compare-modal"]');
+    await crossFmtModal.waitFor({ state: 'visible' });
+    await page.waitForTimeout(100);
+    await session.assertHealthy('Text Compare v1.13.0 Cross-Format Modal');
+    await crossFmtModal.locator('[data-testid="tab-crossfmt-canonical"]').click();
+    await page.waitForTimeout(60);
+    await session.assertHealthy('Text Compare v1.13.0 Cross-Format Modal (Canonical tab)');
+    await crossFmtModal.locator('[data-testid="btn-crossfmt-close"]').click();
+    await crossFmtModal.waitFor({ state: 'hidden' });
+
+    // v1.13.0: Document Structural Metadata Diff Modal
+    const docStructBtn = page.locator('.session-view:visible [data-testid="btn-doc-structure-diff"]');
+    await docStructBtn.waitFor({ state: 'visible' });
+    await docStructBtn.click();
+    const docStructModal = page.locator('[data-testid="doc-structure-modal"]');
+    await docStructModal.waitFor({ state: 'visible' });
+    await docStructModal.locator('[data-testid="doc-struct-metrics"]').waitFor({ state: 'visible' });
+    await docStructModal.locator('[data-testid="doc-struct-headings"]').waitFor({ state: 'visible' });
+    await docStructModal.locator('[data-testid="doc-struct-links"]').waitFor({ state: 'visible' });
+    await docStructModal.locator('[data-testid="doc-struct-media"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare v1.13.0 Doc Structure Modal');
+    await docStructModal.locator('[data-testid="btn-doc-struct-close"]').click();
+    await docStructModal.waitFor({ state: 'hidden' });
+
+    // v1.13.0: Find & Replace Capture-Group Preview ($1/$2) Strip
+    await page.keyboard.press('Control+f');
+    const findBar = page.locator('.session-view:visible [data-testid="text-find-replace-bar"]');
+    await findBar.waitFor({ state: 'visible' });
+    await findBar.locator('[data-testid="btn-find-regex"]').click();
+    await findBar.locator('[data-testid="find-query-input"]').fill('([A-Za-z]+)');
+    await findBar.locator('[data-testid="replace-query-input"]').fill('[$1]');
+    await page.waitForTimeout(160);
+    await findBar.locator('[data-testid="btn-find-capture-preview"]').click();
+    await findBar.locator('[data-testid="find-capture-preview-strip"]').waitFor({ state: 'visible' });
+    await findBar.locator('[data-testid="find-capture-total"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare v1.13.0 Capture-Group Preview Strip');
+    await findBar.locator('[data-testid="btn-find-close"]').click();
+    await findBar.waitFor({ state: 'hidden' });
+
+    // Command Palette (Ctrl+K): open, verify v1.13 expanded power actions, filter, close
     await page.keyboard.press('Control+k');
-    const palette = page.locator('.modal-card[role="dialog"]');
+    const palette = page.locator('[data-testid="command-palette-modal"]');
     await palette.waitFor({ state: 'visible' });
     const initialCmds = await palette.locator('.cmd-item').count();
-    assert(initialCmds >= 10, `Expected >= 10 command palette items, got ${initialCmds}`);
-    const paletteInput = palette.locator('input.input');
+    assert(initialCmds >= 14, `Expected >= 14 expanded command palette items, got ${initialCmds}`);
+    const paletteInput = palette.locator('[data-testid="input-command-palette"]');
+    await paletteInput.fill('Parquet');
+    await page.waitForTimeout(80);
+    const parquetCmdId = await palette.locator('.cmd-item').first().getAttribute('data-cmd-id');
+    assert(parquetCmdId === 'new:tableCompare', `Expected Parquet search to rank new:tableCompare first, got ${parquetCmdId}`);
     await paletteInput.fill('表格');
     await page.waitForTimeout(80);
     const filteredCmds = await palette.locator('.cmd-item').count();
@@ -676,7 +789,7 @@ async function scenarioTextCompare({ browser, baseUrl, viewport }) {
       filteredCmds > 0 && filteredCmds < initialCmds,
       `Palette filter should narrow results (initial=${initialCmds}, filtered=${filteredCmds})`,
     );
-    await session.assertHealthy('Text Compare Command Palette');
+    await session.assertHealthy('Text Compare v1.13.0 Expanded Command Palette');
     await page.keyboard.press('Escape');
     await palette.waitFor({ state: 'hidden' });
     await session.assertHealthy('Text Compare after closing palette');
@@ -726,6 +839,33 @@ async function scenarioTextMerge({ browser, baseUrl, viewport }) {
       (await mergeLayout.locator('.merge-hunk-block.merge-hunk-active').count()) === 1,
       'Prev Conflict should keep an active conflict hunk',
     );
+
+    // v1.13.0: Only Conflicts filter toggle & Regex Auto-Resolve Rules popover
+    const onlyConflictsChk = page.locator('.session-view:visible [data-testid="chk-tm-only-conflicts"]');
+    await onlyConflictsChk.waitFor({ state: 'visible' });
+    await onlyConflictsChk.check();
+    await page.waitForTimeout(60);
+    const filteredHunks = await mergeLayout.locator('.merge-hunk-block').count();
+    assert(filteredHunks >= 1 && filteredHunks <= conflictCount, `Only Conflicts should show <= ${conflictCount} conflict hunks (got ${filteredHunks})`);
+    await session.assertHealthy('3-Way Text Merge v1.13.0 Only Conflicts filter');
+    await onlyConflictsChk.uncheck();
+    await page.waitForTimeout(60);
+
+    const regexRulesBtn = page.locator('.session-view:visible [data-testid="btn-tm-regex-rules"]');
+    await regexRulesBtn.waitFor({ state: 'visible' });
+    await regexRulesBtn.click();
+    const regexPopover = page.locator('.session-view:visible [data-testid="tm-regex-rules-popover"]');
+    await regexPopover.waitFor({ state: 'visible' });
+    await session.assertHealthy('3-Way Text Merge v1.13.0 Regex Auto-Resolve popover');
+    await regexPopover.locator('[data-testid="input-tm-regex-pattern"]').fill('maxConnections');
+    await regexPopover.locator('[data-testid="select-tm-regex-prefer"]').selectOption('right');
+    await regexPopover.locator('[data-testid="btn-tm-regex-add"]').click();
+    await regexPopover.locator('[data-testid="tm-regex-rule-item"]').first().waitFor({ state: 'visible' });
+    await session.assertHealthy('3-Way Text Merge v1.13.0 Regex Auto-Resolve rule active');
+    await regexPopover.locator('[data-testid="btn-tm-regex-clear"]').click();
+    await page.waitForTimeout(60);
+    await regexRulesBtn.click();
+    await regexPopover.waitFor({ state: 'hidden' });
 
     // Resolve the first conflict with Take Left and verify resolved class updates
     const takeLeftBtn = conflictHunks.first().locator('.mh-actions button', { hasText: /采用左侧|Take Left/i }).first();
@@ -888,6 +1028,25 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     await groupByBtn.click();
     await groupByPanel.waitFor({ state: 'hidden' });
 
+    // v1.13.0: Live PostgreSQL / MySQL Database Diff Modal
+    const liveDbBtn = page.locator('.session-view:visible [data-testid="btn-table-live-db"]');
+    await liveDbBtn.waitFor({ state: 'visible' });
+    await liveDbBtn.click();
+    const liveDbModal = page.locator('[data-testid="live-db-connect-modal"]');
+    await liveDbModal.waitFor({ state: 'visible' });
+    const leftDbPort = liveDbModal.locator('[data-testid="input-livedb-left-port"]');
+    assert((await leftDbPort.inputValue()) === '5432', 'Live DB default PostgreSQL port should be 5432');
+    await liveDbModal.locator('[data-testid="select-livedb-left-kind"]').selectOption('mysql');
+    assert((await leftDbPort.inputValue()) === '3306', 'Live DB MySQL auto-port should switch to 3306');
+    await liveDbModal.locator('[data-testid="select-livedb-left-kind"]').selectOption('postgres');
+    assert((await leftDbPort.inputValue()) === '5432', 'Live DB PostgreSQL auto-port should switch back to 5432');
+    await session.assertHealthy('Table Compare v1.13.0 Live DB Modal (Schema tab)');
+    await liveDbModal.locator('[data-testid="tab-livedb-data"]').click();
+    await liveDbModal.locator('[data-testid="livedb-data-pane"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Table Compare v1.13.0 Live DB Modal (Table Data tab)');
+    await liveDbModal.locator('[data-testid="btn-live-db-close"]').click();
+    await liveDbModal.waitFor({ state: 'hidden' });
+
     await session.assertHealthy('Table Compare demo');
 
     // 5B. Picture Compare: open via More Modes menu + load built-in demo
@@ -938,6 +1097,33 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     await page.locator('.session-view:visible [data-testid="pic-ruler-readout"]').waitFor({ state: 'visible' });
     await session.assertHealthy('Picture Compare v1.12.0 Pixel Ruler active');
     await rulerBtn.click();
+
+    // v1.13.0: Color-Blindness Accessibility Simulation selector & Video Compare Workbench toggle
+    const colorBlindSel = page.locator('.session-view:visible [data-testid="select-pic-colorblind"]');
+    await colorBlindSel.waitFor({ state: 'visible' });
+    const cbOpts = await colorBlindSel.locator('option').evaluateAll((els) => els.map((o) => o.value));
+    for (const mode of ['none', 'protanopia', 'deuteranopia', 'tritanopia', 'achromatopsia']) {
+      assert(cbOpts.includes(mode), `Color-blindness selector missing "${mode}"`);
+    }
+    await colorBlindSel.selectOption('protanopia');
+    await page.locator('.session-view:visible [data-testid="pic-colorblind-badge"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Picture Compare v1.13.0 Color-Blindness Protanopia active');
+    await colorBlindSel.selectOption('none');
+    await page.locator('.session-view:visible [data-testid="pic-colorblind-badge"]').waitFor({ state: 'hidden' });
+
+    const videoToggleBtn = page.locator('.session-view:visible [data-testid="btn-pic-video-compare"]');
+    await videoToggleBtn.waitFor({ state: 'visible' });
+    await videoToggleBtn.click();
+    const videoPane = page.locator('.session-view:visible [data-testid="video-compare-pane"]');
+    await videoPane.waitFor({ state: 'visible' });
+    await videoPane.locator('[data-testid="btn-video-play-toggle"]').waitFor({ state: 'visible' });
+    await videoPane.locator('[data-testid="btn-video-step-prev"]').waitFor({ state: 'visible' });
+    await videoPane.locator('[data-testid="btn-video-step-next"]').waitFor({ state: 'visible' });
+    await videoPane.locator('[data-testid="btn-video-diff-frame"]').waitFor({ state: 'visible' });
+    await videoPane.locator('[data-testid="video-meta-table"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Picture Compare v1.13.0 Video Compare workbench active');
+    await videoToggleBtn.click();
+    await videoPane.waitFor({ state: 'hidden' });
 
     await session.assertHealthy('Picture Compare demo');
 
@@ -1001,8 +1187,52 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     }
     await session.assertHealthy('Hex Analysis Drawer v1.12.0 (Disassembly tab)');
 
+    // v1.13.0: Hex Analysis Drawer Tab 6 Extended Inspector (Bit-flip + Types + Code Snippet Export)
+    await hexAnalysisDrawer.locator('[data-testid="tab-hex-ext-inspector"]').click();
+    await hexAnalysisDrawer.locator('[data-testid="had-panel-ext-inspector"]').waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('[data-testid="hex-ext-bitfield"]').waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('[data-testid="hex-ext-types-grid"]').waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('[data-testid="hex-code-snippet-preview"]').waitFor({ state: 'visible' });
+    await hexAnalysisDrawer.locator('[data-testid="btn-hex-bit-7"]').click();
+    const snippetFmtSel = hexAnalysisDrawer.locator('[data-testid="select-hex-code-format"]');
+    for (const fmt of ['rust_slice', 'python_bytes', 'base64', 'hexdump', 'c_array']) {
+      await snippetFmtSel.selectOption(fmt);
+      await page.waitForTimeout(30);
+    }
+    await session.assertHealthy('Hex Analysis Drawer v1.13.0 (Tab 6 Extended Inspector)');
+
     await hexAnalysisBtn.click();
     await hexAnalysisDrawer.waitFor({ state: 'hidden' });
+
+    // v1.13.0: Hex Manual Byte Offset Shift + Wildcard Hex & Regex ASCII Search
+    const leftShiftIn = page.locator('.session-view:visible [data-testid="input-hex-left-shift"]');
+    const rightShiftIn = page.locator('.session-view:visible [data-testid="input-hex-right-shift"]');
+    const resetShiftBtn = page.locator('.session-view:visible [data-testid="btn-hex-reset-shift"]');
+    await leftShiftIn.waitFor({ state: 'visible' });
+    await rightShiftIn.waitFor({ state: 'visible' });
+    await leftShiftIn.fill('4');
+    await leftShiftIn.press('Enter');
+    await page.waitForTimeout(80);
+    assert((await resetShiftBtn.isDisabled()) === false, 'Hex Reset Shift button should enable after entering offset');
+    await session.assertHealthy('Hex Compare v1.13.0 Manual Byte Offset Shift');
+    await resetShiftBtn.click();
+    await page.waitForTimeout(60);
+
+    const hexFindModeSel = page.locator('.session-view:visible [data-testid="select-hex-find-mode"]');
+    await hexFindModeSel.selectOption('wildcard');
+    await page.locator('.session-view:visible input[placeholder="48 8B ?? 4?"]').fill('?? ??');
+    await page.locator('.session-view:visible [data-testid="btn-hex-find"]').click();
+    await page.locator('.session-view:visible [data-testid="hex-pattern-matches-bar"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="hex-pattern-match-chip"]').first().waitFor({ state: 'visible' });
+    await session.assertHealthy('Hex Compare v1.13.0 Wildcard Hex Search');
+
+    await hexFindModeSel.selectOption('regexAscii');
+    await page.locator('.session-view:visible [data-testid="btn-hex-regex-case"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible input[placeholder*="HTTP/"]').fill('[A-Za-z]{2}');
+    await page.locator('.session-view:visible [data-testid="btn-hex-find"]').click();
+    await page.waitForTimeout(80);
+    await session.assertHealthy('Hex Compare v1.13.0 Regex ASCII Search');
+    await hexFindModeSel.selectOption('hex');
 
     // v1.12.0: Hex Offset Bookmarks Popover
     const hexBmBtn = page.locator('.session-view:visible [data-testid="btn-hex-bookmark"]');
@@ -1239,6 +1469,26 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
 
     await page.keyboard.press('Escape');
     await gitAdvModal.waitFor({ state: 'hidden' });
+
+    // v1.13.0: Git Bisect, Tags & Format-Patch/AM Modal (3 tabs)
+    const gitBisectBtn = gitRoot.locator('[data-testid="btn-git-bisect-tag-modal"]');
+    await gitBisectBtn.waitFor({ state: 'visible' });
+    await gitBisectBtn.click();
+    const gitBisectModal = page.locator('[data-testid="git-bisect-tag-modal"]');
+    await gitBisectModal.waitFor({ state: 'visible' });
+    await gitBisectModal.locator('[data-testid="panel-git-bisect"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Bisect & Tags Modal v1.13.0 (Bisect tab)');
+
+    await gitBisectModal.locator('[data-testid="tab-git-tags"]').click();
+    await gitBisectModal.locator('[data-testid="panel-git-tags"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Bisect & Tags Modal v1.13.0 (Tags tab)');
+
+    await gitBisectModal.locator('[data-testid="tab-git-patches"]').click();
+    await gitBisectModal.locator('[data-testid="panel-git-patches"]').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Bisect & Tags Modal v1.13.0 (Format-Patch & AM tab)');
+
+    await page.keyboard.press('Escape');
+    await gitBisectModal.waitFor({ state: 'hidden' });
 
     await gitSession.assertHealthy('Git Workbench demo');
   } finally {

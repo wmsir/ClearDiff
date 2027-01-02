@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use cleardiff_core::{
     append_audit_event, apply_document_extraction_with_options, apply_large_text_window_edits,
     apply_reg_edits_to_file, apply_reg_edits_to_live_key, apply_signed_revocation_attestation,
-    archive_kind_from_name, clean_display_path, clear_seat_lease, compare_office_pages_visual,
-    compare_pdf_pages_visual_with_renderer, compare_registry_sources, convert_file_for_compare,
-    create_bak_backup_if_enabled, decode_bytes, detect_language_from_path, detect_local_ocr_engine,
-    detect_session_kind, effective_text_limit_bytes, encode_text, enforce_policy_on_preferences,
+    archive_kind_from_name, clean_display_path, clear_seat_lease, compare_document_structures,
+    compare_office_pages_visual, compare_pdf_pages_visual_with_renderer, compare_registry_sources,
+    convert_file_for_compare, create_bak_backup_if_enabled, decode_bytes,
+    detect_language_from_path, detect_local_ocr_engine, detect_session_kind,
+    effective_text_limit_bytes, encode_text, enforce_policy_on_preferences,
     export_docx_redline_file, export_large_text_patch, find_matching_conversion_rule,
     find_next_large_text_diff_window, import_external_config, inspect_pdf_pages, install_license,
     is_live_registry_path, is_probably_binary, list_live_registry_hives, load_enterprise_policy,
@@ -22,13 +23,14 @@ use cleardiff_core::{
     split_nested_archive_virtual_path, verify_audit_log, verify_seat_lease_token,
     verify_signed_crl, write_text_file, AppPreferences, ArchiveKind, AuditLogEntry,
     AuditVerifyReport, ConvertedFileResult, DiffReviewComment, DocumentExtractOptions,
-    DocxRedlineParagraph, DocxRedlineRun, EffectivePolicyDto, FileFormatConversionRule,
-    FolderFilterPreset, LargeTextEditSummary, LargeTextLineEdit, LargeTextPatchSummary,
-    LargeTextReplaceReport, LargeTextSearchResult, LargeTextThreeWayWindow, LargeTextWindowPair,
-    LicenseStatusDto, LineEnding, OcrEngineInfo, OcrEngineKind, OcrOptions, OcrResult,
-    OfficeVisualPageCompare, PdfDocumentInfo, PdfPageVisualDiff, RegCompareResult, RegEditOp,
-    RenderedPdfPage, SavedSession, SavedWorkspace, SeatLeaseState, SessionKind, SessionStoreData,
-    SignedCrlPayload, TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
+    DocumentStructureCompare, DocxRedlineParagraph, DocxRedlineRun, EffectivePolicyDto,
+    FileFormatConversionRule, FolderFilterPreset, LargeTextEditSummary, LargeTextLineEdit,
+    LargeTextPatchSummary, LargeTextReplaceReport, LargeTextSearchResult, LargeTextThreeWayWindow,
+    LargeTextWindowPair, LicenseStatusDto, LineEnding, OcrEngineInfo, OcrEngineKind, OcrOptions,
+    OcrResult, OfficeVisualPageCompare, PdfDocumentInfo, PdfPageVisualDiff, RegCompareResult,
+    RegEditOp, RenderedPdfPage, SavedSession, SavedWorkspace, SeatLeaseState, SessionKind,
+    SessionStoreData, SignedCrlPayload, TextFileDocument, TextFileStats, TextReadOptions,
+    DEFAULT_CHUNK_LINES,
 };
 use cleardiff_remote::{
     build_remote_uri, compare_remote_folders_three_way, compare_sides_with_remote_cancellable,
@@ -45,14 +47,15 @@ use cleardiff_remote::{
     SshConfigHint, SvnBlameLine, SvnLogEntry, DEFAULT_CHECKPOINT_FILENAME,
 };
 use cleardiff_diff::{
-    apply_patch_text, apply_patch_to_directory, build_patch_side_by_side_preview, compare_semantic,
-    compute_line_detail_alignment, dedupe_lines, diff_texts,
-    export_document_redline_html_localized, export_document_redline_html_with_comments,
+    apply_patch_text, apply_patch_to_directory, build_patch_side_by_side_preview,
+    compare_cross_format_configs, compare_semantic, compute_line_detail_alignment, dedupe_lines,
+    diff_texts, export_document_redline_html_localized, export_document_redline_html_with_comments,
     export_text_diff_html_localized, export_text_diff_html_with_comments,
     export_three_way_merge_html_localized, export_unified_patch, format_structured_text,
     merge_three_way_structured, merge_three_way_with_anchors, merge_three_way_with_options,
-    merge_two_way_lines, parse_unified_patch, DiffRowKind, DirectoryPatchResult,
-    LineDetailAlignment, MergeOptions, PatchApplyOptions, PatchApplyResult, PatchVisualPreview,
+    merge_two_way_lines, parse_unified_patch, replace_text_with_captures,
+    CrossFormatCompareResult, DiffRowKind, DirectoryPatchResult, LineDetailAlignment, MergeOptions,
+    PatchApplyOptions, PatchApplyResult, PatchVisualPreview, RegexReplaceResult,
     ReportReviewComment, SemanticDiffResult, StructuredFormat, StructuredMergeResult,
     TextDiffOptions, TextDiffResult, ThreeWayMergeResult, TwoWayMergeResult, UnifiedPatch,
 };
@@ -63,7 +66,8 @@ use cleardiff_fs::{
     copy_file_into_zip, copy_folder_structure_only, copy_path, create_dir_path,
     default_sync_state_db_path, delete_path_with_mode, delete_zip_entry,
     execute_folder_merge_with_options, execute_folder_sync_with_config, export_folder_diff_csv,
-    export_folder_diff_html_localized, export_folder_diff_patch, export_linked_folder_html_report,
+    export_folder_diff_html_localized, export_folder_diff_json_summary,
+    export_folder_diff_markdown, export_folder_diff_patch, export_linked_folder_html_report,
     export_sync_plan_html_localized, find_duplicate_files_cancellable, generate_checksum_manifest,
     list_nested_archive_entries, list_portable_devices, load_sync_state_db, move_path,
     plan_folder_sync, plan_stateful_two_way_sync, read_nested_archive_entry_bytes, rename_path,
@@ -73,53 +77,59 @@ use cleardiff_fs::{
     CopyStructureReport, CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
     FolderCompareProgress, FolderCompareResult, FolderInsightsReport, FolderMergePlan,
     FolderMergeReport, LinkedHtmlReportResult, NestedArchiveEntry, PortableDeviceInfo,
-    SyncActionItem, SyncActionKind, SyncExecutionReport, SyncOptions, SyncPlan, SyncPreset,
-    ZipBatchOp, ZipMutationReport, MAX_ARCHIVE_ENTRY_BYTES,
+    SyncActionItem, SyncActionKind, SyncConflictPolicy, SyncExecutionReport, SyncOptions, SyncPlan,
+    SyncPreset, ZipBatchOp, ZipMutationReport, MAX_ARCHIVE_ENTRY_BYTES,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
     configure_git_external_tool, export_git_diff_html_localized, export_git_diff_patch,
     fetch_pr_diff_patch, find_git_merge_base, get_git_file_blame, get_git_file_history,
-    get_git_status_entries, git_abort_merge, git_abort_rebase, git_cherry_pick, git_commit_amend,
-    git_commit_staged, git_continue_rebase, git_create_branch, git_delete_branch, git_fetch_remote,
-    git_list_reflog, git_list_submodules, git_list_worktrees, git_mark_conflict_resolved,
-    git_merge_branch, git_pull_remote, git_push_remote, git_rebase_todo_preview,
+    get_git_status_entries, git_abort_merge, git_abort_rebase, git_am_abort, git_am_patch,
+    git_bisect_mark, git_bisect_reset, git_bisect_start, git_bisect_status, git_cherry_pick,
+    git_commit_amend, git_commit_staged, git_continue_rebase, git_create_branch, git_create_tag,
+    git_delete_branch, git_delete_tag, git_fetch_remote, git_format_patch, git_list_reflog,
+    git_list_submodules, git_list_tags, git_list_worktrees, git_mark_conflict_resolved,
+    git_merge_branch, git_pull_remote, git_push_remote, git_push_tag, git_rebase_todo_preview,
     git_run_interactive_rebase, git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_pop,
     git_stash_push, git_switch_branch, inspect_git_repo, parse_git_virtual_path,
     read_git_conflict_stages, read_git_file_content, search_git_commits, stage_git_file,
-    unstage_git_file, GitActionResult, GitBlameLine, GitCommitInfo, GitCommitResult,
-    GitCompareResult, GitConflictStages, GitRebaseStep, GitReflogEntry, GitRepoInfo,
-    GitStatusEntry, GitSubmoduleStatus, GitWorktreeEntry, PrDiffPatchResult, GIT_EMPTY_TREE_SHA,
-    REF_INDEX, REF_WORKING_TREE,
+    unstage_git_file, GitActionResult, GitBisectStatus, GitBlameLine, GitCommitInfo,
+    GitCommitResult, GitCompareResult, GitConflictStages, GitRebaseStep, GitReflogEntry,
+    GitRepoInfo, GitStatusEntry, GitSubmoduleStatus, GitTagInfo, GitWorktreeEntry,
+    PrDiffPatchResult, GIT_EMPTY_TREE_SHA, REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
     apply_binary_patch, apply_hex_edits, compute_hex_checksums, compute_hex_entropy_profile,
     disassemble_hex_slice, export_binary_patch, export_hex_diff_html_localized,
-    extract_and_compare_strings, find_and_replace_hex, find_hex_pattern, find_next_hex_diff,
-    inspect_binary_structure, merge_hex_three_way_file, parse_binary_with_custom_template,
+    export_hex_slice_as_code, extract_and_compare_strings, find_and_replace_hex, find_hex_pattern,
+    find_hex_regex_ascii, find_hex_wildcard_pattern, find_next_hex_diff, inspect_binary_structure,
+    inspect_hex_extended_types, merge_hex_three_way_file, parse_binary_with_custom_template,
     patch_hex_file, read_hex_diff_only_page, read_hex_dual_slice, read_hex_page,
     read_hex_three_way_page, scan_hex_aligned, scan_hex_diff, BinaryPatchApplyReport,
     BinaryPatchReport, BinaryStructureReport, DisasmInstruction, HexAlignedScan, HexBytePatch,
     HexChecksumReport, HexDiffOnlyPage, HexDiffRange, HexDualSlice, HexEditOp, HexEditResult,
-    HexEntropyProfile, HexPageResult, HexReplaceReport, HexResyncOptions, HexScanSummary,
-    HexSearchMode, HexStringsCompareResult, HexThreeWayMergeReport, HexThreeWayPage,
-    DEFAULT_HEX_PAGE_BYTES, MAX_HEX_PAGE_BYTES,
+    HexEntropyProfile, HexExtendedInspector, HexPageResult, HexPatternSearchResult,
+    HexReplaceReport, HexResyncOptions, HexScanSummary, HexSearchMode, HexStringsCompareResult,
+    HexThreeWayMergeReport, HexThreeWayPage, DEFAULT_HEX_PAGE_BYTES, MAX_EXPORT_SLICE_BYTES,
+    MAX_HEX_PAGE_BYTES,
 };
 use cleardiff_media::{
-    auto_align_images, compare_audio_waveforms, compare_file_info, compare_image_metadata,
-    compare_images, compare_images_with_options, compose_three_way_image_merge,
-    export_image_diff_html_localized, AudioWaveformCompareResult, FileInfoCompare,
-    ImageAlignResult, ImageCompareOptions, ImageCompareResult, ImageCompositeRegion, ImageMetaDto,
-    ImageMetadataCompare, ImageMetadataCompareResult,
+    auto_align_images, compare_audio_waveforms, compare_file_info, compare_image_folders_gallery,
+    compare_image_metadata, compare_images, compare_images_with_options,
+    compose_three_way_image_merge, export_image_diff_html_localized,
+    export_image_gallery_html_localized, AudioWaveformCompareResult, FileInfoCompare,
+    ImageAlignResult, ImageCompareOptions, ImageCompareResult, ImageCompositeRegion,
+    ImageGalleryReport, ImageMetaDto, ImageMetadataCompare, ImageMetadataCompareResult,
 };
 use cleardiff_table::{
-    apply_table_structural_edits, compare_sqlite_schemas, compare_table_files, compare_tables,
-    compare_workbook_sheets, compile_table_filter_expr, compute_table_group_by,
-    export_merged_table_file, export_table_as_xlsx, export_table_diff_html_localized,
-    is_table_editable, load_table_from_text_with_options, merge_tables_three_way,
-    save_table_cell_edits_for_sheet, SheetDiffSummary, SqliteSchemaDiffResult, TableCellEdit,
-    TableCompareOptions, TableCompareResult, TableEditResult, TableGroupByResult, TableMergeResult,
-    TableStructuralEdit,
+    apply_table_structural_edits, compare_live_db_schemas, compare_live_db_tables,
+    compare_sqlite_schemas, compare_table_files, compare_tables, compare_workbook_sheets,
+    compile_table_filter_expr, compute_table_group_by, export_merged_table_file,
+    export_table_as_xlsx, export_table_diff_html_localized, is_table_editable, list_live_db_tables,
+    load_table_from_text_with_options, merge_tables_three_way, save_table_cell_edits_for_sheet,
+    test_live_db_connection, LiveDbConfig, LiveDbConnectionStatus, LiveDbSchemaDiffResult,
+    LiveDbTableInfo, SheetDiffSummary, SqliteSchemaDiffResult, TableCellEdit, TableCompareOptions,
+    TableCompareResult, TableEditResult, TableGroupByResult, TableMergeResult, TableStructuralEdit,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -2979,6 +2989,7 @@ pub async fn execute_folder_sync_cmd(
     max_bytes_per_sec: Option<u64>,
     max_parallel_jobs: Option<usize>,
     sync_win_attributes: Option<bool>,
+    conflict_policy: Option<SyncConflictPolicy>,
 ) -> Result<SyncExecutionReport, String> {
     let pref_perm = state
         .store
@@ -2999,6 +3010,7 @@ pub async fn execute_folder_sync_cmd(
     let bps_cap = max_bytes_per_sec.filter(|&v| v > 0);
     let jobs_cap = max_parallel_jobs.filter(|&v| v > 0);
     let sync_win_attrs = sync_win_attributes.unwrap_or(false);
+    let conflict_pol = conflict_policy.unwrap_or_default();
 
     if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
         let left_is_remote = is_remote_uri(&left_root);
@@ -3089,6 +3101,7 @@ pub async fn execute_folder_sync_cmd(
         max_bytes_per_sec: bps_cap,
         max_parallel_jobs: jobs_cap,
         sync_win_attributes: sync_win_attrs,
+        conflict_policy: conflict_pol,
     };
     let res = tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
@@ -3125,7 +3138,7 @@ pub async fn execute_folder_sync_cmd(
         },
         vec![l_after, r_after],
         format!(
-            "copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}, sync_perms={}, sync_win_attrs={}, stateful={}, verified={}, verify_failures={}",
+            "copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}, sync_perms={}, sync_win_attrs={}, stateful={}, verified={}, verify_failures={}, conflict_policy={conflict_pol:?}, conflict_copies={}",
             res.copied_files,
             res.deleted_items,
             res.backed_up_count,
@@ -3136,7 +3149,8 @@ pub async fn execute_folder_sync_cmd(
             sync_win_attrs,
             save_stateful_db,
             res.verified_files,
-            res.verification_failures
+            res.verification_failures,
+            res.conflict_copies_created
         ),
     );
     Ok(res)
@@ -9574,6 +9588,593 @@ pub async fn consume_detached_session_cmd(
         now.saturating_duration_since(*created).as_secs() < DETACHED_SESSION_TTL_SECS
     });
     Ok(map.remove(clean).map(|(payload, _)| payload))
+}
+
+// ============================================================================
+// ClearDiff v1.13.0 Commands: Live Database Wire Comparison, Document Structure
+// Diff, Cross-Format Config Compare, Regex Capture-Group Replace, Folder Diff
+// Markdown/JSON Summaries, Batch Image Visual Gallery, Hex Wildcard/Regex
+// Search + Extended Data Inspector + Code Snippet Export, and Git Bisect /
+// Tags / Patch Series Workbench
+// ============================================================================
+
+#[tauri::command]
+pub async fn test_live_db_connection_cmd(
+    config: LiveDbConfig,
+) -> Result<LiveDbConnectionStatus, String> {
+    tokio::task::spawn_blocking(move || test_live_db_connection(&config))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn list_live_db_tables_cmd(config: LiveDbConfig) -> Result<Vec<LiveDbTableInfo>, String> {
+    tokio::task::spawn_blocking(move || list_live_db_tables(&config))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_live_db_schemas_cmd(
+    left_config: LiveDbConfig,
+    right_config: LiveDbConfig,
+) -> Result<LiveDbSchemaDiffResult, String> {
+    tokio::task::spawn_blocking(move || compare_live_db_schemas(&left_config, &right_config))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_live_db_tables_cmd(
+    left_config: LiveDbConfig,
+    right_config: LiveDbConfig,
+    left_table: String,
+    right_table: String,
+    options: Option<TableCompareOptions>,
+) -> Result<TableCompareResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let opts = options.unwrap_or_default();
+        compare_live_db_tables(&left_config, &right_config, &left_table, &right_table, &opts)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_document_structures_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+) -> Result<DocumentStructureCompare, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<DocumentStructureCompare, String> {
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, false)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, false)?;
+        let mut res = compare_document_structures(
+            &clean_display_path(l.as_path()),
+            &clean_display_path(r.as_path()),
+        )
+        .map_err(map_err)?;
+        if is_virtual_or_remote_path(&left_path) {
+            res.left.path = left_path;
+        }
+        if is_virtual_or_remote_path(&right_path) {
+            res.right.path = right_path;
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn compare_cross_format_configs_cmd(
+    left_text: String,
+    right_text: String,
+    left_format: Option<String>,
+    right_format: Option<String>,
+    left_hint: Option<String>,
+    right_hint: Option<String>,
+) -> Result<CrossFormatCompareResult, String> {
+    tokio::task::spawn_blocking(move || {
+        compare_cross_format_configs(
+            &left_text,
+            &right_text,
+            left_format.as_deref(),
+            right_format.as_deref(),
+            left_hint.as_deref(),
+            right_hint.as_deref(),
+        )
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_text_with_captures_cmd(
+    text: String,
+    query: String,
+    replacement: String,
+    case_sensitive: bool,
+    is_regex: bool,
+    whole_word: bool,
+    multiline: bool,
+) -> Result<RegexReplaceResult, String> {
+    tokio::task::spawn_blocking(move || {
+        replace_text_with_captures(
+            &text,
+            &query,
+            &replacement,
+            case_sensitive,
+            is_regex,
+            whole_word,
+            multiline,
+        )
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn export_folder_diff_markdown_cmd(
+    compare: FolderCompareResult,
+    max_rows: Option<usize>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        export_folder_diff_markdown(&compare, max_rows.unwrap_or(0))
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_folder_diff_json_summary_cmd(
+    compare: FolderCompareResult,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || export_folder_diff_json_summary(&compare))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_image_folders_gallery_cmd(
+    left_dir: String,
+    right_dir: String,
+    tolerance: Option<u8>,
+    ignore_alpha: Option<bool>,
+    max_images: Option<usize>,
+    thumb_max_dim: Option<u32>,
+) -> Result<ImageGalleryReport, String> {
+    if is_remote_uri(&left_dir) || is_remote_uri(&right_dir) {
+        return Err(
+            "批量图片视觉画廊对比仅支持本地文件夹 / Batch image visual gallery compare supports local folders only"
+                .into(),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        compare_image_folders_gallery(
+            &left_dir,
+            &right_dir,
+            tolerance.unwrap_or(0),
+            ignore_alpha.unwrap_or(false),
+            max_images.unwrap_or(0),
+            thumb_max_dim.unwrap_or(0),
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_image_gallery_html_cmd(
+    state: State<'_, AppState>,
+    report: ImageGalleryReport,
+    locale: Option<String>,
+) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    tokio::task::spawn_blocking(move || {
+        export_image_gallery_html_localized(&report, &active_locale)
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn find_hex_wildcard_pattern_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    pattern: String,
+    start_offset: u64,
+    max_matches: Option<usize>,
+) -> Result<HexPatternSearchResult, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let limit = max_matches.filter(|&v| v > 0).unwrap_or(500);
+    tokio::task::spawn_blocking(move || -> Result<HexPatternSearchResult, String> {
+        let m = materialize_side_path_to_temp(&path, &dir, portable, &policy, None, true)?;
+        find_hex_wildcard_pattern(&clean_display_path(m.as_path()), &pattern, start_offset, limit)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn find_hex_regex_ascii_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    regex_pattern: String,
+    case_sensitive: bool,
+    start_offset: u64,
+    max_matches: Option<usize>,
+) -> Result<HexPatternSearchResult, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let limit = max_matches.filter(|&v| v > 0).unwrap_or(500);
+    tokio::task::spawn_blocking(move || -> Result<HexPatternSearchResult, String> {
+        let m = materialize_side_path_to_temp(&path, &dir, portable, &policy, None, true)?;
+        find_hex_regex_ascii(
+            &clean_display_path(m.as_path()),
+            &regex_pattern,
+            case_sensitive,
+            start_offset,
+            limit,
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn inspect_hex_extended_types_cmd(
+    bytes: Vec<u8>,
+    little_endian: bool,
+) -> Result<HexExtendedInspector, String> {
+    if bytes.len() > MAX_EXPORT_SLICE_BYTES {
+        return Err(format!(
+            "检查字节切片超过 256 KiB 上限 ({} B) / Byte slice exceeds 256 KiB inspector limit",
+            bytes.len()
+        ));
+    }
+    tokio::task::spawn_blocking(move || inspect_hex_extended_types(&bytes, little_endian))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_hex_slice_as_code_cmd(
+    bytes: Vec<u8>,
+    format: String,
+    var_name: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || export_hex_slice_as_code(&bytes, &format, &var_name))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_bisect_status_cmd(repo_path: String) -> Result<GitBisectStatus, String> {
+    ensure_git_allowed()?;
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_bisect_status(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_bisect_start_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    bad_ref: String,
+    good_ref: String,
+) -> Result<GitBisectStatus, String> {
+    ensure_git_allowed()?;
+    if let Ok(r) = resolve_user_path(&repo_path) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_audit = repo_path.clone();
+    let bad_audit = bad_ref.clone();
+    let good_audit = good_ref.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_bisect_start(&r, &bad_ref, &good_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_audit) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    state.record_audit(
+        "git_bisect_start",
+        "ok",
+        vec![repo_audit],
+        format!("bad={bad_audit}, good={good_audit}, active={}", res.active),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_bisect_mark_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    action: String,
+) -> Result<GitBisectStatus, String> {
+    ensure_git_allowed()?;
+    if let Ok(r) = resolve_user_path(&repo_path) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_audit = repo_path.clone();
+    let action_audit = action.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_bisect_mark(&r, &action)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_audit) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    state.record_audit(
+        "git_bisect_mark",
+        "ok",
+        vec![repo_audit],
+        format!(
+            "action={action_audit}, culprit={}",
+            res.culprit_hash.as_deref().unwrap_or("-")
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_bisect_reset_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    if let Ok(r) = resolve_user_path(&repo_path) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_audit = repo_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_bisect_reset(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_audit) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    state.record_audit(
+        "git_bisect_reset",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        res.summary.clone(),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_list_tags_cmd(
+    repo_path: String,
+    limit: Option<usize>,
+) -> Result<Vec<GitTagInfo>, String> {
+    ensure_git_allowed()?;
+    let cap = limit.filter(|&v| v > 0).unwrap_or(200);
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_list_tags(&r, cap)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_create_tag_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    name: String,
+    target_ref: Option<String>,
+    message: Option<String>,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_path.clone();
+    let name_audit = name.clone();
+    let annotated = message.as_deref().is_some_and(|m| !m.trim().is_empty());
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_create_tag(&r, &name, target_ref.as_deref(), message.as_deref())
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_create_tag",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        format!("tag={name_audit}, annotated={annotated}"),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_delete_tag_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    name: String,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_path.clone();
+    let name_audit = name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_delete_tag(&r, &name)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_delete_tag",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        format!("tag={name_audit}"),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_push_tag_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    remote: String,
+    name: String,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_path.clone();
+    let remote_audit = remote.clone();
+    let name_audit = name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_push_tag(&r, &remote, &name)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_push_tag",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        format!("remote={remote_audit}, tag={name_audit}"),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_format_patch_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    range_spec: String,
+    output_dir: String,
+) -> Result<Vec<String>, String> {
+    ensure_git_allowed()?;
+    if is_remote_uri(&output_dir) || is_readonly_virtual_path(&output_dir) {
+        return Err(
+            "无法将补丁系列导出到只读虚拟路径或远程路径 / Cannot export patch series to read-only virtual or remote path"
+                .into(),
+        );
+    }
+    if let Ok(out) = resolve_user_path(&output_dir) {
+        state.watcher.mark_self_write_dir(&out);
+    }
+    let repo_audit = repo_path.clone();
+    let out_audit = output_dir.clone();
+    let range_audit = range_spec.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        let out = resolve_user_path(&output_dir)?;
+        git_format_patch(&r, &range_spec, &out)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(out) = resolve_user_path(&out_audit) {
+        state.watcher.mark_self_write_dir(&out);
+    }
+    state.record_audit(
+        "git_format_patch",
+        "ok",
+        vec![repo_audit, out_audit],
+        format!("range={range_audit}, files={}", files.len()),
+    );
+    Ok(files)
+}
+
+#[tauri::command]
+pub async fn git_am_patch_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+    patch_path: String,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    if let Ok(r) = resolve_user_path(&repo_path) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_audit = repo_path.clone();
+    let patch_audit = patch_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        let p = resolve_user_path(&patch_path)?;
+        git_am_patch(&r, &p)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_audit) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    state.record_audit(
+        "git_am_patch",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit, patch_audit],
+        format!("has_conflicts={}, summary={}", res.has_conflicts, res.summary),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_am_abort_cmd(
+    state: State<'_, AppState>,
+    repo_path: String,
+) -> Result<GitActionResult, String> {
+    ensure_git_allowed()?;
+    if let Ok(r) = resolve_user_path(&repo_path) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_audit = repo_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_path)?;
+        git_am_abort(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_audit) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    state.record_audit(
+        "git_am_abort",
+        if res.ok { "ok" } else { "error" },
+        vec![repo_audit],
+        res.summary.clone(),
+    );
+    Ok(res)
 }
 
 #[cfg(test)]

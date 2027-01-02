@@ -250,6 +250,80 @@ fn build_styles_xml() -> &'static str {
       <w:color w:val="0F172A"/>
     </w:rPr>
   </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:basedOn w:val="Normal"/>
+    <w:next w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:keepLines/>
+      <w:spacing w:before="280" w:after="120"/>
+      <w:pBdr>
+        <w:bottom w:val="single" w:sz="6" w:space="4" w:color="CBD5E1"/>
+      </w:pBdr>
+      <w:outlineLvl w:val="0"/>
+    </w:pPr>
+    <w:rPr>
+      <w:b/>
+      <w:bCs/>
+      <w:sz w:val="32"/>
+      <w:szCs w:val="32"/>
+      <w:color w:val="0F172A"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2">
+    <w:name w:val="heading 2"/>
+    <w:basedOn w:val="Normal"/>
+    <w:next w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:keepLines/>
+      <w:spacing w:before="220" w:after="100"/>
+      <w:outlineLvl w:val="1"/>
+    </w:pPr>
+    <w:rPr>
+      <w:b/>
+      <w:bCs/>
+      <w:sz w:val="26"/>
+      <w:szCs w:val="26"/>
+      <w:color w:val="1E3A8A"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading3">
+    <w:name w:val="heading 3"/>
+    <w:basedOn w:val="Normal"/>
+    <w:next w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:keepLines/>
+      <w:spacing w:before="160" w:after="80"/>
+      <w:outlineLvl w:val="2"/>
+    </w:pPr>
+    <w:rPr>
+      <w:b/>
+      <w:bCs/>
+      <w:sz w:val="24"/>
+      <w:szCs w:val="24"/>
+      <w:color w:val="334155"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="ListBullet">
+    <w:name w:val="List Bullet"/>
+    <w:basedOn w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:spacing w:before="40" w:after="60"/>
+      <w:ind w:left="540" w:hanging="240"/>
+    </w:pPr>
+    <w:rPr>
+      <w:sz w:val="22"/>
+      <w:szCs w:val="22"/>
+      <w:color w:val="1E293B"/>
+    </w:rPr>
+  </w:style>
   <w:style w:type="paragraph" w:styleId="CommentText">
     <w:name w:val="annotation text"/>
     <w:basedOn w:val="Normal"/>
@@ -325,8 +399,499 @@ fn build_comments_xml(
     xml
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Equal,
+    Insert,
+    Delete,
+}
+
+fn classify_run_kind(raw: &str) -> RunKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "insert" | "ins" | "add" | "added" => RunKind::Insert,
+        "delete" | "del" | "remove" | "removed" => RunKind::Delete,
+        _ => RunKind::Equal,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RedlineSummaryCounts {
+    inserted: usize,
+    deleted: usize,
+    modified: usize,
+    comments: usize,
+}
+
+fn compute_redline_summary_counts(
+    paragraphs: &[DocxRedlineParagraph],
+    comments: &[DiffReviewComment],
+) -> RedlineSummaryCounts {
+    let mut inserted = 0usize;
+    let mut deleted = 0usize;
+    let mut modified = 0usize;
+
+    for para in paragraphs {
+        let mut has_ins = false;
+        let mut has_del = false;
+        let mut has_eq = false;
+        for run in &para.runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            match classify_run_kind(&run.kind) {
+                RunKind::Insert => has_ins = true,
+                RunKind::Delete => has_del = true,
+                RunKind::Equal => has_eq = true,
+            }
+        }
+        match (has_ins, has_del, has_eq) {
+            (true, false, false) => inserted += 1,
+            (false, true, false) => deleted += 1,
+            (true, true, _) | (true, false, true) | (false, true, true) => modified += 1,
+            (false, false, _) => {}
+        }
+    }
+
+    RedlineSummaryCounts {
+        inserted,
+        deleted,
+        modified,
+        comments: comments.len(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedParagraphStyle {
+    Normal,
+    Heading1,
+    Heading2,
+    Heading3,
+    ListBullet,
+}
+
+impl DetectedParagraphStyle {
+    fn style_id(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::Heading1 => Some("Heading1"),
+            Self::Heading2 => Some("Heading2"),
+            Self::Heading3 => Some("Heading3"),
+            Self::ListBullet => Some("ListBullet"),
+        }
+    }
+}
+
+fn is_page_or_slide_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(inner) = trimmed
+        .strip_prefix("--- ")
+        .and_then(|s| s.strip_suffix(" ---"))
+    else {
+        return false;
+    };
+    let lower = inner.trim().to_ascii_lowercase();
+    (lower.starts_with("page ") && lower.len() > 5)
+        || (lower.starts_with("slide ") && lower.len() > 6)
+}
+
+fn match_heading_or_bullet_prefix(sample: &str) -> (DetectedParagraphStyle, Option<&'static str>) {
+    if is_page_or_slide_marker(sample) {
+        return (DetectedParagraphStyle::Heading2, None);
+    }
+    let trimmed = sample.trim_start();
+    if trimmed.starts_with("### ") {
+        (DetectedParagraphStyle::Heading3, Some("### "))
+    } else if trimmed.starts_with("## ") {
+        (DetectedParagraphStyle::Heading2, Some("## "))
+    } else if trimmed.starts_with("# ") {
+        (DetectedParagraphStyle::Heading1, Some("# "))
+    } else if trimmed.starts_with("[H3] ") {
+        (DetectedParagraphStyle::Heading3, Some("[H3] "))
+    } else if trimmed.starts_with("[H2] ") {
+        (DetectedParagraphStyle::Heading2, Some("[H2] "))
+    } else if trimmed.starts_with("[H1] ") {
+        (DetectedParagraphStyle::Heading1, Some("[H1] "))
+    } else if trimmed.starts_with("- ") {
+        (DetectedParagraphStyle::ListBullet, Some("- "))
+    } else if trimmed.starts_with("* ") {
+        (DetectedParagraphStyle::ListBullet, Some("* "))
+    } else if trimmed.starts_with("• ") {
+        (DetectedParagraphStyle::ListBullet, Some("• "))
+    } else {
+        (DetectedParagraphStyle::Normal, None)
+    }
+}
+
+fn rewrite_leading_prefix_in_text(
+    text: &str,
+    prefix: &str,
+    replacement: &str,
+) -> Option<String> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix(prefix)?;
+    Some(format!("{replacement}{rest}"))
+}
+
+fn detect_paragraph_style_and_prepare_runs(
+    runs: &[DocxRedlineRun],
+) -> (DetectedParagraphStyle, Vec<DocxRedlineRun>) {
+    let mut accepted = String::new();
+    let mut all_text = String::new();
+    for run in runs {
+        all_text.push_str(&run.text);
+        if classify_run_kind(&run.kind) != RunKind::Delete {
+            accepted.push_str(&run.text);
+        }
+    }
+    let sample = if !accepted.trim().is_empty() {
+        accepted.as_str()
+    } else {
+        all_text.as_str()
+    };
+
+    let (style, matched_prefix) = match_heading_or_bullet_prefix(sample);
+    if style == DetectedParagraphStyle::Normal {
+        return (style, runs.to_vec());
+    }
+    let Some(prefix) = matched_prefix else {
+        return (style, runs.to_vec());
+    };
+    let replacement = if style == DetectedParagraphStyle::ListBullet {
+        "• "
+    } else {
+        ""
+    };
+    if prefix == replacement {
+        return (style, runs.to_vec());
+    }
+
+    let mut prepared = runs.to_vec();
+    // Apply clean prefix normalization to the first non-empty run of each leading side
+    // (preserving `<w:ins>` / `<w:del>` tracked changes without erasing prefix-only level edits).
+    let mut stripped_equal_or_insert = false;
+    let mut stripped_delete = false;
+    for run in &mut prepared {
+        if run.text.is_empty() {
+            continue;
+        }
+        let kind = classify_run_kind(&run.kind);
+        match kind {
+            RunKind::Equal => {
+                if !stripped_equal_or_insert {
+                    if let Some(updated) =
+                        rewrite_leading_prefix_in_text(&run.text, prefix, replacement)
+                    {
+                        run.text = updated;
+                    }
+                }
+                break;
+            }
+            RunKind::Insert => {
+                if !stripped_equal_or_insert {
+                    if let Some(updated) =
+                        rewrite_leading_prefix_in_text(&run.text, prefix, replacement)
+                    {
+                        if !updated.trim().is_empty() || runs.len() == 1 {
+                            run.text = updated;
+                        }
+                    }
+                    stripped_equal_or_insert = true;
+                }
+            }
+            RunKind::Delete => {
+                if !stripped_delete {
+                    if let Some(updated) =
+                        rewrite_leading_prefix_in_text(&run.text, prefix, replacement)
+                    {
+                        if !updated.trim().is_empty() || runs.len() == 1 {
+                            run.text = updated;
+                        }
+                    }
+                    stripped_delete = true;
+                }
+            }
+        }
+        if stripped_equal_or_insert && stripped_delete {
+            break;
+        }
+    }
+
+    // Never leave a paragraph with zero non-empty text if it originally had text.
+    if prepared.iter().all(|r| r.text.is_empty()) && runs.iter().any(|r| !r.text.is_empty()) {
+        return (style, runs.to_vec());
+    }
+    prepared.retain(|r| !r.text.is_empty());
+    (style, prepared)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_summary_cell(
+    xml: &mut String,
+    width_dxa: u32,
+    grid_span: Option<u32>,
+    fill_hex: &str,
+    text_color_hex: &str,
+    bold: bool,
+    size_half_pt: u32,
+    align: Option<&str>,
+    text: &str,
+) {
+    xml.push_str("<w:tc><w:tcPr>");
+    xml.push_str(&format!("<w:tcW w:w=\"{width_dxa}\" w:type=\"dxa\"/>"));
+    if let Some(span) = grid_span {
+        if span > 1 {
+            xml.push_str(&format!("<w:gridSpan w:val=\"{span}\"/>"));
+        }
+    }
+    xml.push_str(&format!(
+        "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill_hex}\"/>"
+    ));
+    xml.push_str("<w:vAlign w:val=\"center\"/></w:tcPr><w:p><w:pPr><w:spacing w:before=\"40\" w:after=\"40\"/>");
+    if let Some(jc) = align {
+        xml.push_str(&format!("<w:jc w:val=\"{jc}\"/>"));
+    }
+    xml.push_str("</w:pPr><w:r><w:rPr>");
+    if bold {
+        xml.push_str("<w:b/><w:bCs/>");
+    }
+    xml.push_str(&format!(
+        "<w:color w:val=\"{text_color_hex}\"/><w:sz w:val=\"{size_half_pt}\"/><w:szCs w:val=\"{size_half_pt}\"/>"
+    ));
+    xml.push_str("</w:rPr>");
+    write_run_text_elements(xml, text, false);
+    xml.push_str("</w:r></w:p></w:tc>");
+}
+
+fn build_redline_summary_table_xml(
+    title: &str,
+    author: &str,
+    timestamp: &str,
+    counts: RedlineSummaryCounts,
+) -> String {
+    let mut xml = String::with_capacity(2048);
+    xml.push_str("    <w:tbl>\n");
+    xml.push_str(
+        "      <w:tblPr>\n\
+         \x20       <w:tblW w:w=\"9026\" w:type=\"dxa\"/>\n\
+         \x20       <w:tblBorders>\n\
+         \x20         <w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"CBD5E1\"/>\n\
+         \x20         <w:left w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"CBD5E1\"/>\n\
+         \x20         <w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"CBD5E1\"/>\n\
+         \x20         <w:right w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"CBD5E1\"/>\n\
+         \x20         <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E2E8F0\"/>\n\
+         \x20         <w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E2E8F0\"/>\n\
+         \x20       </w:tblBorders>\n\
+         \x20       <w:tblCellMar>\n\
+         \x20         <w:top w:w=\"80\" w:type=\"dxa\"/>\n\
+         \x20         <w:left w:w=\"140\" w:type=\"dxa\"/>\n\
+         \x20         <w:bottom w:w=\"80\" w:type=\"dxa\"/>\n\
+         \x20         <w:right w:w=\"140\" w:type=\"dxa\"/>\n\
+         \x20       </w:tblCellMar>\n\
+         \x20     </w:tblPr>\n\
+         \x20     <w:tblGrid>\n\
+         \x20       <w:gridCol w:w=\"2256\"/>\n\
+         \x20       <w:gridCol w:w=\"2257\"/>\n\
+         \x20       <w:gridCol w:w=\"2256\"/>\n\
+         \x20       <w:gridCol w:w=\"2257\"/>\n\
+         \x20     </w:tblGrid>\n",
+    );
+
+    // Row 1: Shaded banner header
+    xml.push_str("      <w:tr><w:trPr><w:tblHeader/></w:trPr>");
+    append_summary_cell(
+        &mut xml,
+        9026,
+        Some(4),
+        "1E293B",
+        "FFFFFF",
+        true,
+        24,
+        None,
+        "Redline Summary",
+    );
+    xml.push_str("</w:tr>\n");
+
+    // Row 2: Document Title
+    xml.push_str("      <w:tr>");
+    append_summary_cell(
+        &mut xml,
+        2256,
+        None,
+        "F1F5F9",
+        "334155",
+        true,
+        20,
+        None,
+        "Document Title",
+    );
+    append_summary_cell(
+        &mut xml,
+        6770,
+        Some(3),
+        "FFFFFF",
+        "0F172A",
+        true,
+        20,
+        None,
+        title,
+    );
+    xml.push_str("</w:tr>\n");
+
+    // Row 3: Author & Timestamp
+    xml.push_str("      <w:tr>");
+    append_summary_cell(
+        &mut xml,
+        2256,
+        None,
+        "F1F5F9",
+        "334155",
+        true,
+        20,
+        None,
+        "Author",
+    );
+    append_summary_cell(
+        &mut xml,
+        2257,
+        None,
+        "FFFFFF",
+        "1E293B",
+        false,
+        20,
+        None,
+        author,
+    );
+    append_summary_cell(
+        &mut xml,
+        2256,
+        None,
+        "F1F5F9",
+        "334155",
+        true,
+        20,
+        None,
+        "Generated",
+    );
+    append_summary_cell(
+        &mut xml,
+        2257,
+        None,
+        "FFFFFF",
+        "475569",
+        false,
+        18,
+        None,
+        timestamp,
+    );
+    xml.push_str("</w:tr>\n");
+
+    // Row 4: Change metric labels
+    xml.push_str("      <w:tr>");
+    append_summary_cell(
+        &mut xml,
+        2256,
+        None,
+        "F8FAFC",
+        "475569",
+        true,
+        18,
+        Some("center"),
+        "Inserted",
+    );
+    append_summary_cell(
+        &mut xml,
+        2257,
+        None,
+        "F8FAFC",
+        "475569",
+        true,
+        18,
+        Some("center"),
+        "Deleted",
+    );
+    append_summary_cell(
+        &mut xml,
+        2256,
+        None,
+        "F8FAFC",
+        "475569",
+        true,
+        18,
+        Some("center"),
+        "Modified",
+    );
+    append_summary_cell(
+        &mut xml,
+        2257,
+        None,
+        "F8FAFC",
+        "475569",
+        true,
+        18,
+        Some("center"),
+        "Comments",
+    );
+    xml.push_str("</w:tr>\n");
+
+    // Row 5: Color-coded metric counts
+    let ins_str = counts.inserted.to_string();
+    let del_str = counts.deleted.to_string();
+    let mod_str = counts.modified.to_string();
+    let cmt_str = counts.comments.to_string();
+    xml.push_str("      <w:tr>");
+    append_summary_cell(
+        &mut xml,
+        2256,
+        None,
+        "ECFDF5",
+        "047857",
+        true,
+        24,
+        Some("center"),
+        &ins_str,
+    );
+    append_summary_cell(
+        &mut xml,
+        2257,
+        None,
+        "FEF2F2",
+        "B91C1C",
+        true,
+        24,
+        Some("center"),
+        &del_str,
+    );
+    append_summary_cell(
+        &mut xml,
+        2256,
+        None,
+        "FFFBEB",
+        "B45309",
+        true,
+        24,
+        Some("center"),
+        &mod_str,
+    );
+    append_summary_cell(
+        &mut xml,
+        2257,
+        None,
+        "EFF6FF",
+        "1D4ED8",
+        true,
+        24,
+        Some("center"),
+        &cmt_str,
+    );
+    xml.push_str("</w:tr>\n");
+
+    xml.push_str("    </w:tbl>\n");
+    xml
+}
+
 fn build_document_xml(
     title: &str,
+    effective_title: &str,
     author: &str,
     timestamp: &str,
     paragraphs: &[DocxRedlineParagraph],
@@ -334,6 +899,7 @@ fn build_document_xml(
 ) -> String {
     let esc_author = xml_escape(author);
     let esc_ts = xml_escape(timestamp);
+    let summary_counts = compute_redline_summary_counts(paragraphs, comments);
 
     // Map each comment (numeric id = idx + 1) to a paragraph index, anchoring unmatched comments
     // on the final paragraph (or title/fallback paragraph) so no comment ID is ever orphaned.
@@ -363,13 +929,21 @@ fn build_document_xml(
     // Revision w:id starts strictly after comment IDs to guarantee global uniqueness per ECMA-376.
     let mut next_rev_id: u64 = (comments.len() as u64).saturating_add(1);
 
-    let mut xml = String::with_capacity(2048 + paragraphs.len() * 128);
+    let mut xml = String::with_capacity(4096 + paragraphs.len() * 144);
     xml.push_str(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <w:body>
 "#,
     );
+
+    // Prepend shaded executive Redline Summary Table right at the top of the deliverable.
+    xml.push_str(&build_redline_summary_table_xml(
+        effective_title,
+        author,
+        timestamp,
+        summary_counts,
+    ));
 
     if !title.trim().is_empty() {
         xml.push_str("    <w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr>");
@@ -401,19 +975,26 @@ fn build_document_xml(
             ));
         }
         xml.push_str("</w:p>\n");
+    } else {
+        // Subtle spacing paragraph between the summary table and the first body paragraph.
+        xml.push_str("    <w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"100\"/></w:pPr></w:p>\n");
     }
 
     for (p_idx, para) in paragraphs.iter().enumerate() {
         let attached = para_comments.get(&p_idx).map(Vec::as_slice).unwrap_or(&[]);
+        let (detected_style, prepared_runs) = detect_paragraph_style_and_prepare_runs(&para.runs);
+
         xml.push_str("    <w:p>");
+        if let Some(style_id) = detected_style.style_id() {
+            xml.push_str(&format!("<w:pPr><w:pStyle w:val=\"{style_id}\"/></w:pPr>"));
+        }
         for &cid in attached {
             xml.push_str(&format!("<w:commentRangeStart w:id=\"{cid}\"/>"));
         }
 
-        for run in &para.runs {
-            let kind = run.kind.trim().to_ascii_lowercase();
-            match kind.as_str() {
-                "insert" | "ins" | "add" | "added" => {
+        for run in &prepared_runs {
+            match classify_run_kind(&run.kind) {
+                RunKind::Insert => {
                     let rid = next_rev_id;
                     next_rev_id = next_rev_id.saturating_add(1);
                     xml.push_str(&format!(
@@ -422,7 +1003,7 @@ fn build_document_xml(
                     write_run_text_elements(&mut xml, &run.text, false);
                     xml.push_str("</w:r></w:ins>");
                 }
-                "delete" | "del" | "remove" | "removed" => {
+                RunKind::Delete => {
                     let rid = next_rev_id;
                     next_rev_id = next_rev_id.saturating_add(1);
                     xml.push_str(&format!(
@@ -431,7 +1012,7 @@ fn build_document_xml(
                     write_run_text_elements(&mut xml, &run.text, true);
                     xml.push_str("</w:r></w:del>");
                 }
-                _ => {
+                RunKind::Equal => {
                     xml.push_str("<w:r>");
                     write_run_text_elements(&mut xml, &run.text, false);
                     xml.push_str("</w:r>");
@@ -488,6 +1069,7 @@ pub fn export_docx_redline_bytes(
     let settings = build_settings_xml();
     let document_xml = build_document_xml(
         title,
+        effective_title,
         effective_author,
         &timestamp,
         paragraphs,
@@ -704,11 +1286,206 @@ mod tests {
         let extracted = extract_document_bytes("contract-redline.docx", &disk_bytes)
             .unwrap()
             .unwrap();
-        assert_eq!(extracted.text, "Clean text + addition");
+        assert!(extracted.text.contains("Redline Summary"));
+        assert!(extracted.text.contains("Clean text + addition"));
 
         // Rejects path traversal.
         assert!(export_docx_redline_file("../escape.docx", "t", "a", &paragraphs, &[]).is_err());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generates_rich_heading_bullet_styles_and_shaded_redline_summary_table() {
+        let paragraphs = vec![
+            DocxRedlineParagraph {
+                line_no: Some(1),
+                runs: vec![
+                    DocxRedlineRun {
+                        kind: "equal".into(),
+                        text: "# Master Services ".into(),
+                    },
+                    DocxRedlineRun {
+                        kind: "delete".into(),
+                        text: "Draft".into(),
+                    },
+                    DocxRedlineRun {
+                        kind: "insert".into(),
+                        text: "Agreement".into(),
+                    },
+                ],
+            },
+            DocxRedlineParagraph {
+                line_no: Some(2),
+                runs: vec![DocxRedlineRun {
+                    kind: "equal".into(),
+                    text: "## Scope of Deliverables".into(),
+                }],
+            },
+            DocxRedlineParagraph {
+                line_no: Some(3),
+                runs: vec![DocxRedlineRun {
+                    kind: "insert".into(),
+                    text: "### Milestone Acceptance".into(),
+                }],
+            },
+            DocxRedlineParagraph {
+                line_no: Some(4),
+                runs: vec![DocxRedlineRun {
+                    kind: "equal".into(),
+                    text: "--- Page 2 ---".into(),
+                }],
+            },
+            DocxRedlineParagraph {
+                line_no: Some(5),
+                runs: vec![DocxRedlineRun {
+                    kind: "equal".into(),
+                    text: "--- Slide 3 ---".into(),
+                }],
+            },
+            DocxRedlineParagraph {
+                line_no: Some(6),
+                runs: vec![
+                    DocxRedlineRun {
+                        kind: "equal".into(),
+                        text: "- Deliver monthly ".into(),
+                    },
+                    DocxRedlineRun {
+                        kind: "delete".into(),
+                        text: "CSV".into(),
+                    },
+                    DocxRedlineRun {
+                        kind: "insert".into(),
+                        text: "audit".into(),
+                    },
+                    DocxRedlineRun {
+                        kind: "equal".into(),
+                        text: " reports".into(),
+                    },
+                ],
+            },
+            DocxRedlineParagraph {
+                line_no: Some(7),
+                runs: vec![DocxRedlineRun {
+                    kind: "insert".into(),
+                    text: "* 99.95% uptime SLA".into(),
+                }],
+            },
+            DocxRedlineParagraph {
+                line_no: Some(8),
+                runs: vec![DocxRedlineRun {
+                    kind: "delete".into(),
+                    text: "• Legacy waiver clause".into(),
+                }],
+            },
+        ];
+        let comments = vec![
+            DiffReviewComment {
+                id: "r1".into(),
+                side: "right".into(),
+                line_no: 1,
+                author: "General Counsel".into(),
+                body: "Approved updated title.".into(),
+                status: "resolved".into(),
+                created_at: "2027-01-02T09:00:00Z".into(),
+            },
+            DiffReviewComment {
+                id: "r2".into(),
+                side: "right".into(),
+                line_no: 6,
+                author: "Security".into(),
+                body: "Audit report format confirmed.".into(),
+                status: "open".into(),
+                created_at: "2027-01-02T09:15:00Z".into(),
+            },
+        ];
+
+        let bytes = export_docx_redline_bytes(
+            "Enterprise MSA Redline",
+            "Legal Review Team",
+            &paragraphs,
+            &comments,
+        )
+        .unwrap();
+
+        let styles_xml = read_zip_entry(&bytes, "word/styles.xml").unwrap();
+        let doc_xml = read_zip_entry(&bytes, "word/document.xml").unwrap();
+
+        // 1. Native OOXML styles defined in word/styles.xml
+        assert!(styles_xml.contains("w:styleId=\"Heading1\""));
+        assert!(styles_xml.contains("w:styleId=\"Heading2\""));
+        assert!(styles_xml.contains("w:styleId=\"Heading3\""));
+        assert!(styles_xml.contains("w:styleId=\"ListBullet\""));
+
+        // 2. Shaded executive Redline Summary Table prepended at top of <w:body>
+        let tbl_pos = doc_xml.find("<w:tbl>").expect("summary table missing");
+        let title_pos = doc_xml
+            .find("<w:pStyle w:val=\"Title\"/>")
+            .expect("title paragraph missing");
+        assert!(
+            tbl_pos < title_pos,
+            "summary table must be prepended at top of document body"
+        );
+        assert!(doc_xml.contains("Redline Summary"));
+        assert!(doc_xml.contains("Document Title"));
+        assert!(doc_xml.contains("Enterprise MSA Redline"));
+        assert!(doc_xml.contains("Author"));
+        assert!(doc_xml.contains("Legal Review Team"));
+        assert!(doc_xml.contains("w:fill=\"1E293B\""));
+        assert!(doc_xml.contains("w:fill=\"ECFDF5\""));
+        assert!(doc_xml.contains("w:fill=\"FEF2F2\""));
+        assert!(doc_xml.contains("w:fill=\"FFFBEB\""));
+        assert!(doc_xml.contains("w:fill=\"EFF6FF\""));
+
+        // Verify exact counts: 2 pure inserts (lines 3 & 7), 1 pure delete (line 8),
+        // 2 modified (lines 1 & 6), 2 comments!
+        let counts = compute_redline_summary_counts(&paragraphs, &comments);
+        assert_eq!(counts.inserted, 2);
+        assert_eq!(counts.deleted, 1);
+        assert_eq!(counts.modified, 2);
+        assert_eq!(counts.comments, 2);
+
+        // 3. Auto-detected Heading1/Heading2/Heading3/ListBullet with preserved <w:ins>/<w:del>
+        assert!(doc_xml.contains("<w:pStyle w:val=\"Heading1\"/>"));
+        assert!(doc_xml.contains("<w:pStyle w:val=\"Heading2\"/>"));
+        assert!(doc_xml.contains("<w:pStyle w:val=\"Heading3\"/>"));
+        assert!(doc_xml.contains("<w:pStyle w:val=\"ListBullet\"/>"));
+        assert!(doc_xml.contains("<w:delText xml:space=\"preserve\">Draft</w:delText>"));
+        assert!(doc_xml.contains(">Agreement</w:t></w:r></w:ins>"));
+        assert!(doc_xml.contains(">Milestone Acceptance</w:t></w:r></w:ins>"));
+        assert!(doc_xml.contains("--- Page 2 ---"));
+        assert!(doc_xml.contains("--- Slide 3 ---"));
+        assert!(doc_xml.contains("• Deliver monthly "));
+        assert!(doc_xml.contains("• 99.95% uptime SLA"));
+        assert!(doc_xml.contains("• Legacy waiver clause"));
+
+        // 4. Round-trip inspection via Document Structural Metadata Diff Engine!
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_redline_struct_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out_docx = tmp.join("styled-redline.docx");
+        std::fs::write(&out_docx, &bytes).unwrap();
+        let info = crate::document_struct::inspect_document_structure(out_docx.to_str().unwrap())
+            .unwrap();
+        assert_eq!(info.format, "docx");
+        assert_eq!(info.title.as_deref(), Some("Enterprise MSA Redline"));
+        assert_eq!(info.author.as_deref(), Some("Legal Review Team"));
+        assert_eq!(info.table_count, 1);
+        assert_eq!(info.comment_count, 2);
+        assert!(info
+            .headings
+            .iter()
+            .any(|h| h.level == 1 && h.text.contains("Master Services Agreement")));
+        assert!(info
+            .headings
+            .iter()
+            .any(|h| h.level == 2 && h.text == "Scope of Deliverables"));
+        assert!(info
+            .headings
+            .iter()
+            .any(|h| h.level == 3 && h.text == "Milestone Acceptance"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

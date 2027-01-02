@@ -1,3 +1,4 @@
+pub mod cross_format;
 pub mod merge;
 pub mod patch;
 pub mod report;
@@ -6,12 +7,16 @@ pub mod semantic_merge;
 pub mod text;
 pub mod transform;
 
+pub use cross_format::{
+    compare_cross_format_configs, detect_config_format, parse_config_value, render_canonical_json,
+    ConfigValue, CrossFormatChangeKind, CrossFormatCompareResult, CrossFormatDiffEntry,
+};
 pub use merge::{
     apply_two_way_merge_choice, merge_three_way, merge_three_way_with_anchors,
     merge_three_way_with_options, merge_two_way_lines, render_two_way_merged_text,
-    try_merge_line_word_level, MergeHunk, MergeHunkKind, MergeOptions, MergeResolution,
-    ThreeWayAlignmentAnchor, ThreeWayMergeOptions, ThreeWayMergeResult, TwoWayMergeChoice,
-    TwoWayMergeHunk, TwoWayMergeHunkKind, TwoWayMergeResult,
+    try_merge_line_word_level, MergeHunk, MergeHunkKind, MergeOptions, MergeRegexRule,
+    MergeResolution, ThreeWayAlignmentAnchor, ThreeWayMergeOptions, ThreeWayMergeResult,
+    TwoWayMergeChoice, TwoWayMergeHunk, TwoWayMergeHunkKind, TwoWayMergeResult,
 };
 pub use patch::{
     apply_patch_text, apply_patch_to_directory, apply_unified_patch, apply_unified_patch_with,
@@ -44,6 +49,6 @@ pub use text::{
 };
 pub use transform::{
     dedupe_lines, format_ini, format_json, format_structured_text, format_toml, format_xml,
-    format_xml_sorted_attrs, format_yaml, remove_blank_lines, reverse_lines, sort_lines,
-    trim_trailing_whitespace,
+    format_xml_sorted_attrs, format_yaml, remove_blank_lines, replace_text_with_captures,
+    reverse_lines, sort_lines, trim_trailing_whitespace, RegexReplaceResult,
 };

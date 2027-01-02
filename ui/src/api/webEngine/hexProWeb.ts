@@ -2533,3 +2533,1401 @@ export function compareAudioWaveformsWeb(
   const right = decodeAudioBytesAuto(rightBytes, rightPath);
   return compareDecodedAudioWeb(leftPath, left, rightPath, right, numBins);
 }
+
+// ============================================================================
+// 6. Wildcard Hex Search, Thompson NFA ASCII Regex, Extended Data Inspector &
+//    Code Snippet Exporter (v1.13.0)
+// ============================================================================
+
+export const MAX_WILDCARD_PATTERN_BYTES_WEB = 256;
+export const MAX_HEX_PATTERN_SCAN_BYTES_WEB = 128 * 1024 * 1024;
+export const MAX_HEX_PATTERN_MATCHES_WEB = 2_000;
+export const MAX_EXPORT_SLICE_BYTES_WEB = 256 * 1024;
+
+const MAX_REGEX_PATTERN_BYTES_WEB = 2_048;
+const MAX_REGEX_NFA_STATES_WEB = 4_096;
+const MAX_REGEX_NESTING_DEPTH_WEB = 64;
+const MAX_REGEX_REPEAT_BOUND_WEB = 128;
+const MAX_REGEX_MATCH_BYTES_WEB = 512;
+
+const WINDOWS_TO_UNIX_EPOCH_SECS_BIG = 11_644_473_600n;
+const FILETIME_TICKS_PER_SEC_BIG = 10_000_000n;
+const MAX_UNIX_TIMESTAMP_SECS_BIG = 32_503_679_999n;
+
+export interface HexWildcardMatchWeb {
+  offset: number;
+  matchedHex: string;
+  previewAscii: string;
+}
+
+export interface HexPatternSearchResultWeb {
+  totalMatches: number;
+  truncated: boolean;
+  scannedBytes: number;
+  matches: HexWildcardMatchWeb[];
+}
+
+export interface HexExtendedInspectorWeb {
+  byteCount: number;
+  bitfield: [boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean];
+  float16: number | null;
+  unixTs32Utc: string | null;
+  unixTs64Utc: string | null;
+  winFiletimeUtc: string | null;
+  rgb565Hex: string | null;
+  rgba8888Hex: string | null;
+  ipv4: string | null;
+  ipv6: string | null;
+  guidUuid: string | null;
+  uleb128: string | null;
+  sleb128: string | null;
+}
+
+export type HexCodeSnippetFormatWeb =
+  | 'c_array'
+  | 'rust_slice'
+  | 'python_bytes'
+  | 'base64'
+  | 'hexdump';
+
+function toUint8ArrayWeb(input: Uint8Array | number[]): Uint8Array {
+  if (input instanceof Uint8Array) return input;
+  return Uint8Array.from(input, (b) => Number(b) & 0xff);
+}
+
+function formatBytesUpperHexWeb(bytes: Uint8Array): string {
+  const parts: string[] = new Array(bytes.length);
+  for (let i = 0; i < bytes.length; i++) {
+    parts[i] = bytes[i].toString(16).toUpperCase().padStart(2, '0');
+  }
+  return parts.join(' ');
+}
+
+function formatPreviewAsciiWeb(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    out += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+  }
+  return out;
+}
+
+function parseWildcardNibble(code: number): [number, number] | null {
+  if (code === 0x3f /* '?' */) return [0x00, 0x00];
+  if (code >= 0x30 && code <= 0x39) return [code - 0x30, 0x0f];
+  if (code >= 0x61 && code <= 0x66) return [code - 0x61 + 10, 0x0f];
+  if (code >= 0x41 && code <= 0x46) return [code - 0x41 + 10, 0x0f];
+  return null;
+}
+
+/**
+ * Parses a wildcard hex pattern such as `"48 8B ?? 4? ?F"` into `[value, mask]` byte pairs
+ * where byte `b` matches iff `(b & mask) === value`.
+ */
+export function parseWildcardHexPatternWeb(pattern: string): Array<[number, number]> {
+  const pairs: Array<[number, number]> = [];
+  const tokens = String(pattern ?? '').split(/[\s,]+/);
+  for (const rawTok of tokens) {
+    if (!rawTok) continue;
+    const tok =
+      rawTok.startsWith('0x') || rawTok.startsWith('0X') ? rawTok.slice(2) : rawTok;
+    if (!tok || tok.length % 2 !== 0) {
+      throw new Error(`Invalid wildcard hex token: ${JSON.stringify(rawTok)}`);
+    }
+    for (let i = 0; i < tok.length; i += 2) {
+      const hi = parseWildcardNibble(tok.charCodeAt(i));
+      const lo = parseWildcardNibble(tok.charCodeAt(i + 1));
+      if (!hi || !lo) {
+        throw new Error(`Invalid wildcard hex token: ${JSON.stringify(rawTok)}`);
+      }
+      pairs.push([(hi[0] << 4) | lo[0], (hi[1] << 4) | lo[1]]);
+      if (pairs.length > MAX_WILDCARD_PATTERN_BYTES_WEB) {
+        throw new Error(
+          `Wildcard hex pattern exceeds ${MAX_WILDCARD_PATTERN_BYTES_WEB} bytes`,
+        );
+      }
+    }
+  }
+  if (pairs.length === 0) {
+    throw new Error('Wildcard hex pattern cannot be empty');
+  }
+  return pairs;
+}
+
+function popcountByte(v: number): number {
+  let x = v & 0xff;
+  let c = 0;
+  while (x !== 0) {
+    x &= x - 1;
+    c++;
+  }
+  return c;
+}
+
+/**
+ * Searches `bytes` starting at `startOffset` for a wildcard hex pattern (`??`, `4?`, `?F`, `AB`).
+ */
+export function findHexWildcardPatternWeb(
+  bytes: Uint8Array | number[],
+  pattern: string,
+  startOffset = 0,
+  maxMatches = 200,
+): HexPatternSearchResultWeb {
+  const compiled = parseWildcardHexPatternWeb(pattern);
+  const data = toUint8ArrayWeb(bytes);
+  const clampedMax = Math.max(
+    1,
+    Math.min(MAX_HEX_PATTERN_MATCHES_WEB, Math.floor(Number(maxMatches) || 200)),
+  );
+  const start = Math.max(0, Math.floor(Number(startOffset) || 0));
+  if (start >= data.length) {
+    return { totalMatches: 0, truncated: false, scannedBytes: 0, matches: [] };
+  }
+
+  const remaining = data.length - start;
+  const scanLimit = Math.min(remaining, MAX_HEX_PATTERN_SCAN_BYTES_WEB);
+  const scanCapped = remaining > MAX_HEX_PATTERN_SCAN_BYTES_WEB;
+  const plen = compiled.length;
+
+  if (plen > scanLimit) {
+    return { totalMatches: 0, truncated: scanCapped, scannedBytes: scanLimit, matches: [] };
+  }
+
+  let anchorIdx = 0;
+  let anchorBits = 0;
+  for (let i = 0; i < plen; i++) {
+    const bits = popcountByte(compiled[i][1]);
+    if (bits > anchorBits) {
+      anchorBits = bits;
+      anchorIdx = i;
+      if (bits === 8) break;
+    }
+  }
+  const [anchorVal, anchorMask] = compiled[anchorIdx];
+
+  const matches: HexWildcardMatchWeb[] = [];
+  let truncated = false;
+  const endOffset = start + scanLimit;
+  const lastStart = endOffset - plen;
+
+  for (let pos = start; pos <= lastStart; pos++) {
+    if ((data[pos + anchorIdx] & anchorMask) !== anchorVal) continue;
+    let ok = true;
+    for (let j = 0; j < plen; j++) {
+      const [val, mask] = compiled[j];
+      if ((data[pos + j] & mask) !== val) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      if (matches.length < clampedMax) {
+        const slice = data.subarray(pos, pos + plen);
+        matches.push({
+          offset: pos,
+          matchedHex: formatBytesUpperHexWeb(slice),
+          previewAscii: formatPreviewAsciiWeb(slice),
+        });
+      } else {
+        truncated = true;
+        break;
+      }
+    }
+  }
+
+  if (!truncated && scanCapped) truncated = true;
+
+  return {
+    totalMatches: matches.length,
+    truncated,
+    scannedBytes: scanLimit,
+    matches,
+  };
+}
+
+// --- Zero-Backtracking Thompson NFA Byte-Level ASCII Regex Engine ---
+
+class NfaByteClass {
+  readonly words = new Uint32Array(8);
+
+  static empty(): NfaByteClass {
+    return new NfaByteClass();
+  }
+
+  static all(): NfaByteClass {
+    const c = new NfaByteClass();
+    c.words.fill(0xffffffff);
+    return c;
+  }
+
+  static dot(): NfaByteClass {
+    const c = NfaByteClass.all();
+    c.remove(0x0a);
+    return c;
+  }
+
+  static digit(): NfaByteClass {
+    const c = new NfaByteClass();
+    c.insertRange(0x30, 0x39, true);
+    return c;
+  }
+
+  static word(): NfaByteClass {
+    const c = new NfaByteClass();
+    c.insertRange(0x30, 0x39, true);
+    c.insertRange(0x41, 0x5a, true);
+    c.insertRange(0x61, 0x7a, true);
+    c.insert(0x5f);
+    return c;
+  }
+
+  static space(): NfaByteClass {
+    const c = new NfaByteClass();
+    for (const b of [0x20, 0x09, 0x0d, 0x0a, 0x0b, 0x0c]) c.insert(b);
+    return c;
+  }
+
+  insert(b: number): void {
+    const u = b & 0xff;
+    this.words[u >>> 5] |= 1 << (u & 31);
+  }
+
+  remove(b: number): void {
+    const u = b & 0xff;
+    this.words[u >>> 5] &= ~(1 << (u & 31));
+  }
+
+  insertByte(b: number, caseSensitive: boolean): void {
+    this.insert(b);
+    if (!caseSensitive) {
+      if (b >= 0x61 && b <= 0x7a) this.insert(b - 32);
+      else if (b >= 0x41 && b <= 0x5a) this.insert(b + 32);
+    }
+  }
+
+  insertRange(start: number, end: number, caseSensitive: boolean): void {
+    for (let b = start; b <= end; b++) this.insertByte(b, caseSensitive);
+  }
+
+  unionWith(other: NfaByteClass): void {
+    for (let i = 0; i < 8; i++) this.words[i] |= other.words[i];
+  }
+
+  negate(): void {
+    for (let i = 0; i < 8; i++) this.words[i] = ~this.words[i];
+  }
+
+  contains(b: number): boolean {
+    const u = b & 0xff;
+    return (this.words[u >>> 5] & (1 << (u & 31))) !== 0;
+  }
+
+  clone(): NfaByteClass {
+    const c = new NfaByteClass();
+    c.words.set(this.words);
+    return c;
+  }
+}
+
+type HexRegexAst =
+  | { kind: 'empty' }
+  | { kind: 'class'; cls: NfaByteClass }
+  | { kind: 'anchorStart' }
+  | { kind: 'anchorEnd' }
+  | { kind: 'concat'; items: HexRegexAst[] }
+  | { kind: 'alt'; branches: HexRegexAst[] }
+  | { kind: 'repeat'; node: HexRegexAst; min: number; max: number | null };
+
+function singleByteClassWeb(b: number, caseSensitive: boolean): NfaByteClass {
+  const c = NfaByteClass.empty();
+  c.insertByte(b, caseSensitive);
+  return c;
+}
+
+function hexNibbleValWeb(b: number): number | null {
+  if (b >= 0x30 && b <= 0x39) return b - 0x30;
+  if (b >= 0x61 && b <= 0x66) return b - 0x61 + 10;
+  if (b >= 0x41 && b <= 0x46) return b - 0x41 + 10;
+  return null;
+}
+
+class HexRegexParser {
+  private readonly src: Uint8Array;
+  private pos = 0;
+  private readonly caseSensitive: boolean;
+  private depth = 0;
+
+  constructor(pattern: string, caseSensitive: boolean) {
+    this.src = new TextEncoder().encode(pattern);
+    this.caseSensitive = caseSensitive;
+  }
+
+  private peek(): number | null {
+    return this.pos < this.src.length ? this.src[this.pos] : null;
+  }
+
+  private nextByte(): number | null {
+    return this.pos < this.src.length ? this.src[this.pos++] : null;
+  }
+
+  parse(): HexRegexAst {
+    const ast = this.parseAlt();
+    if (this.pos < this.src.length) {
+      throw new Error(
+        `Unexpected character '${String.fromCharCode(this.src[this.pos])}' at byte ${this.pos}`,
+      );
+    }
+    return ast;
+  }
+
+  private parseAlt(): HexRegexAst {
+    const branches: HexRegexAst[] = [this.parseConcat()];
+    while (this.peek() === 0x7c /* '|' */) {
+      this.pos++;
+      branches.push(this.parseConcat());
+    }
+    return branches.length === 1 ? branches[0] : { kind: 'alt', branches };
+  }
+
+  private parseConcat(): HexRegexAst {
+    const items: HexRegexAst[] = [];
+    while (true) {
+      const b = this.peek();
+      if (b === null || b === 0x7c || b === 0x29 /* ')' */) break;
+      items.push(this.parseQuantified());
+    }
+    if (items.length === 0) return { kind: 'empty' };
+    if (items.length === 1) return items[0];
+    return { kind: 'concat', items };
+  }
+
+  private parseQuantified(): HexRegexAst {
+    let node = this.parseAtom();
+    while (true) {
+      const b = this.peek();
+      if (b === 0x2a /* '*' */) {
+        this.pos++;
+        if (this.peek() === 0x3f) this.pos++;
+        node = { kind: 'repeat', node, min: 0, max: null };
+      } else if (b === 0x2b /* '+' */) {
+        this.pos++;
+        if (this.peek() === 0x3f) this.pos++;
+        node = { kind: 'repeat', node, min: 1, max: null };
+      } else if (b === 0x3f /* '?' */) {
+        this.pos++;
+        if (this.peek() === 0x3f) this.pos++;
+        node = { kind: 'repeat', node, min: 0, max: 1 };
+      } else if (b === 0x7b /* '{' */) {
+        const brace = this.tryParseBraceQuantifier();
+        if (!brace) break;
+        if (this.peek() === 0x3f) this.pos++;
+        node = { kind: 'repeat', node, min: brace.min, max: brace.max };
+      } else {
+        break;
+      }
+    }
+    return node;
+  }
+
+  private readDigits(): number | null {
+    const start = this.pos;
+    let val = 0;
+    while (this.pos < this.src.length) {
+      const b = this.src[this.pos];
+      if (b < 0x30 || b > 0x39) break;
+      val = Math.min(MAX_REGEX_REPEAT_BOUND_WEB + 1, val * 10 + (b - 0x30));
+      this.pos++;
+    }
+    return this.pos === start ? null : val;
+  }
+
+  private tryParseBraceQuantifier(): { min: number; max: number | null } | null {
+    const saved = this.pos;
+    this.pos++;
+    const min = this.readDigits();
+    if (min === null) {
+      this.pos = saved;
+      return null;
+    }
+    const next = this.peek();
+    if (next === 0x7d /* '}' */) {
+      this.pos++;
+      if (min > MAX_REGEX_REPEAT_BOUND_WEB) {
+        throw new Error(`Quantifier bound exceeds ${MAX_REGEX_REPEAT_BOUND_WEB}`);
+      }
+      return { min, max: min };
+    }
+    if (next === 0x2c /* ',' */) {
+      this.pos++;
+      if (this.peek() === 0x7d) {
+        this.pos++;
+        if (min > MAX_REGEX_REPEAT_BOUND_WEB) {
+          throw new Error(`Quantifier bound exceeds ${MAX_REGEX_REPEAT_BOUND_WEB}`);
+        }
+        return { min, max: null };
+      }
+      const max = this.readDigits();
+      if (max === null || this.peek() !== 0x7d) {
+        this.pos = saved;
+        return null;
+      }
+      this.pos++;
+      if (max < min) throw new Error(`Invalid quantifier range {${min},${max}}`);
+      if (max > MAX_REGEX_REPEAT_BOUND_WEB) {
+        throw new Error(`Quantifier bound exceeds ${MAX_REGEX_REPEAT_BOUND_WEB}`);
+      }
+      return { min, max };
+    }
+    this.pos = saved;
+    return null;
+  }
+
+  private parseAtom(): HexRegexAst {
+    const b = this.nextByte();
+    if (b === null) throw new Error('Unexpected end of regex pattern');
+    if (b === 0x2a || b === 0x2b || b === 0x3f) {
+      throw new Error(`Quantifier '${String.fromCharCode(b)}' has nothing to repeat`);
+    }
+    if (b === 0x5e /* '^' */) return { kind: 'anchorStart' };
+    if (b === 0x24 /* '$' */) return { kind: 'anchorEnd' };
+    if (b === 0x2e /* '.' */) return { kind: 'class', cls: NfaByteClass.dot() };
+    if (b === 0x28 /* '(' */) {
+      this.depth++;
+      if (this.depth > MAX_REGEX_NESTING_DEPTH_WEB) {
+        throw new Error(`Regex nesting depth exceeds ${MAX_REGEX_NESTING_DEPTH_WEB}`);
+      }
+      if (
+        this.pos + 1 < this.src.length &&
+        this.src[this.pos] === 0x3f &&
+        this.src[this.pos + 1] === 0x3a
+      ) {
+        this.pos += 2;
+      }
+      const inner = this.parseAlt();
+      if (this.nextByte() !== 0x29) throw new Error("Unclosed group '('");
+      this.depth--;
+      return inner;
+    }
+    if (b === 0x5b /* '[' */) return this.parseCharClass();
+    if (b === 0x5c /* '\\' */) return this.parseEscapeAtom();
+    return { kind: 'class', cls: singleByteClassWeb(b, this.caseSensitive) };
+  }
+
+  private parseHexEscape(): number {
+    const hiB = this.nextByte();
+    const loB = this.nextByte();
+    const hi = hiB !== null ? hexNibbleValWeb(hiB) : null;
+    const lo = loB !== null ? hexNibbleValWeb(loB) : null;
+    if (hi === null || lo === null) throw new Error('Invalid \\xHH escape');
+    return (hi << 4) | lo;
+  }
+
+  private parseEscapeAtom(): HexRegexAst {
+    const esc = this.nextByte();
+    if (esc === null) throw new Error('Trailing backslash in regex pattern');
+    let cls: NfaByteClass;
+    switch (esc) {
+      case 0x64 /* 'd' */:
+        cls = NfaByteClass.digit();
+        break;
+      case 0x44 /* 'D' */:
+        cls = NfaByteClass.digit();
+        cls.negate();
+        break;
+      case 0x77 /* 'w' */:
+        cls = NfaByteClass.word();
+        break;
+      case 0x57 /* 'W' */:
+        cls = NfaByteClass.word();
+        cls.negate();
+        break;
+      case 0x73 /* 's' */:
+        cls = NfaByteClass.space();
+        break;
+      case 0x53 /* 'S' */:
+        cls = NfaByteClass.space();
+        cls.negate();
+        break;
+      case 0x74 /* 't' */:
+        cls = singleByteClassWeb(0x09, true);
+        break;
+      case 0x6e /* 'n' */:
+        cls = singleByteClassWeb(0x0a, true);
+        break;
+      case 0x72 /* 'r' */:
+        cls = singleByteClassWeb(0x0d, true);
+        break;
+      case 0x30 /* '0' */:
+        cls = singleByteClassWeb(0x00, true);
+        break;
+      case 0x78 /* 'x' */:
+        cls = singleByteClassWeb(this.parseHexEscape(), this.caseSensitive);
+        break;
+      default:
+        cls = singleByteClassWeb(esc, this.caseSensitive);
+        break;
+    }
+    return { kind: 'class', cls };
+  }
+
+  private parseClassItem(): { kind: 'single'; byte: number } | { kind: 'group'; cls: NfaByteClass } {
+    const b = this.nextByte();
+    if (b === null) throw new Error('Unexpected end inside character class');
+    if (b !== 0x5c) return { kind: 'single', byte: b };
+    const esc = this.nextByte();
+    if (esc === null) throw new Error('Trailing backslash in character class');
+    if (esc === 0x64) return { kind: 'group', cls: NfaByteClass.digit() };
+    if (esc === 0x44) {
+      const c = NfaByteClass.digit();
+      c.negate();
+      return { kind: 'group', cls: c };
+    }
+    if (esc === 0x77) return { kind: 'group', cls: NfaByteClass.word() };
+    if (esc === 0x57) {
+      const c = NfaByteClass.word();
+      c.negate();
+      return { kind: 'group', cls: c };
+    }
+    if (esc === 0x73) return { kind: 'group', cls: NfaByteClass.space() };
+    if (esc === 0x53) {
+      const c = NfaByteClass.space();
+      c.negate();
+      return { kind: 'group', cls: c };
+    }
+    if (esc === 0x74) return { kind: 'single', byte: 0x09 };
+    if (esc === 0x6e) return { kind: 'single', byte: 0x0a };
+    if (esc === 0x72) return { kind: 'single', byte: 0x0d };
+    if (esc === 0x30) return { kind: 'single', byte: 0x00 };
+    if (esc === 0x78) return { kind: 'single', byte: this.parseHexEscape() };
+    return { kind: 'single', byte: esc };
+  }
+
+  private parseCharClass(): HexRegexAst {
+    let negated = false;
+    if (this.peek() === 0x5e /* '^' */) {
+      this.pos++;
+      negated = true;
+    }
+    const cls = NfaByteClass.empty();
+    let first = true;
+    while (true) {
+      const b = this.peek();
+      if (b === null) throw new Error("Unclosed character class '['");
+      if (b === 0x5d /* ']' */ && !first) {
+        this.pos++;
+        break;
+      }
+      first = false;
+      const item = this.parseClassItem();
+      if (item.kind === 'group') {
+        cls.unionWith(item.cls);
+      } else {
+        const startB = item.byte;
+        if (this.peek() === 0x2d /* '-' */ && this.pos + 1 < this.src.length && this.src[this.pos + 1] !== 0x5d) {
+          this.pos++;
+          const endItem = this.parseClassItem();
+          if (endItem.kind === 'single') {
+            if (endItem.byte < startB) {
+              throw new Error('Invalid character class range');
+            }
+            cls.insertRange(startB, endItem.byte, this.caseSensitive);
+          } else {
+            cls.insertByte(startB, this.caseSensitive);
+            cls.insert(0x2d);
+            cls.unionWith(endItem.cls);
+          }
+        } else {
+          cls.insertByte(startB, this.caseSensitive);
+        }
+      }
+    }
+    if (negated) cls.negate();
+    return { kind: 'class', cls };
+  }
+}
+
+type HexNfaState =
+  | { kind: 'byte'; cls: NfaByteClass; next: number }
+  | { kind: 'split'; a: number; b: number }
+  | { kind: 'jump'; next: number }
+  | { kind: 'anchorStart'; next: number }
+  | { kind: 'anchorEnd'; next: number }
+  | { kind: 'match' };
+
+interface HexNfaPatch {
+  stateId: number;
+  slot: 'next' | 'b';
+}
+
+interface HexNfaFragment {
+  start: number;
+  outs: HexNfaPatch[];
+}
+
+interface CompiledHexNfa {
+  states: HexNfaState[];
+  start: number;
+  canMatchEmpty: boolean;
+  firstByteClass: NfaByteClass;
+}
+
+function compileHexNfa(pattern: string, caseSensitive: boolean): CompiledHexNfa {
+  if (!pattern) throw new Error('Regex pattern cannot be empty');
+  const encodedLen = new TextEncoder().encode(pattern).length;
+  if (encodedLen > MAX_REGEX_PATTERN_BYTES_WEB) {
+    throw new Error(`Regex pattern exceeds ${MAX_REGEX_PATTERN_BYTES_WEB} bytes`);
+  }
+  const ast = new HexRegexParser(pattern, caseSensitive).parse();
+  const states: HexNfaState[] = [];
+
+  const pushState = (st: HexNfaState): number => {
+    if (states.length >= MAX_REGEX_NFA_STATES_WEB) {
+      throw new Error(`Regex too complex (exceeds ${MAX_REGEX_NFA_STATES_WEB} NFA states)`);
+    }
+    states.push(st);
+    return states.length - 1;
+  };
+
+  const patchOuts = (outs: HexNfaPatch[], target: number): void => {
+    for (const p of outs) {
+      const st = states[p.stateId];
+      if (p.slot === 'b' && st.kind === 'split') {
+        st.b = target;
+      } else if (
+        st.kind === 'byte' ||
+        st.kind === 'jump' ||
+        st.kind === 'anchorStart' ||
+        st.kind === 'anchorEnd'
+      ) {
+        st.next = target;
+      }
+    }
+  };
+
+  const compileNode = (node: HexRegexAst): HexNfaFragment => {
+    switch (node.kind) {
+      case 'empty': {
+        const s = pushState({ kind: 'jump', next: -1 });
+        return { start: s, outs: [{ stateId: s, slot: 'next' }] };
+      }
+      case 'class': {
+        const s = pushState({ kind: 'byte', cls: node.cls.clone(), next: -1 });
+        return { start: s, outs: [{ stateId: s, slot: 'next' }] };
+      }
+      case 'anchorStart': {
+        const s = pushState({ kind: 'anchorStart', next: -1 });
+        return { start: s, outs: [{ stateId: s, slot: 'next' }] };
+      }
+      case 'anchorEnd': {
+        const s = pushState({ kind: 'anchorEnd', next: -1 });
+        return { start: s, outs: [{ stateId: s, slot: 'next' }] };
+      }
+      case 'concat': {
+        if (node.items.length === 0) return compileNode({ kind: 'empty' });
+        const acc = compileNode(node.items[0]);
+        let outs = acc.outs;
+        for (let i = 1; i < node.items.length; i++) {
+          const next = compileNode(node.items[i]);
+          patchOuts(outs, next.start);
+          outs = next.outs;
+        }
+        return { start: acc.start, outs };
+      }
+      case 'alt': {
+        if (node.branches.length === 0) return compileNode({ kind: 'empty' });
+        let acc = compileNode(node.branches[0]);
+        for (let i = 1; i < node.branches.length; i++) {
+          const right = compileNode(node.branches[i]);
+          const split = pushState({ kind: 'split', a: acc.start, b: right.start });
+          acc = { start: split, outs: [...acc.outs, ...right.outs] };
+        }
+        return acc;
+      }
+      case 'repeat': {
+        const parts: HexNfaFragment[] = [];
+        for (let i = 0; i < node.min; i++) parts.push(compileNode(node.node));
+        if (node.max === null) {
+          const inner = compileNode(node.node);
+          const split = pushState({ kind: 'split', a: inner.start, b: -1 });
+          patchOuts(inner.outs, split);
+          parts.push({ start: split, outs: [{ stateId: split, slot: 'b' }] });
+        } else {
+          for (let i = node.min; i < node.max; i++) {
+            const inner = compileNode(node.node);
+            const split = pushState({ kind: 'split', a: inner.start, b: -1 });
+            parts.push({ start: split, outs: [...inner.outs, { stateId: split, slot: 'b' }] });
+          }
+        }
+        if (parts.length === 0) return compileNode({ kind: 'empty' });
+        const first = parts[0];
+        let outs = first.outs;
+        for (let i = 1; i < parts.length; i++) {
+          patchOuts(outs, parts[i].start);
+          outs = parts[i].outs;
+        }
+        return { start: first.start, outs };
+      }
+    }
+  };
+
+  const root = compileNode(ast);
+  const matchState = pushState({ kind: 'match' });
+  patchOuts(root.outs, matchState);
+
+  let canMatchEmpty = false;
+  const firstByteClass = NfaByteClass.empty();
+  const seen = new Uint8Array(states.length);
+  const stack: number[] = [root.start];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (id < 0 || id >= states.length || seen[id]) continue;
+    seen[id] = 1;
+    const st = states[id];
+    if (st.kind === 'byte') firstByteClass.unionWith(st.cls);
+    else if (st.kind === 'split') {
+      stack.push(st.b, st.a);
+    } else if (st.kind === 'jump' || st.kind === 'anchorStart' || st.kind === 'anchorEnd') {
+      stack.push(st.next);
+    } else if (st.kind === 'match') {
+      canMatchEmpty = true;
+    }
+  }
+
+  return { states, start: root.start, canMatchEmpty, firstByteClass };
+}
+
+class NfaThreadSetWeb {
+  active: number[] = [];
+  readonly stateGen: Uint32Array;
+  readonly stateStart: Float64Array;
+  readonly epsGen: Uint32Array;
+  readonly epsStart: Float64Array;
+  gen = 1;
+  private readonly stackSid: number[] = [];
+  private readonly stackStart: number[] = [];
+
+  constructor(numStates: number) {
+    this.stateGen = new Uint32Array(numStates);
+    this.stateStart = new Float64Array(numStates);
+    this.epsGen = new Uint32Array(numStates);
+    this.epsStart = new Float64Array(numStates);
+  }
+
+  reset(): void {
+    this.active.length = 0;
+    this.gen = (this.gen + 1) >>> 0;
+    if (this.gen === 0) {
+      this.stateGen.fill(0);
+      this.epsGen.fill(0);
+      this.gen = 1;
+    }
+  }
+
+  addClosure(
+    nfa: CompiledHexNfa,
+    entryState: number,
+    threadStart: number,
+    absPos: number,
+    atStart: boolean,
+    atEnd: boolean,
+    best: { start: number; end: number } | null,
+  ): { start: number; end: number } | null {
+    let bestMatch = best;
+    const gen = this.gen;
+    this.stackSid.length = 0;
+    this.stackStart.length = 0;
+    this.stackSid.push(entryState);
+    this.stackStart.push(threadStart);
+
+    while (this.stackSid.length > 0) {
+      const sid = this.stackSid.pop()!;
+      const start = this.stackStart.pop()!;
+      if (sid < 0 || sid >= nfa.states.length) continue;
+      if (this.epsGen[sid] === gen && this.epsStart[sid] <= start) continue;
+      this.epsGen[sid] = gen;
+      this.epsStart[sid] = start;
+
+      const st = nfa.states[sid];
+      if (st.kind === 'byte') {
+        if (this.stateGen[sid] !== gen) {
+          this.stateGen[sid] = gen;
+          this.stateStart[sid] = start;
+          this.active.push(sid);
+        } else if (start < this.stateStart[sid]) {
+          this.stateStart[sid] = start;
+        }
+      } else if (st.kind === 'split') {
+        this.stackSid.push(st.b, st.a);
+        this.stackStart.push(start, start);
+      } else if (st.kind === 'jump') {
+        this.stackSid.push(st.next);
+        this.stackStart.push(start);
+      } else if (st.kind === 'anchorStart') {
+        if (atStart) {
+          this.stackSid.push(st.next);
+          this.stackStart.push(start);
+        }
+      } else if (st.kind === 'anchorEnd') {
+        if (atEnd) {
+          this.stackSid.push(st.next);
+          this.stackStart.push(start);
+        }
+      } else if (st.kind === 'match') {
+        if (
+          !bestMatch ||
+          start < bestMatch.start ||
+          (start === bestMatch.start && absPos > bestMatch.end)
+        ) {
+          bestMatch = { start, end: absPos };
+        }
+      }
+    }
+    return bestMatch;
+  }
+
+  pruneForMatch(maxStart: number, absPos: number): void {
+    let w = 0;
+    for (let i = 0; i < this.active.length; i++) {
+      const sid = this.active[i];
+      const st = this.stateStart[sid];
+      if (st <= maxStart && absPos - st < MAX_REGEX_MATCH_BYTES_WEB) {
+        this.active[w++] = sid;
+      }
+    }
+    this.active.length = w;
+  }
+}
+
+/**
+ * Searches `bytes` for ASCII regular expression matches using a zero-backtracking Thompson NFA
+ * engine (linear worst-case time, immune to ReDoS).
+ */
+export function findHexRegexAsciiWeb(
+  bytes: Uint8Array | number[],
+  regexPattern: string,
+  caseSensitive = true,
+  startOffset = 0,
+  maxMatches = 200,
+): HexPatternSearchResultWeb {
+  const nfa = compileHexNfa(regexPattern, caseSensitive);
+  const data = toUint8ArrayWeb(bytes);
+  const clampedMax = Math.max(
+    1,
+    Math.min(MAX_HEX_PATTERN_MATCHES_WEB, Math.floor(Number(maxMatches) || 200)),
+  );
+  const start = Math.max(0, Math.floor(Number(startOffset) || 0));
+  if (start >= data.length) {
+    return { totalMatches: 0, truncated: false, scannedBytes: 0, matches: [] };
+  }
+
+  const remaining = data.length - start;
+  const scanLimit = Math.min(remaining, MAX_HEX_PATTERN_SCAN_BYTES_WEB);
+  const scanCapped = remaining > MAX_HEX_PATTERN_SCAN_BYTES_WEB;
+  const endOffset = start + scanLimit;
+
+  let curr = new NfaThreadSetWeb(nfa.states.length);
+  let next = new NfaThreadSetWeb(nfa.states.length);
+  let bestMatch: { start: number; end: number } | null = null;
+  let lastNonEmptyEnd: number | null = null;
+
+  const matches: HexWildcardMatchWeb[] = [];
+  let truncated = false;
+
+  const anchorsAt = (p: number): [boolean, boolean] => {
+    const atStart = p === 0 || data[p - 1] === 0x0a;
+    const atEnd =
+      p < data.length
+        ? data[p] === 0x0a || (data[p] === 0x0d && p + 1 < data.length && data[p + 1] === 0x0a)
+        : true;
+    return [atStart, atEnd];
+  };
+
+  let pos = start;
+  while (pos <= endOffset) {
+    if (curr.active.length === 0 && !bestMatch && !nfa.canMatchEmpty && pos < endOffset) {
+      while (pos < endOffset && !nfa.firstByteClass.contains(data[pos])) pos++;
+    }
+
+    const [atStart, atEnd] = anchorsAt(pos);
+    if (!bestMatch) {
+      bestMatch = curr.addClosure(nfa, nfa.start, pos, pos, atStart, atEnd, bestMatch);
+    }
+
+    if (bestMatch) {
+      curr.pruneForMatch(bestMatch.start, pos);
+      if (curr.active.length === 0) {
+        const bStart = bestMatch.start;
+        const bEnd = bestMatch.end;
+        bestMatch = null;
+        const isEmptyAtPrevEnd = bStart === bEnd && lastNonEmptyEnd === bStart;
+        if (!isEmptyAtPrevEnd) {
+          if (matches.length < clampedMax) {
+            const slice = data.subarray(bStart, bEnd);
+            matches.push({
+              offset: bStart,
+              matchedHex: formatBytesUpperHexWeb(slice),
+              previewAscii: formatPreviewAsciiWeb(slice),
+            });
+            if (bEnd > bStart) lastNonEmptyEnd = bEnd;
+          } else {
+            truncated = true;
+            break;
+          }
+        }
+        pos = bEnd === bStart ? bEnd + 1 : bEnd;
+        curr.reset();
+        continue;
+      }
+    }
+
+    if (pos === endOffset) {
+      if (bestMatch) {
+        const bStart = bestMatch.start;
+        const bEnd = bestMatch.end;
+        bestMatch = null;
+        curr.reset();
+        const isEmptyAtPrevEnd = bStart === bEnd && lastNonEmptyEnd === bStart;
+        if (!isEmptyAtPrevEnd) {
+          if (matches.length < clampedMax) {
+            const slice = data.subarray(bStart, bEnd);
+            matches.push({
+              offset: bStart,
+              matchedHex: formatBytesUpperHexWeb(slice),
+              previewAscii: formatPreviewAsciiWeb(slice),
+            });
+            if (bEnd > bStart) lastNonEmptyEnd = bEnd;
+          } else {
+            truncated = true;
+            break;
+          }
+        }
+        if (bEnd < pos) {
+          pos = bEnd === bStart ? bEnd + 1 : bEnd;
+          continue;
+        }
+      }
+      break;
+    }
+
+    const b = data[pos];
+    const nextPos = pos + 1;
+    const [nextAtStart, nextAtEnd] = anchorsAt(nextPos);
+    next.reset();
+    for (let i = 0; i < curr.active.length; i++) {
+      const sid = curr.active[i];
+      const tStart = curr.stateStart[sid];
+      if (pos - tStart >= MAX_REGEX_MATCH_BYTES_WEB) continue;
+      const st = nfa.states[sid];
+      if (st.kind === 'byte' && st.cls.contains(b)) {
+        bestMatch = next.addClosure(nfa, st.next, tStart, nextPos, nextAtStart, nextAtEnd, bestMatch);
+      }
+    }
+    const tmp = curr;
+    curr = next;
+    next = tmp;
+    pos = nextPos;
+  }
+
+  if (!truncated && scanCapped) truncated = true;
+
+  return {
+    totalMatches: matches.length,
+    truncated,
+    scannedBytes: scanLimit,
+    matches,
+  };
+}
+
+// --- Extended Data Inspector ---
+
+function decodeIeee754F16Web(bits: number): number {
+  const sign = ((bits >>> 15) & 1) !== 0 ? -1 : 1;
+  const exp = (bits >>> 10) & 0x1f;
+  const mant = bits & 0x03ff;
+
+  if (exp === 0) {
+    if (mant === 0) return sign < 0 ? -0 : 0;
+    return Math.fround(sign * mant * 2 ** -24);
+  }
+  if (exp === 31) {
+    return mant === 0 ? sign * Infinity : Number.NaN;
+  }
+  return Math.fround(sign * (1 + mant / 1024) * 2 ** (exp - 15));
+}
+
+function civilFromDaysHexBig(daysSinceEpoch: bigint): [number, number, number] {
+  const z = daysSinceEpoch + 719468n;
+  const era = (z >= 0n ? z : z - 146096n) / 146097n;
+  const doe = z - era * 146097n;
+  const yoe = (doe - doe / 1460n + doe / 36524n - doe / 146096n) / 365n;
+  const y = yoe + era * 400n;
+  const doy = doe - (365n * yoe + yoe / 4n - yoe / 100n);
+  const mp = (5n * doy + 2n) / 153n;
+  const d = Number(doy - (153n * mp + 2n) / 5n + 1n);
+  const m = Number(mp < 10n ? mp + 3n : mp - 9n);
+  const year = Number(m <= 2 ? y + 1n : y);
+  return [year, m, d];
+}
+
+function formatUnixUtcHexWeb(secs: bigint): string | null {
+  if (secs < 0n || secs > MAX_UNIX_TIMESTAMP_SECS_BIG) return null;
+  const days = secs / 86400n;
+  const rem = Number(secs % 86400n);
+  const [year, month, day] = civilFromDaysHexBig(days);
+  if (year < 1970 || year > 2999) return null;
+  const hour = Math.floor(rem / 3600);
+  const minute = Math.floor((rem % 3600) / 60);
+  const second = rem % 60;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')} UTC`;
+}
+
+function formatIpv6CanonicalWeb(octets: Uint8Array): string {
+  const segs: number[] = new Array(8);
+  for (let i = 0; i < 8; i++) {
+    segs[i] = (octets[i * 2] << 8) | octets[i * 2 + 1];
+  }
+
+  // IPv4-mapped (::ffff:a.b.c.d)
+  if (
+    segs[0] === 0 &&
+    segs[1] === 0 &&
+    segs[2] === 0 &&
+    segs[3] === 0 &&
+    segs[4] === 0 &&
+    segs[5] === 0xffff
+  ) {
+    return `::ffff:${octets[12]}.${octets[13]}.${octets[14]}.${octets[15]}`;
+  }
+
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (segs[i] === 0) {
+      if (curStart < 0) {
+        curStart = i;
+        curLen = 1;
+      } else {
+        curLen++;
+      }
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    return segs.map((s) => s.toString(16)).join(':');
+  }
+  const left = segs
+    .slice(0, bestStart)
+    .map((s) => s.toString(16))
+    .join(':');
+  const right = segs
+    .slice(bestStart + bestLen)
+    .map((s) => s.toString(16))
+    .join(':');
+  return `${left}::${right}`;
+}
+
+function decodeUleb128BigIntWeb(bytes: Uint8Array): bigint | null {
+  if (bytes.length === 0) return null;
+  let result = 0n;
+  const maxBytes = Math.min(10, bytes.length);
+  for (let idx = 0; idx < maxBytes; idx++) {
+    const b = bytes[idx];
+    const shift = BigInt(idx * 7);
+    const low = BigInt(b & 0x7f);
+    if (shift === 63n) {
+      if ((b & 0x80) !== 0 || low > 1n) return null;
+      return result | (low << 63n);
+    }
+    result |= low << shift;
+    if ((b & 0x80) === 0) return result;
+  }
+  return null;
+}
+
+function decodeSleb128BigIntWeb(bytes: Uint8Array): bigint | null {
+  if (bytes.length === 0) return null;
+  let result = 0n;
+  const maxBytes = Math.min(10, bytes.length);
+  for (let idx = 0; idx < maxBytes; idx++) {
+    const b = bytes[idx];
+    const shift = BigInt(idx * 7);
+    const low = BigInt(b & 0x7f);
+    if (shift === 63n) {
+      if ((b & 0x80) !== 0 || (b !== 0x00 && b !== 0x7f)) return null;
+      const unsigned = result | ((low & 1n) << 63n);
+      return unsigned >= 1n << 63n ? unsigned - (1n << 64n) : unsigned;
+    }
+    result |= low << shift;
+    const nextShift = shift + 7n;
+    if ((b & 0x80) === 0) {
+      if (nextShift < 64n && (b & 0x40) !== 0) {
+        result -= 1n << nextShift;
+      }
+      return result;
+    }
+  }
+  return null;
+}
+
+/**
+ * Inspects extended binary data types starting at `bytes[0]` (`f16`, Unix 32/64 UTC,
+ * Windows FILETIME UTC, RGB565, RGBA8888, IPv4, IPv6, GUID/UUID, ULEB128/SLEB128, 8-bit bitfield).
+ */
+export function inspectHexExtendedTypesWeb(
+  bytes: Uint8Array | number[],
+  littleEndian = true,
+): HexExtendedInspectorWeb {
+  const data = toUint8ArrayWeb(bytes);
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+
+  const b0 = data.length > 0 ? data[0] : 0;
+  const bitfield: [boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean] =
+    data.length > 0
+      ? [
+          ((b0 >>> 7) & 1) !== 0,
+          ((b0 >>> 6) & 1) !== 0,
+          ((b0 >>> 5) & 1) !== 0,
+          ((b0 >>> 4) & 1) !== 0,
+          ((b0 >>> 3) & 1) !== 0,
+          ((b0 >>> 2) & 1) !== 0,
+          ((b0 >>> 1) & 1) !== 0,
+          (b0 & 1) !== 0,
+        ]
+      : [false, false, false, false, false, false, false, false];
+
+  let float16: number | null = null;
+  let rgb565Hex: string | null = null;
+  if (data.length >= 2) {
+    const raw16 = view.getUint16(0, littleEndian);
+    float16 = decodeIeee754F16Web(raw16);
+    const r5 = (raw16 >>> 11) & 0x1f;
+    const g6 = (raw16 >>> 5) & 0x3f;
+    const b5 = raw16 & 0x1f;
+    const r8 = (r5 << 3) | (r5 >>> 2);
+    const g8 = (g6 << 2) | (g6 >>> 4);
+    const b8 = (b5 << 3) | (b5 >>> 2);
+    rgb565Hex = `#${r8.toString(16).toUpperCase().padStart(2, '0')}${g8.toString(16).toUpperCase().padStart(2, '0')}${b8.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+
+  let unixTs32Utc: string | null = null;
+  let rgba8888Hex: string | null = null;
+  let ipv4: string | null = null;
+  if (data.length >= 4) {
+    const ts32 = view.getUint32(0, littleEndian);
+    unixTs32Utc = formatUnixUtcHexWeb(BigInt(ts32));
+    rgba8888Hex = `#${data[0].toString(16).toUpperCase().padStart(2, '0')}${data[1].toString(16).toUpperCase().padStart(2, '0')}${data[2].toString(16).toUpperCase().padStart(2, '0')}${data[3].toString(16).toUpperCase().padStart(2, '0')}`;
+    ipv4 = `${data[0]}.${data[1]}.${data[2]}.${data[3]}`;
+  }
+
+  let unixTs64Utc: string | null = null;
+  let winFiletimeUtc: string | null = null;
+  if (data.length >= 8) {
+    const ts64 = view.getBigInt64(0, littleEndian);
+    unixTs64Utc = formatUnixUtcHexWeb(ts64);
+    const ftRaw = view.getBigUint64(0, littleEndian);
+    const epochTicks = WINDOWS_TO_UNIX_EPOCH_SECS_BIG * FILETIME_TICKS_PER_SEC_BIG;
+    if (ftRaw >= epochTicks) {
+      winFiletimeUtc = formatUnixUtcHexWeb((ftRaw - epochTicks) / FILETIME_TICKS_PER_SEC_BIG);
+    }
+  }
+
+  let ipv6: string | null = null;
+  let guidUuid: string | null = null;
+  if (data.length >= 16) {
+    ipv6 = formatIpv6CanonicalWeb(data.subarray(0, 16));
+    const d1 = view.getUint32(0, littleEndian).toString(16).padStart(8, '0');
+    const d2 = view.getUint16(4, littleEndian).toString(16).padStart(4, '0');
+    const d3 = view.getUint16(6, littleEndian).toString(16).padStart(4, '0');
+    const d4Hi = view.getUint16(8, false).toString(16).padStart(4, '0');
+    let d4Lo = '';
+    for (let i = 10; i < 16; i++) d4Lo += data[i].toString(16).padStart(2, '0');
+    guidUuid = `${d1}-${d2}-${d3}-${d4Hi}-${d4Lo}`;
+  }
+
+  const uleb = decodeUleb128BigIntWeb(data);
+  const sleb = decodeSleb128BigIntWeb(data);
+
+  return {
+    byteCount: data.length,
+    bitfield,
+    float16,
+    unixTs32Utc,
+    unixTs64Utc,
+    winFiletimeUtc,
+    rgb565Hex,
+    rgba8888Hex,
+    ipv4,
+    ipv6,
+    guidUuid,
+    uleb128: uleb !== null ? uleb.toString(10) : null,
+    sleb128: sleb !== null ? sleb.toString(10) : null,
+  };
+}
+
+// --- Code Snippet Exporter ---
+
+function sanitizeCodeIdentifierWeb(raw?: string): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return 'data';
+  let out = '';
+  let hasValid = false;
+  for (let i = 0; i < trimmed.length && out.length < 64; i++) {
+    const ch = trimmed[i];
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      out += ch;
+      hasValid = true;
+    } else if (!out.endsWith('_')) {
+      out += '_';
+    }
+  }
+  if (!hasValid || !out) return 'data';
+  if (/^[0-9]/.test(out)) return `_${out}`;
+  return out;
+}
+
+function encodeBase64StandardWeb(bytes: Uint8Array): string {
+  const TABLE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  let i = 0;
+  while (i + 3 <= bytes.length) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out +=
+      TABLE[(n >>> 18) & 0x3f] +
+      TABLE[(n >>> 12) & 0x3f] +
+      TABLE[(n >>> 6) & 0x3f] +
+      TABLE[n & 0x3f];
+    i += 3;
+  }
+  const rem = bytes.length - i;
+  if (rem === 1) {
+    const n = bytes[i] << 16;
+    out += `${TABLE[(n >>> 18) & 0x3f]}${TABLE[(n >>> 12) & 0x3f]}==`;
+  } else if (rem === 2) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += `${TABLE[(n >>> 18) & 0x3f]}${TABLE[(n >>> 12) & 0x3f]}${TABLE[(n >>> 6) & 0x3f]}=`;
+  }
+  return out;
+}
+
+function formatHexdumpSnippetWeb(bytes: Uint8Array): string {
+  if (bytes.length === 0) return '';
+  const rows: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 16) {
+    const end = Math.min(bytes.length, offset + 16);
+    let line = `${offset.toString(16).toUpperCase().padStart(8, '0')}  `;
+    for (let i = 0; i < 16; i++) {
+      if (i === 8) line += ' ';
+      if (offset + i < end) {
+        line += `${bytes[offset + i].toString(16).toUpperCase().padStart(2, '0')} `;
+      } else {
+        line += '   ';
+      }
+    }
+    line += ' |';
+    for (let i = offset; i < end; i++) {
+      const b = bytes[i];
+      line += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+    }
+    line += '|';
+    rows.push(line);
+  }
+  return rows.join('\n');
+}
+
+/**
+ * Exports a binary byte slice as a ready-to-paste code snippet or formatted dump.
+ * Supports `'c_array'`, `'rust_slice'`, `'python_bytes'`, `'base64'`, and `'hexdump'`.
+ */
+export function exportHexSliceAsCodeWeb(
+  bytes: Uint8Array | number[],
+  format: HexCodeSnippetFormatWeb | string,
+  varName = 'data',
+): string {
+  const data = toUint8ArrayWeb(bytes);
+  if (data.length > MAX_EXPORT_SLICE_BYTES_WEB) {
+    throw new Error(
+      `Slice exceeds 256 KiB export limit (${data.length} bytes)`,
+    );
+  }
+  const ident = sanitizeCodeIdentifierWeb(varName);
+  const fmt = String(format ?? '').trim().toLowerCase();
+
+  if (fmt === 'c_array' || fmt === 'c' || fmt === 'c-array') {
+    if (data.length === 0) {
+      return `const unsigned char ${ident}[1] = { 0x00 }; /* empty slice (0 bytes) */`;
+    }
+    const lines: string[] = [`const unsigned char ${ident}[${data.length}] = {`];
+    for (let off = 0; off < data.length; off += 12) {
+      const end = Math.min(data.length, off + 12);
+      const hexes: string[] = [];
+      for (let i = off; i < end; i++) {
+        hexes.push(`0x${data[i].toString(16).toUpperCase().padStart(2, '0')}`);
+      }
+      const trailingComma = end < data.length ? ',' : '';
+      lines.push(`    ${hexes.join(', ')}${trailingComma}`);
+    }
+    lines.push('};');
+    return lines.join('\n');
+  }
+
+  if (fmt === 'rust_slice' || fmt === 'rust' || fmt === 'rust-slice') {
+    if (data.length === 0) {
+      return `let ${ident}: &[u8] = &[];`;
+    }
+    const lines: string[] = [`let ${ident}: &[u8] = &[`];
+    for (let off = 0; off < data.length; off += 12) {
+      const end = Math.min(data.length, off + 12);
+      const hexes: string[] = [];
+      for (let i = off; i < end; i++) {
+        hexes.push(`0x${data[i].toString(16).toUpperCase().padStart(2, '0')},`);
+      }
+      lines.push(`    ${hexes.join(' ')}`);
+    }
+    lines.push('];');
+    return lines.join('\n');
+  }
+
+  if (fmt === 'python_bytes' || fmt === 'python' || fmt === 'python-bytes') {
+    if (data.length === 0) {
+      return `${ident} = b""`;
+    }
+    if (data.length <= 16) {
+      let body = '';
+      for (let i = 0; i < data.length; i++) {
+        body += `\\x${data[i].toString(16).padStart(2, '0')}`;
+      }
+      return `${ident} = b"${body}"`;
+    }
+    const lines: string[] = [`${ident} = (`];
+    for (let off = 0; off < data.length; off += 16) {
+      const end = Math.min(data.length, off + 16);
+      let body = '';
+      for (let i = off; i < end; i++) {
+        body += `\\x${data[i].toString(16).padStart(2, '0')}`;
+      }
+      lines.push(`    b"${body}"`);
+    }
+    lines.push(')');
+    return lines.join('\n');
+  }
+
+  if (fmt === 'base64' || fmt === 'b64') {
+    return encodeBase64StandardWeb(data);
+  }
+
+  if (fmt === 'hexdump' || fmt === 'hex_dump' || fmt === 'hex-dump') {
+    return formatHexdumpSnippetWeb(data);
+  }
+
+  throw new Error(
+    `Unsupported code snippet export format: ${format} (supported: c_array, rust_slice, python_bytes, base64, hexdump)`,
+  );
+}

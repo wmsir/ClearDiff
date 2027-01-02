@@ -13,12 +13,13 @@ import type {
 import { htmlLangTag, tr as trWeb } from '../../i18n';
 import { detectLanguage } from '../../utils/format';
 import { annotateMovedBlocks } from '../../utils/movedBlocks';
-import { compileSafeRegex } from '../../utils/safeRegex';
+import { compileSafeRegex, isPotentiallyUnsafeRegex } from '../../utils/safeRegex';
 import {
   base64ToBytes,
   DEMO_FILES,
   DEMO_MTIMES,
   decUtf8,
+  encUtf8,
   ensureDemoSeeded,
   friendlyReadError,
   getHarmonyBridge,
@@ -27,6 +28,7 @@ import {
   MSG_CANNOT_READ_FILE,
   statFileWeb,
 } from './bridgeDemo';
+import { StreamingSha256 } from './encodingBinary';
 import {
   escapeHtmlWeb,
   pickLocaleStrings,
@@ -2008,15 +2010,23 @@ export interface ThreeWayAlignmentAnchor {
   rightLine?: number | null;
 }
 
+export interface MergeRegexRuleWeb {
+  pattern: string;
+  prefer: 'left' | 'right' | 'base';
+  caseInsensitive?: boolean;
+}
+
 export interface MergeThreeWayOptionsWeb {
   ignoreCase?: boolean;
   ignoreWhitespace?: boolean;
   manualAnchors?: ThreeWayAlignmentAnchor[];
   autoResolveWordLevel?: boolean;
+  regexAutoResolveRules?: MergeRegexRuleWeb[];
 }
 
 export interface MergeHunkWeb extends MergeHunk {
   wordAutoMerged: boolean;
+  regexAutoResolved: boolean;
 }
 
 export interface ThreeWayMergeResultWeb extends ThreeWayMergeResult {
@@ -2306,6 +2316,7 @@ function mergeThreeWaySliceWeb(
         rightLines: rl.slice(rPos, rPos + cnt),
         mergedLines: seg,
         wordAutoMerged: false,
+        regexAutoResolved: false,
       });
       bPos = start;
       lPos += cnt;
@@ -2361,7 +2372,7 @@ function mergeThreeWaySliceWeb(
         id: hunks.length, kind: 'leftChanged', resolution: 'autoMerged',
         baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: lSeg,
-        wordAutoMerged: false,
+        wordAutoMerged: false, regexAutoResolved: false,
       });
     } else if (!hasL && hasR) {
       autoMergedCount++;
@@ -2369,7 +2380,7 @@ function mergeThreeWaySliceWeb(
         id: hunks.length, kind: 'rightChanged', resolution: 'autoMerged',
         baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: rSeg,
-        wordAutoMerged: false,
+        wordAutoMerged: false, regexAutoResolved: false,
       });
     } else if (lKeySeg === rKeySeg) {
       autoMergedCount++;
@@ -2377,7 +2388,7 @@ function mergeThreeWaySliceWeb(
         id: hunks.length, kind: 'bothSame', resolution: 'autoMerged',
         baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: lSeg,
-        wordAutoMerged: false,
+        wordAutoMerged: false, regexAutoResolved: false,
       });
     } else {
       const wordMerged = opts?.autoResolveWordLevel
@@ -2389,7 +2400,7 @@ function mergeThreeWaySliceWeb(
           id: hunks.length, kind: 'bothSame', resolution: 'autoMerged',
           baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
           baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: wordMerged,
-          wordAutoMerged: true,
+          wordAutoMerged: true, regexAutoResolved: false,
         });
       } else {
         conflictCount++;
@@ -2398,7 +2409,7 @@ function mergeThreeWaySliceWeb(
           baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
           baseLines: bSeg, leftLines: lSeg, rightLines: rSeg,
           mergedLines: ['<<<<<<< LEFT', ...lSeg, '=======', ...rSeg, '>>>>>>> RIGHT'],
-          wordAutoMerged: false,
+          wordAutoMerged: false, regexAutoResolved: false,
         });
       }
     }
@@ -2414,11 +2425,88 @@ function mergeThreeWaySliceWeb(
       id: hunks.length, kind: 'equal', resolution: 'autoMerged',
       baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
       baseLines: seg, leftLines: ll.slice(lPos), rightLines: rl.slice(rPos), mergedLines: seg,
-      wordAutoMerged: false,
+      wordAutoMerged: false, regexAutoResolved: false,
     });
   }
 
   return { hunks, conflictCount, autoMergedCount };
+}
+
+const MAX_MERGE_REGEX_RULES_WEB = 32;
+const MAX_MERGE_REGEX_LEN_WEB = 512;
+
+interface CompiledMergeRegexRuleWeb {
+  regex: RegExp;
+  prefer: 'left' | 'right' | 'base';
+}
+
+function compileMergeRegexRulesWeb(rules?: MergeRegexRuleWeb[]): CompiledMergeRegexRuleWeb[] {
+  if (!rules || rules.length === 0) return [];
+  const compiled: CompiledMergeRegexRuleWeb[] = [];
+  const limit = Math.min(rules.length, MAX_MERGE_REGEX_RULES_WEB);
+  for (let i = 0; i < limit; i++) {
+    const rule = rules[i];
+    if (!rule || typeof rule.pattern !== 'string' || !rule.pattern) continue;
+    if (rule.pattern.length > MAX_MERGE_REGEX_LEN_WEB) continue;
+    const prefNorm = String(rule.prefer ?? '').trim().toLowerCase();
+    if (prefNorm !== 'left' && prefNorm !== 'right' && prefNorm !== 'base') continue;
+    const flags = rule.caseInsensitive ? 'im' : 'm';
+    const re = compileSafeRegex(rule.pattern, flags, MAX_MERGE_REGEX_LEN_WEB);
+    if (!re) continue;
+    compiled.push({ regex: re, prefer: prefNorm });
+  }
+  return compiled;
+}
+
+function finalizeThreeWayMergeResultWeb(
+  rawHunks: MergeHunkWeb[],
+  rules?: MergeRegexRuleWeb[],
+): ThreeWayMergeResultWeb {
+  const compiledRules = compileMergeRegexRulesWeb(rules);
+  let conflictCount = 0;
+  let autoMergedCount = 0;
+
+  for (let idx = 0; idx < rawHunks.length; idx++) {
+    const h = rawHunks[idx];
+    h.id = idx;
+    if (
+      compiledRules.length > 0 &&
+      h.kind === 'conflict' &&
+      h.resolution === 'unresolved'
+    ) {
+      const joined = [...h.leftLines, ...h.rightLines, ...h.baseLines].join('\n');
+      for (const rule of compiledRules) {
+        if (rule.regex.test(joined)) {
+          if (rule.prefer === 'left') {
+            h.resolution = 'takeLeft';
+            h.mergedLines = h.leftLines.slice();
+          } else if (rule.prefer === 'right') {
+            h.resolution = 'takeRight';
+            h.mergedLines = h.rightLines.slice();
+          } else {
+            h.resolution = 'takeBase';
+            h.mergedLines = h.baseLines.slice();
+          }
+          h.regexAutoResolved = true;
+          break;
+        }
+      }
+    }
+
+    if (h.kind === 'leftChanged' || h.kind === 'rightChanged' || h.kind === 'bothSame') {
+      autoMergedCount++;
+    } else if (h.kind === 'conflict') {
+      if (h.resolution === 'unresolved') conflictCount++;
+      else autoMergedCount++;
+    }
+  }
+
+  return {
+    hunks: rawHunks,
+    mergedText: rawHunks.flatMap((h) => h.mergedLines).join('\n'),
+    conflictCount,
+    autoMergedCount,
+  };
 }
 
 export function mergeThreeWayWeb(
@@ -2434,12 +2522,7 @@ export function mergeThreeWayWeb(
   const rawAnchors = options?.manualAnchors ?? [];
   if (rawAnchors.length === 0) {
     const res = mergeThreeWaySliceWeb(ll, bl, rl, 0, 0, 0, options);
-    return {
-      hunks: res.hunks,
-      mergedText: res.hunks.flatMap((h) => h.mergedLines).join('\n'),
-      conflictCount: res.conflictCount,
-      autoMergedCount: res.autoMergedCount,
-    };
+    return finalizeThreeWayMergeResultWeb(res.hunks, options?.regexAutoResolveRules);
   }
 
   // Normalize & keep strictly monotonic in-bounds anchors (0-based indices)
@@ -2476,17 +2559,10 @@ export function mergeThreeWayWeb(
 
   if (anchors.length === 0) {
     const res = mergeThreeWaySliceWeb(ll, bl, rl, 0, 0, 0, options);
-    return {
-      hunks: res.hunks,
-      mergedText: res.hunks.flatMap((h) => h.mergedLines).join('\n'),
-      conflictCount: res.conflictCount,
-      autoMergedCount: res.autoMergedCount,
-    };
+    return finalizeThreeWayMergeResultWeb(res.hunks, options?.regexAutoResolveRules);
   }
 
   const allHunks: MergeHunkWeb[] = [];
-  let conflictCount = 0;
-  let autoMergedCount = 0;
   let prevB = 0;
   let prevL = 0;
   let prevR = 0;
@@ -2495,8 +2571,6 @@ export function mergeThreeWayWeb(
     for (const h of part.hunks) {
       allHunks.push({ ...h, id: allHunks.length });
     }
-    conflictCount += part.conflictCount;
-    autoMergedCount += part.autoMergedCount;
   };
 
   for (const anc of anchors) {
@@ -2522,52 +2596,47 @@ export function mergeThreeWayWeb(
         id: allHunks.length, kind: 'equal', resolution: 'autoMerged',
         baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
         baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [bLine],
-        wordAutoMerged: false,
+        wordAutoMerged: false, regexAutoResolved: false,
       });
     } else if (lk !== bk && rk === bk) {
-      autoMergedCount++;
       allHunks.push({
         id: allHunks.length, kind: 'leftChanged', resolution: 'autoMerged',
         baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
         baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [lLine],
-        wordAutoMerged: false,
+        wordAutoMerged: false, regexAutoResolved: false,
       });
     } else if (lk === bk && rk !== bk) {
-      autoMergedCount++;
       allHunks.push({
         id: allHunks.length, kind: 'rightChanged', resolution: 'autoMerged',
         baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
         baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [rLine],
-        wordAutoMerged: false,
+        wordAutoMerged: false, regexAutoResolved: false,
       });
     } else if (lk === rk) {
-      autoMergedCount++;
       allHunks.push({
         id: allHunks.length, kind: 'bothSame', resolution: 'autoMerged',
         baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
         baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [lLine],
-        wordAutoMerged: false,
+        wordAutoMerged: false, regexAutoResolved: false,
       });
     } else {
       const wordMerged = options?.autoResolveWordLevel
         ? tryMergeLineWordLevelWeb(bLine, lLine, rLine)
         : null;
       if (wordMerged !== null) {
-        autoMergedCount++;
         allHunks.push({
           id: allHunks.length, kind: 'bothSame', resolution: 'autoMerged',
           baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
           baseLines: [bLine], leftLines: [lLine], rightLines: [rLine], mergedLines: [wordMerged],
-          wordAutoMerged: true,
+          wordAutoMerged: true, regexAutoResolved: false,
         });
       } else {
-        conflictCount++;
         allHunks.push({
           id: allHunks.length, kind: 'conflict', resolution: 'unresolved',
           baseStart: anc.bIdx + 1, leftStart: anc.lIdx + 1, rightStart: anc.rIdx + 1,
           baseLines: [bLine], leftLines: [lLine], rightLines: [rLine],
           mergedLines: ['<<<<<<< LEFT', lLine, '=======', rLine, '>>>>>>> RIGHT'],
-          wordAutoMerged: false,
+          wordAutoMerged: false, regexAutoResolved: false,
         });
       }
     }
@@ -2588,12 +2657,7 @@ export function mergeThreeWayWeb(
     ),
   );
 
-  return {
-    hunks: allHunks,
-    mergedText: allHunks.flatMap((h) => h.mergedLines).join('\n'),
-    conflictCount,
-    autoMergedCount,
-  };
+  return finalizeThreeWayMergeResultWeb(allHunks, options?.regexAutoResolveRules);
 }
 
 export function mergeThreeWayWithAnchorsWeb(
@@ -6160,5 +6224,747 @@ ${contentHtml}
 </body>
 </html>`;
 }
+
+// ============================================================================
+// Regex Capture-Group Replacement Helper (v1.13.0)
+// ============================================================================
+
+const MAX_REPLACE_QUERY_LEN_WEB = 4_096;
+const MAX_REPLACE_PREVIEW_SAMPLES_WEB = 20;
+
+export interface RegexReplaceResultWeb {
+  text: string;
+  replacementCount: number;
+  previewSamples: Array<[number, string, string]>;
+}
+
+function expandCaptureTemplateWeb(match: RegExpExecArray, template: string): string {
+  const len = template.length;
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    if (template[i] !== '$') {
+      out += template[i++];
+      continue;
+    }
+    if (i + 1 >= len) {
+      out += '$';
+      break;
+    }
+    const next = template[i + 1];
+    if (next === '$') {
+      out += '$';
+      i += 2;
+    } else if (next === '&' || next === '0') {
+      out += match[0] ?? '';
+      i += 2;
+    } else if (next >= '1' && next <= '9') {
+      const d1 = next.charCodeAt(0) - 48;
+      if (i + 2 < len && template[i + 2] >= '0' && template[i + 2] <= '9') {
+        const d2 = template.charCodeAt(i + 2) - 48;
+        const twoDigit = d1 * 10 + d2;
+        if (twoDigit < match.length) {
+          out += match[twoDigit] ?? '';
+          i += 3;
+          continue;
+        }
+      }
+      if (d1 < match.length) {
+        out += match[d1] ?? '';
+      }
+      i += 2;
+    } else if (next === '{') {
+      const close = template.indexOf('}', i + 2);
+      if (close > i + 2) {
+        const inner = template.slice(i + 2, close);
+        if (/^\d+$/.test(inner)) {
+          const idx = Number.parseInt(inner, 10);
+          if (idx < match.length) out += match[idx] ?? '';
+        } else if (match.groups && Object.prototype.hasOwnProperty.call(match.groups, inner)) {
+          out += match.groups[inner] ?? '';
+        }
+        i = close + 1;
+        continue;
+      }
+      out += '$';
+      i += 1;
+    } else {
+      out += '$';
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function lineStartOffsetWeb(text: string, pos: number): number {
+  const idx = text.lastIndexOf('\n', Math.max(0, pos - 1));
+  return idx >= 0 ? idx + 1 : 0;
+}
+
+function lineEndOffsetWeb(text: string, pos: number): number {
+  const nl = text.indexOf('\n', pos);
+  const rel = nl >= 0 ? nl : text.length;
+  if (rel > pos && text.charCodeAt(rel - 1) === 13) return rel - 1;
+  return rel;
+}
+
+function countNewlinesInSlice(text: string, start: number, end: number): number {
+  let n = 0;
+  for (let i = start; i < end; i++) {
+    if (text.charCodeAt(i) === 10) n++;
+  }
+  return n;
+}
+
+/**
+ * Replaces occurrences of `query` in `text` with `replacement`, supporting `$1..$9`, `$0`/`$&`,
+ * `${1}`/`${name}`, and `$$` capture expansion in regex mode, ReDoS protection, whole-word and
+ * multiline (CRLF-aware) matching, and up to 20 `[lineNo, before, after]` preview samples.
+ */
+export function replaceTextWithCapturesWeb(
+  text: string,
+  query: string,
+  replacement: string,
+  caseSensitive = true,
+  isRegex = false,
+  wholeWord = false,
+  multiline = false,
+): RegexReplaceResultWeb {
+  if (!query) {
+    throw new Error('Search pattern cannot be empty');
+  }
+  if (query.length > MAX_REPLACE_QUERY_LEN_WEB) {
+    throw new Error(`Search pattern exceeds maximum length (${MAX_REPLACE_QUERY_LEN_WEB} chars)`);
+  }
+
+  if (isRegex) {
+    const unsafeReason = isPotentiallyUnsafeRegex(query, MAX_REPLACE_QUERY_LEN_WEB);
+    if (unsafeReason !== null) {
+      throw new Error(`Invalid search pattern: ${unsafeReason}`);
+    }
+  }
+
+  let basePattern = isRegex ? query : escapeRegexLiteral(query);
+  // CRLF-aware multiline `$` handling (so `foo$` matches before `\r\n` as well as `\n`).
+  if (isRegex && multiline) {
+    let rewritten = '';
+    let inClass = false;
+    for (let i = 0; i < basePattern.length; i++) {
+      const ch = basePattern[i];
+      if (ch === '\\' && i + 1 < basePattern.length) {
+        rewritten += ch + basePattern[i + 1];
+        i++;
+        continue;
+      }
+      if (inClass) {
+        if (ch === ']') inClass = false;
+        rewritten += ch;
+        continue;
+      }
+      if (ch === '[') {
+        inClass = true;
+        rewritten += ch;
+        continue;
+      }
+      if (ch === '$') {
+        rewritten += '(?=\\r?\\n|$)';
+      } else {
+        rewritten += ch;
+      }
+    }
+    basePattern = rewritten;
+  }
+
+  const finalPattern = wholeWord ? `\\b(?:${basePattern})\\b` : basePattern;
+  const flags = `g${caseSensitive ? '' : 'i'}${multiline ? 'm' : ''}`;
+  let re: RegExp;
+  try {
+    re = new RegExp(finalPattern, flags);
+  } catch (err) {
+    throw new Error(`Invalid search pattern: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  interface PreviewWindow {
+    lineNo: number;
+    inStart: number;
+    inEnd: number;
+    outStart: number;
+  }
+
+  let output = '';
+  const previewSamples: Array<[number, string, string]> = [];
+  let replacementCount = 0;
+  let lastEnd = 0;
+  let lineCursor = 0;
+  let currentLineNo = 1;
+  let openWindow: PreviewWindow | null = null;
+
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    replacementCount++;
+
+    if (openWindow && start > openWindow.inEnd) {
+      output += text.slice(lastEnd, openWindow.inEnd);
+      lastEnd = openWindow.inEnd;
+      previewSamples.push([
+        openWindow.lineNo,
+        text.slice(openWindow.inStart, openWindow.inEnd),
+        output.slice(openWindow.outStart),
+      ]);
+      openWindow = null;
+    }
+
+    if (openWindow) {
+      const matchLineEnd = lineEndOffsetWeb(text, end);
+      if (matchLineEnd > openWindow.inEnd) openWindow.inEnd = matchLineEnd;
+    } else if (previewSamples.length < MAX_REPLACE_PREVIEW_SAMPLES_WEB) {
+      const ls = Math.max(lastEnd, lineStartOffsetWeb(text, start));
+      const le = lineEndOffsetWeb(text, end);
+      output += text.slice(lastEnd, ls);
+      lastEnd = ls;
+      if (ls > lineCursor) {
+        currentLineNo += countNewlinesInSlice(text, lineCursor, ls);
+        lineCursor = ls;
+      }
+      openWindow = {
+        lineNo: currentLineNo,
+        inStart: ls,
+        inEnd: le,
+        outStart: output.length,
+      };
+    }
+
+    output += text.slice(lastEnd, start);
+    output += isRegex ? expandCaptureTemplateWeb(m, replacement) : replacement;
+    lastEnd = end;
+
+    if (m[0].length === 0) {
+      re.lastIndex = start + 1;
+      if (re.lastIndex > text.length) break;
+    }
+  }
+
+  if (replacementCount === 0) {
+    return { text, replacementCount: 0, previewSamples: [] };
+  }
+
+  if (openWindow) {
+    output += text.slice(lastEnd, openWindow.inEnd);
+    lastEnd = openWindow.inEnd;
+    previewSamples.push([
+      openWindow.lineNo,
+      text.slice(openWindow.inStart, openWindow.inEnd),
+      output.slice(openWindow.outStart),
+    ]);
+  }
+  output += text.slice(lastEnd);
+
+  return { text: output, replacementCount, previewSamples };
+}
+
+// ============================================================================
+// Document Structure Metadata Inspector & Diff (v1.13.0)
+// ============================================================================
+
+const DOC_STRUCT_MAX_HEADINGS = 5_000;
+const DOC_STRUCT_MAX_LINKS = 5_000;
+const DOC_STRUCT_MAX_IMAGES = 4_000;
+const DOC_STRUCT_LINES_PER_PAGE = 45;
+
+export interface DocumentHeadingWeb {
+  level: number;
+  text: string;
+}
+
+export interface DocumentStructureInfoWeb {
+  path: string;
+  format: string;
+  wordCount: number;
+  charCount: number;
+  lineCount: number;
+  paragraphCount: number;
+  pageCount: number;
+  tableCount: number;
+  imageCount: number;
+  commentCount: number;
+  author: string | null;
+  title: string | null;
+  headings: DocumentHeadingWeb[];
+  hyperlinks: string[];
+  imageHashes: string[];
+}
+
+export interface DocumentMetricDiffWeb {
+  key: string;
+  leftValue: string;
+  rightValue: string;
+  changed: boolean;
+}
+
+export interface DocumentStructureCompareWeb {
+  left: DocumentStructureInfoWeb;
+  right: DocumentStructureInfoWeb;
+  metrics: DocumentMetricDiffWeb[];
+  addedHeadings: DocumentHeadingWeb[];
+  removedHeadings: DocumentHeadingWeb[];
+  addedLinks: string[];
+  removedLinks: string[];
+  addedImages: string[];
+  removedImages: string[];
+}
+
+function detectDocStructureFormatWeb(path: string): string {
+  const clean = path.trim();
+  const dot = clean.lastIndexOf('.');
+  if (dot < 0) return 'txt';
+  const ext = clean.slice(dot + 1).toLowerCase();
+  if (ext === 'md' || ext === 'markdown' || ext === 'mdx') return 'md';
+  if (
+    ext === 'docx' ||
+    ext === 'doc' ||
+    ext === 'pptx' ||
+    ext === 'ppt' ||
+    ext === 'pdf' ||
+    ext === 'ofd' ||
+    ext === 'epub' ||
+    ext === 'odt' ||
+    ext === 'odp' ||
+    ext === 'rtf'
+  ) {
+    return ext;
+  }
+  return 'txt';
+}
+
+function isDocCjkChar(cp: number): boolean {
+  return (
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0x3040 && cp <= 0x30ff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0x20000 && cp <= 0x2fa1f)
+  );
+}
+
+function countWordsCjkAwareWeb(text: string): number {
+  let words = 0;
+  let inToken = false;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (isDocCjkChar(cp)) {
+      if (inToken) {
+        words++;
+        inToken = false;
+      }
+      words++;
+    } else if (/[\p{L}\p{N}]/u.test(ch) || (inToken && (ch === "'" || ch === '-' || ch === '_'))) {
+      inToken = true;
+    } else if (inToken) {
+      words++;
+      inToken = false;
+    }
+  }
+  if (inToken) words++;
+  return words;
+}
+
+function computeBasicDocTextMetricsWeb(normalized: string): {
+  wordCount: number;
+  charCount: number;
+  lineCount: number;
+  paragraphCount: number;
+} {
+  const wordCount = countWordsCjkAwareWeb(normalized);
+  let charCount = 0;
+  for (const _ch of normalized) charCount++;
+  const lines = normalized.length === 0 ? [] : normalized.split('\n');
+  const lineCount =
+    lines.length > 0 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
+  let paragraphCount = 0;
+  let inPara = false;
+  for (const line of lines) {
+    if (!line.trim()) {
+      inPara = false;
+    } else if (!inPara) {
+      paragraphCount++;
+      inPara = true;
+    }
+  }
+  return { wordCount, charCount, lineCount, paragraphCount };
+}
+
+function sha256TextSyncWeb(raw: string): string {
+  const hasher = new StreamingSha256();
+  hasher.update(encUtf8(raw));
+  return hasher.digestHex();
+}
+
+function pushUniqueDocLinkWeb(links: string[], seen: Set<string>, raw: string): void {
+  if (links.length >= DOC_STRUCT_MAX_LINKS) return;
+  const cleaned = raw
+    .trim()
+    .replace(/^[<>"']+|[<>"']+$/g, '')
+    .replace(/[.,;)\]}]+$/g, '');
+  if (!cleaned || cleaned === '#') return;
+  if (!seen.has(cleaned)) {
+    seen.add(cleaned);
+    links.push(cleaned);
+  }
+}
+
+function collectPlainDocUrlsWeb(text: string, links: string[], seen: Set<string>): void {
+  const re = /(?:https?:\/\/|mailto:)[^\s<>"'()[\]{}]+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const val = m[0];
+    if (val.length > 8 || (val.startsWith('mailto:') && val.length > 7)) {
+      pushUniqueDocLinkWeb(links, seen, val);
+    }
+  }
+}
+
+function pushDocHeadingWeb(headings: DocumentHeadingWeb[], level: number, raw: string): void {
+  if (headings.length >= DOC_STRUCT_MAX_HEADINGS) return;
+  const text = raw.trim().replace(/\s+/g, ' ');
+  if (!text) return;
+  headings.push({ level: Math.max(1, Math.min(6, level)), text });
+}
+
+function parseMdFrontmatterWeb(text: string): {
+  author: string | null;
+  title: string | null;
+  body: string;
+} {
+  const rest = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  let afterOpen: string | null = null;
+  if (rest.startsWith('---\r\n')) afterOpen = rest.slice(5);
+  else if (rest.startsWith('---\n')) afterOpen = rest.slice(4);
+  if (afterOpen === null) return { author: null, title: null, body: text };
+
+  let author: string | null = null;
+  let title: string | null = null;
+  let offset = 0;
+  const lines = afterOpen.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    offset += rawLine.length + (i < lines.length - 1 ? 1 : 0);
+    const trimmed = rawLine.trim();
+    if (trimmed === '---' || trimmed === '...') {
+      return { author, title, body: afterOpen.slice(offset) };
+    }
+    const colon = trimmed.indexOf(':');
+    if (colon > 0) {
+      const key = trimmed.slice(0, colon).trim().toLowerCase();
+      const val = trimmed
+        .slice(colon + 1)
+        .trim()
+        .replace(/^["']+|["']+$/g, '')
+        .trim();
+      if (val) {
+        if (key === 'title' && title === null) title = val;
+        else if (key === 'author' && author === null) author = val;
+      }
+    }
+  }
+  return { author: null, title: null, body: text };
+}
+
+function isMdTableSeparatorWeb(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-') || !trimmed.includes('|')) return false;
+  const cells = trimmed
+    .replace(/^\|+|\|+$/g, '')
+    .split('|')
+    .map((c) => c.trim());
+  return (
+    cells.length > 0 &&
+    cells.every((cell) => cell.length > 0 && /^[-:\s]+$/.test(cell) && cell.includes('-'))
+  );
+}
+
+/**
+ * Inspects a document's text representation (Markdown, plain text, or extracted document text)
+ * and extracts structural metadata matching the desktop engine `DocumentStructureInfo` DTO.
+ */
+export function inspectDocumentStructureTextWeb(
+  path: string,
+  text: string,
+): DocumentStructureInfoWeb {
+  const format = detectDocStructureFormatWeb(path);
+  const isMd = format === 'md';
+  const fm = isMd ? parseMdFrontmatterWeb(text) : { author: null, title: null, body: text };
+  const normalized = fm.body.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = normalized.split('\n');
+
+  const headings: DocumentHeadingWeb[] = [];
+  const hyperlinks: string[] = [];
+  const seenLinks = new Set<string>();
+  const imageHashes: string[] = [];
+  let tableCount = 0;
+
+  if (isMd) {
+    let inFence = false;
+    let fenceMarker = '';
+    let inTable = false;
+
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
+      const trimmed = line.trim();
+      if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+        const marker = trimmed.slice(0, 3);
+        if (!inFence) {
+          inFence = true;
+          fenceMarker = marker;
+          inTable = false;
+          continue;
+        }
+        if (marker === fenceMarker) {
+          inFence = false;
+          fenceMarker = '';
+          continue;
+        }
+      }
+      if (inFence) continue;
+
+      if (trimmed.startsWith('#')) {
+        let hashes = 0;
+        while (hashes < trimmed.length && trimmed[hashes] === '#') hashes++;
+        if (
+          hashes >= 1 &&
+          hashes <= 6 &&
+          hashes < trimmed.length &&
+          (trimmed[hashes] === ' ' || trimmed[hashes] === '\t')
+        ) {
+          const hText = trimmed.slice(hashes).trim().replace(/#+$/, '').trim();
+          pushDocHeadingWeb(headings, hashes, hText);
+          inTable = false;
+          continue;
+        }
+      }
+
+      if (
+        idx > 0 &&
+        trimmed.length >= 3 &&
+        (/^=+$/.test(trimmed) || /^-+$/.test(trimmed))
+      ) {
+        const prev = lines[idx - 1].trim();
+        if (prev && !prev.startsWith('#') && !prev.startsWith('|')) {
+          pushDocHeadingWeb(headings, trimmed[0] === '=' ? 1 : 2, prev);
+          inTable = false;
+          continue;
+        }
+      }
+
+      if (!inTable && trimmed.includes('|') && idx + 1 < lines.length && isMdTableSeparatorWeb(lines[idx + 1])) {
+        tableCount++;
+        inTable = true;
+      } else if (inTable && !trimmed.includes('|')) {
+        inTable = false;
+      }
+
+      // Extract Markdown links & images
+      let i = 0;
+      while (i < line.length) {
+        const isImg = line[i] === '!' && i + 1 < line.length && line[i + 1] === '[';
+        const isLink = line[i] === '[';
+        if (isImg || isLink) {
+          const bStart = isImg ? i + 1 : i;
+          const bClose = line.indexOf(']', bStart + 1);
+          if (bClose >= 0 && line[bClose + 1] === '(') {
+            const pClose = line.indexOf(')', bClose + 2);
+            if (pClose >= 0) {
+              const rawTarget = line.slice(bClose + 2, pClose).trim();
+              const target = (rawTarget.split(/\s+/)[0] ?? '').replace(/^<|>$/g, '');
+              if (target) {
+                if (isImg) {
+                  if (imageHashes.length < DOC_STRUCT_MAX_IMAGES) {
+                    imageHashes.push(sha256TextSyncWeb(target));
+                  }
+                } else {
+                  pushUniqueDocLinkWeb(hyperlinks, seenLinks, target);
+                }
+              }
+              i = pClose + 1;
+              continue;
+            }
+          }
+        }
+        i++;
+      }
+
+      const imgTagRe = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
+      let imgMatch: RegExpExecArray | null;
+      while ((imgMatch = imgTagRe.exec(line)) !== null) {
+        const src = imgMatch[1].trim();
+        if (src && imageHashes.length < DOC_STRUCT_MAX_IMAGES) {
+          imageHashes.push(sha256TextSyncWeb(src));
+        }
+      }
+
+      collectPlainDocUrlsWeb(line, hyperlinks, seenLinks);
+    }
+  } else {
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.length > 140) continue;
+      if (trimmed.startsWith('#')) {
+        let hashes = 0;
+        while (hashes < trimmed.length && trimmed[hashes] === '#') hashes++;
+        if (hashes >= 1 && hashes <= 6 && trimmed[hashes] === ' ') {
+          pushDocHeadingWeb(headings, hashes, trimmed.slice(hashes + 1));
+          continue;
+        }
+      }
+      if (trimmed.startsWith('--- ') && trimmed.endsWith(' ---') && trimmed.length > 8) {
+        const inner = trimmed.slice(4, -4);
+        const low = inner.toLowerCase();
+        if (low.startsWith('chapter ') || low.startsWith('slide ')) {
+          pushDocHeadingWeb(headings, 2, inner);
+        }
+      }
+    }
+    collectPlainDocUrlsWeb(normalized, hyperlinks, seenLinks);
+  }
+
+  let commentCount = 0;
+  if (isMd) {
+    let idx = normalized.indexOf('<!--');
+    while (idx >= 0) {
+      commentCount++;
+      idx = normalized.indexOf('<!--', idx + 4);
+    }
+  }
+
+  imageHashes.sort();
+  const { wordCount, charCount, lineCount, paragraphCount } =
+    computeBasicDocTextMetricsWeb(normalized);
+  const pageCount =
+    lineCount === 0 ? 0 : Math.max(1, Math.ceil(lineCount / DOC_STRUCT_LINES_PER_PAGE));
+
+  return {
+    path,
+    format,
+    wordCount,
+    charCount,
+    lineCount,
+    paragraphCount,
+    pageCount,
+    tableCount,
+    imageCount: imageHashes.length,
+    commentCount,
+    author: fm.author,
+    title: fm.title,
+    headings,
+    hyperlinks,
+    imageHashes,
+  };
+}
+
+function multisetDiffByKey<T>(
+  left: T[],
+  right: T[],
+  keyFn: (item: T) => string,
+): { added: T[]; removed: T[] } {
+  const leftCounts = new Map<string, number>();
+  for (const item of left) {
+    const k = keyFn(item);
+    leftCounts.set(k, (leftCounts.get(k) ?? 0) + 1);
+  }
+  const added: T[] = [];
+  for (const item of right) {
+    const k = keyFn(item);
+    const cnt = leftCounts.get(k) ?? 0;
+    if (cnt > 0) leftCounts.set(k, cnt - 1);
+    else added.push(item);
+  }
+
+  const rightCounts = new Map<string, number>();
+  for (const item of right) {
+    const k = keyFn(item);
+    rightCounts.set(k, (rightCounts.get(k) ?? 0) + 1);
+  }
+  const removed: T[] = [];
+  for (const item of left) {
+    const k = keyFn(item);
+    const cnt = rightCounts.get(k) ?? 0;
+    if (cnt > 0) rightCounts.set(k, cnt - 1);
+    else removed.push(item);
+  }
+
+  return { added, removed };
+}
+
+/**
+ * Compares structural metadata of two documents (metrics, added/removed headings, links, and
+ * image digests) matching the desktop engine `DocumentStructureCompare` DTO.
+ */
+export function compareDocumentStructuresWeb(
+  leftPath: string,
+  leftText: string,
+  rightPath: string,
+  rightText: string,
+): DocumentStructureCompareWeb {
+  const left = inspectDocumentStructureTextWeb(leftPath, leftText);
+  const right = inspectDocumentStructureTextWeb(rightPath, rightText);
+
+  const makeRow = (key: string, lv: string, rv: string): DocumentMetricDiffWeb => ({
+    key,
+    leftValue: lv,
+    rightValue: rv,
+    changed: lv !== rv,
+  });
+
+  const metrics: DocumentMetricDiffWeb[] = [
+    makeRow('format', left.format, right.format),
+    makeRow('title', left.title ?? '', right.title ?? ''),
+    makeRow('author', left.author ?? '', right.author ?? ''),
+    makeRow('pageCount', String(left.pageCount), String(right.pageCount)),
+    makeRow('wordCount', String(left.wordCount), String(right.wordCount)),
+    makeRow('charCount', String(left.charCount), String(right.charCount)),
+    makeRow('lineCount', String(left.lineCount), String(right.lineCount)),
+    makeRow('paragraphCount', String(left.paragraphCount), String(right.paragraphCount)),
+    makeRow('headingCount', String(left.headings.length), String(right.headings.length)),
+    makeRow('tableCount', String(left.tableCount), String(right.tableCount)),
+    makeRow('imageCount', String(left.imageCount), String(right.imageCount)),
+    makeRow('hyperlinkCount', String(left.hyperlinks.length), String(right.hyperlinks.length)),
+    makeRow('commentCount', String(left.commentCount), String(right.commentCount)),
+  ];
+
+  const headingDiff = multisetDiffByKey(
+    left.headings,
+    right.headings,
+    (h) => `${h.level}\u0000${h.text}`,
+  );
+  const linkDiff = multisetDiffByKey(left.hyperlinks, right.hyperlinks, (s) => s);
+  const imgDiff = multisetDiffByKey(left.imageHashes, right.imageHashes, (s) => s);
+
+  return {
+    left,
+    right,
+    metrics,
+    addedHeadings: headingDiff.added,
+    removedHeadings: headingDiff.removed,
+    addedLinks: linkDiff.added,
+    removedLinks: linkDiff.removed,
+    addedImages: imgDiff.added,
+    removedImages: imgDiff.removed,
+  };
+}
+
+export {
+  compareCrossFormatConfigsWeb,
+  detectConfigFormatWeb,
+  parseConfigValueWeb,
+  renderCanonicalJsonWeb,
+  type ConfigFormatWeb,
+  type ConfigValueWeb,
+  type CrossFormatChangeKindWeb,
+  type CrossFormatCompareResultWeb,
+  type CrossFormatDiffEntryWeb,
+} from './crossFormatWeb';
 
 

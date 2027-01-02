@@ -274,7 +274,7 @@ function installDesktopTauriShimScript() {
       switch (cmd) {
         case 'get_app_info_cmd':
           return {
-            version: '1.12.0',
+            version: '1.13.0',
             platform: 'windows',
             arch: 'x86_64',
             workspaceDir: 'C:\\cleardiff-e2e',
@@ -625,6 +625,76 @@ function installDesktopTauriShimScript() {
             logs: ['[DRY-RUN] completed'],
             errors: [],
           };
+        case 'test_live_db_connection_cmd':
+          return {
+            connected: true,
+            kind: args?.config?.kind ?? 'postgres',
+            serverVersion: args?.config?.kind === 'mysql' ? 'MySQL 8.4.1' : 'PostgreSQL 16.3',
+            database: args?.config?.database || 'app_prod',
+            schema: args?.config?.schema || 'public',
+            latencyMs: 9,
+            tableCount: 2,
+          };
+        case 'list_live_db_tables_cmd':
+          return [
+            {
+              schema: args?.config?.schema || 'public',
+              name: 'orders',
+              rowEstimate: 240,
+              columns: [
+                { name: 'id', dataType: 'bigint', nullable: false, defaultValue: null, isPrimaryKey: true, ordinalPosition: 1 },
+                { name: 'amount', dataType: 'numeric', nullable: false, defaultValue: '0', isPrimaryKey: false, ordinalPosition: 2 },
+              ],
+            },
+          ];
+        case 'compare_live_db_schemas_cmd':
+          return {
+            leftLabel: 'postgres://127.0.0.1:5432/app_prod',
+            rightLabel: 'postgres://127.0.0.1:5432/app_stage',
+            leftKind: args?.leftConfig?.kind ?? 'postgres',
+            rightKind: args?.rightConfig?.kind ?? 'postgres',
+            equalCount: 1,
+            modifiedCount: 1,
+            leftOnlyCount: 0,
+            rightOnlyCount: 0,
+            items: [
+              {
+                schema: 'public',
+                name: 'orders',
+                status: 'modified',
+                leftDdl: 'CREATE TABLE public.orders (id bigint PRIMARY KEY, amount numeric);',
+                rightDdl: 'CREATE TABLE public.orders (id bigint PRIMARY KEY, amount numeric, currency text);',
+                addedColumns: ['currency'],
+                removedColumns: [],
+                modifiedColumns: [],
+              },
+            ],
+            migrationSqlLr: 'ALTER TABLE public.orders ADD COLUMN currency text;',
+            migrationSqlRl: 'ALTER TABLE public.orders DROP COLUMN currency;',
+          };
+        case 'git_bisect_status_cmd':
+          return {
+            active: false,
+            currentHash: null,
+            currentSubject: null,
+            badRef: null,
+            goodRefs: [],
+            remainingSteps: null,
+            culpritHash: null,
+            logSummary: '',
+          };
+        case 'git_list_tags_cmd':
+          return [
+            {
+              name: 'v1.13.0',
+              hash: 'aaaa1111aaaa1111',
+              isAnnotated: true,
+              date: '2027-01-02',
+              message: 'ClearDiff v1.13.0',
+            },
+          ];
+        case 'git_format_patch_cmd':
+          return ['C:\\patches\\0001-e2e.patch'];
         case 'list_portable_devices_cmd':
           return [];
         case 'watch_active_paths_cmd':
@@ -720,7 +790,7 @@ export async function assertNoPrimaryButtonOrModalClipping(page, label) {
 
     // 1. Check all visible modal dialog cards fit within viewport without horizontal/vertical clipping
     const modalCardSelector =
-      '.modal-card, .fi-card, .bs-card, .cd-rem-card, .modal-prefs, .fc-modal-card, .cm-card, .ssm-card, .gam-card, .pic-compose-card, .hx-info-card, .hx-patch-card';
+      '.modal-card, .fi-card, .bs-card, .cd-rem-card, .modal-prefs, .fc-modal-card, .cm-card, .ssm-card, .gam-card, .pic-compose-card, .hx-info-card, .hx-patch-card, .ig-card, .cf-card, .ds-card, .ov-modal, .ldb-card, .gbt-card, .git-patch-modal, .wb-compare-tabs-dialog';
     const dialogs = document.querySelectorAll(
       `[role="dialog"], ${modalCardSelector}`,
     );
@@ -757,7 +827,7 @@ export async function assertNoPrimaryButtonOrModalClipping(page, label) {
 
     // 1b. Check all visible floating popovers fit inside viewport without clipping or horizontal overflow
     const popovers = document.querySelectorAll(
-      '.pro-popover, .tm-struct-popover, .hx-popover, .hx-tw-popover, .fc-presets-popover, .fc-rules-popover, .git-bs-popover, .format-popover',
+      '.pro-popover, .tm-struct-popover, .tm-regex-popover, .hx-popover, .hx-tw-popover, .fc-presets-popover, .fc-rules-popover, .git-bs-popover, .format-popover',
     );
     for (const pop of popovers) {
       if (checkedEls.has(pop) || !isActuallyVisible(pop)) continue;
@@ -789,7 +859,7 @@ export async function assertNoPrimaryButtonOrModalClipping(page, label) {
 
     // 2. Check visible primary buttons inside active session toolbar, open modals & popovers are not clipped by viewport
     const primaryBtns = document.querySelectorAll(
-      '.session-view .session-toolbar button.btn.primary, [role="dialog"] button.btn.primary, .fi-card button.btn.primary, .bs-card button.btn.primary, .cm-card button.btn.primary, .ssm-card button.btn.primary, .gam-card button.btn.primary, .pic-compose-card button.btn.primary, .hx-patch-card button.btn.primary, .pro-popover button.btn.primary, .tm-struct-popover button.btn.primary, .hx-popover button.btn.primary',
+      '.session-view .session-toolbar button.btn.primary, [role="dialog"] button.btn.primary, .fi-card button.btn.primary, .bs-card button.btn.primary, .cm-card button.btn.primary, .ssm-card button.btn.primary, .gam-card button.btn.primary, .pic-compose-card button.btn.primary, .hx-patch-card button.btn.primary, .ig-card button.btn.primary, .cf-card button.btn.primary, .ds-card button.btn.primary, .ov-modal button.btn.primary, .ldb-card button.btn.primary, .gbt-card button.btn.primary, .git-patch-modal button.btn.primary, .wb-compare-tabs-dialog button.btn.primary, .pro-popover button.btn.primary, .tm-struct-popover button.btn.primary, .tm-regex-popover button.btn.primary, .hx-popover button.btn.primary',
     );
     for (const btn of primaryBtns) {
       if (!isActuallyVisible(btn)) continue;
@@ -842,7 +912,7 @@ export async function createCleanPage(browser, baseUrl, viewport, options = {}) 
         contentType: 'application/json',
         headers: { 'access-control-allow-origin': '*' },
         body: JSON.stringify({
-          version: '1.12.0',
+          version: '1.13.0',
           notes: '',
           pub_date: '2027-01-02T00:00:00Z',
           platforms: {},

@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use similar::{DiffOp, TextDiff};
 
@@ -9,6 +10,11 @@ use crate::text::{diff_texts, DiffRowKind, TextDiffOptions};
 const MAX_WORD_MERGE_LINE_BYTES: usize = 16_384;
 const MAX_WORD_MERGE_TOKENS: usize = 4_096;
 const WORD_MERGE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Bounds for user-supplied regex auto-resolve rules to prevent ReDoS and unbounded work.
+const MAX_MERGE_REGEX_RULES: usize = 32;
+const MAX_MERGE_REGEX_LEN: usize = 1_024;
+const MERGE_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +53,8 @@ pub struct MergeHunk {
     pub merged_lines: Vec<String>,
     #[serde(default)]
     pub word_auto_merged: bool,
+    #[serde(default)]
+    pub regex_auto_resolved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +77,18 @@ pub struct ThreeWayAlignmentAnchor {
     pub right_line: Option<usize>,
 }
 
+/// A regex-based auto-resolution rule tested against remaining 3-way merge conflict hunks.
+///
+/// `prefer` specifies which side to select when `pattern` matches (`"left"`, `"right"`, or `"base"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeRegexRule {
+    pub pattern: String,
+    pub prefer: String,
+    #[serde(default)]
+    pub case_insensitive: bool,
+}
+
 /// Comparison options controlling how 3-way merge matches lines against the base ancestor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -78,6 +98,8 @@ pub struct MergeOptions {
     pub manual_anchors: Vec<ThreeWayAlignmentAnchor>,
     #[serde(default)]
     pub auto_resolve_word_level: bool,
+    #[serde(default)]
+    pub regex_auto_resolve_rules: Vec<MergeRegexRule>,
 }
 
 /// Alias for `MergeOptions` matching 3-way merge configuration naming.
@@ -679,6 +701,7 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
                 right_lines: right_lines[right_pos..r_end].to_vec(),
                 merged_lines: b_slice,
                 word_auto_merged: false,
+                regex_auto_resolved: false,
             });
             base_pos = next_start;
             left_pos = l_end;
@@ -827,6 +850,7 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
             right_lines: r_seg,
             merged_lines: merged_seg,
             word_auto_merged,
+            regex_auto_resolved: false,
         });
 
         base_pos = span_base_end;
@@ -859,6 +883,7 @@ fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<
             right_lines: r_slice,
             merged_lines: b_slice,
             word_auto_merged: false,
+            regex_auto_resolved: false,
         });
     }
 
@@ -957,6 +982,7 @@ fn build_anchored_line_hunk(
         right_lines: r_seg,
         merged_lines,
         word_auto_merged,
+        regex_auto_resolved: false,
     })
 }
 
@@ -1118,7 +1144,87 @@ fn resolve_anchors(
     accepted
 }
 
-fn finalize_three_way_result(raw_hunks: Vec<MergeHunk>) -> ThreeWayMergeResult {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexPreferSide {
+    Left,
+    Right,
+    Base,
+}
+
+struct CompiledMergeRegexRule {
+    regex: Regex,
+    prefer: RegexPreferSide,
+}
+
+fn compile_merge_regex_rules(rules: &[MergeRegexRule]) -> Vec<CompiledMergeRegexRule> {
+    rules
+        .iter()
+        .take(MAX_MERGE_REGEX_RULES)
+        .filter_map(|rule| {
+            if rule.pattern.is_empty() || rule.pattern.len() > MAX_MERGE_REGEX_LEN {
+                return None;
+            }
+            let prefer = match rule.prefer.trim().to_ascii_lowercase().as_str() {
+                "left" => RegexPreferSide::Left,
+                "right" => RegexPreferSide::Right,
+                "base" => RegexPreferSide::Base,
+                _ => return None,
+            };
+            let regex = RegexBuilder::new(&rule.pattern)
+                .case_insensitive(rule.case_insensitive)
+                .multi_line(true)
+                .size_limit(MERGE_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(MERGE_REGEX_SIZE_LIMIT)
+                .nest_limit(64)
+                .build()
+                .ok()?;
+            Some(CompiledMergeRegexRule { regex, prefer })
+        })
+        .collect()
+}
+
+fn apply_regex_auto_resolve(hunk: &mut MergeHunk, compiled_rules: &[CompiledMergeRegexRule]) {
+    if compiled_rules.is_empty()
+        || hunk.kind != MergeHunkKind::Conflict
+        || hunk.resolution != MergeResolution::Unresolved
+    {
+        return;
+    }
+
+    let mut parts: Vec<&str> = Vec::with_capacity(
+        hunk.left_lines.len() + hunk.right_lines.len() + hunk.base_lines.len(),
+    );
+    parts.extend(hunk.left_lines.iter().map(String::as_str));
+    parts.extend(hunk.right_lines.iter().map(String::as_str));
+    parts.extend(hunk.base_lines.iter().map(String::as_str));
+    let joined_conflict = parts.join("\n");
+
+    for rule in compiled_rules {
+        if rule.regex.is_match(&joined_conflict) {
+            match rule.prefer {
+                RegexPreferSide::Left => {
+                    hunk.resolution = MergeResolution::TakeLeft;
+                    hunk.merged_lines = hunk.left_lines.clone();
+                }
+                RegexPreferSide::Right => {
+                    hunk.resolution = MergeResolution::TakeRight;
+                    hunk.merged_lines = hunk.right_lines.clone();
+                }
+                RegexPreferSide::Base => {
+                    hunk.resolution = MergeResolution::TakeBase;
+                    hunk.merged_lines = hunk.base_lines.clone();
+                }
+            }
+            hunk.regex_auto_resolved = true;
+            break;
+        }
+    }
+}
+
+fn finalize_three_way_result(
+    raw_hunks: Vec<MergeHunk>,
+    compiled_rules: &[CompiledMergeRegexRule],
+) -> ThreeWayMergeResult {
     // Coalesce contiguous `Equal` hunks (e.g. across an equal manual anchor line)
     let mut hunks: Vec<MergeHunk> = Vec::with_capacity(raw_hunks.len());
     for h in raw_hunks {
@@ -1143,6 +1249,7 @@ fn finalize_three_way_result(raw_hunks: Vec<MergeHunk>) -> ThreeWayMergeResult {
     let mut auto_merged_count = 0usize;
     for (idx, h) in hunks.iter_mut().enumerate() {
         h.id = idx;
+        apply_regex_auto_resolve(h, compiled_rules);
         match h.kind {
             MergeHunkKind::Equal => {}
             MergeHunkKind::LeftChanged
@@ -1151,7 +1258,11 @@ fn finalize_three_way_result(raw_hunks: Vec<MergeHunk>) -> ThreeWayMergeResult {
                 auto_merged_count += 1;
             }
             MergeHunkKind::Conflict => {
-                conflict_count += 1;
+                if h.resolution == MergeResolution::Unresolved {
+                    conflict_count += 1;
+                } else {
+                    auto_merged_count += 1;
+                }
             }
         }
     }
@@ -1197,6 +1308,7 @@ pub fn merge_three_way_with_options(
     let left_lines = to_lines(left);
     let base_lines = to_lines(base);
     let right_lines = to_lines(right);
+    let compiled_rules = compile_merge_regex_rules(&opts.regex_auto_resolve_rules);
 
     if opts.manual_anchors.is_empty() {
         let hunks = merge_three_way_segment(
@@ -1210,7 +1322,7 @@ pub fn merge_three_way_with_options(
             },
             opts,
         );
-        return finalize_three_way_result(hunks);
+        return finalize_three_way_result(hunks, &compiled_rules);
     }
 
     let anchors = resolve_anchors(&base_lines, &left_lines, &right_lines, opts);
@@ -1226,7 +1338,7 @@ pub fn merge_three_way_with_options(
             },
             opts,
         );
-        return finalize_three_way_result(hunks);
+        return finalize_three_way_result(hunks, &compiled_rules);
     }
 
     let mut all_hunks: Vec<MergeHunk> = Vec::new();
@@ -1275,7 +1387,7 @@ pub fn merge_three_way_with_options(
     );
     all_hunks.extend(tail);
 
-    finalize_three_way_result(all_hunks)
+    finalize_three_way_result(all_hunks, &compiled_rules)
 }
 
 /// Performs 3-way merge splitting on explicit user-pinned alignment anchors while keeping
@@ -1841,11 +1953,200 @@ mod tests {
         assert_eq!(anchored.merged_text, "a\nkey = 10, val = 20\nz");
         assert!(anchored.hunks.iter().any(|h| h.word_auto_merged));
 
-        // Serde compatibility for legacy MergeHunk JSON missing `wordAutoMerged`
+        // Serde compatibility for legacy MergeHunk JSON missing `wordAutoMerged` / `regexAutoResolved`
         let legacy_hunk: MergeHunk = serde_json::from_str(
             r#"{"id":0,"kind":"equal","resolution":"autoMerged","baseStart":1,"leftStart":1,"rightStart":1,"baseLines":["a"],"leftLines":["a"],"rightLines":["a"],"mergedLines":["a"]}"#,
         )
         .expect("legacy MergeHunk JSON");
         assert!(!legacy_hunk.word_auto_merged);
+        assert!(!legacy_hunk.regex_auto_resolved);
+    }
+
+    #[test]
+    fn three_way_merge_regex_auto_resolve_supports_left_right_base_and_ignores_invalid_rules() {
+        let base = concat!(
+            "// Generated-At: 2026-01-01\n",
+            "const keep = 1;\n",
+            "version = \"1.0.0\"\n",
+            "const mid = 2;\n",
+            "LOCK_HASH = \"base_hash\"\n",
+            "const tail = 3;\n",
+            "manual_conflict = 0"
+        );
+        let left = concat!(
+            "// Generated-At: 2026-04-10\n",
+            "const keep = 1;\n",
+            "version = \"1.2.0-left\"\n",
+            "const mid = 2;\n",
+            "LOCK_HASH = \"left_hash\"\n",
+            "const tail = 3;\n",
+            "manual_conflict = 111"
+        );
+        let right = concat!(
+            "// Generated-At: 2026-04-12\n",
+            "const keep = 1;\n",
+            "version = \"1.1.0-right\"\n",
+            "const mid = 2;\n",
+            "LOCK_HASH = \"right_hash\"\n",
+            "const tail = 3;\n",
+            "manual_conflict = 222"
+        );
+
+        // Baseline without rules has 4 unresolved conflicts
+        let baseline = merge_three_way(left, base, right);
+        assert_eq!(baseline.conflict_count, 4);
+        assert_eq!(baseline.auto_merged_count, 0);
+
+        // Configure regex rules including an invalid regex, an unknown prefer, and valid left/right/base rules
+        let opts = MergeOptions {
+            regex_auto_resolve_rules: vec![
+                MergeRegexRule {
+                    pattern: "[unclosed(".into(),
+                    prefer: "left".into(),
+                    case_insensitive: false,
+                },
+                MergeRegexRule {
+                    pattern: "Generated-At".into(),
+                    prefer: "invalid_side".into(),
+                    case_insensitive: false,
+                },
+                MergeRegexRule {
+                    pattern: "generated-at:\\s*\\d{4}".into(),
+                    prefer: "right".into(),
+                    case_insensitive: true,
+                },
+                MergeRegexRule {
+                    pattern: "^version\\s*=".into(),
+                    prefer: "left".into(),
+                    case_insensitive: false,
+                },
+                MergeRegexRule {
+                    pattern: "LOCK_HASH".into(),
+                    prefer: "base".into(),
+                    case_insensitive: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let resolved = merge_three_way_with_options(left, base, right, &opts);
+        assert_eq!(resolved.conflict_count, 1);
+        assert_eq!(resolved.auto_merged_count, 3);
+        assert!(resolved.merged_text.contains("// Generated-At: 2026-04-12"));
+        assert!(resolved.merged_text.contains("version = \"1.2.0-left\""));
+        assert!(resolved.merged_text.contains("LOCK_HASH = \"base_hash\""));
+        assert!(resolved.merged_text.contains("<<<<<<< LEFT"));
+
+        let regex_hunks: Vec<&MergeHunk> = resolved
+            .hunks
+            .iter()
+            .filter(|h| h.regex_auto_resolved)
+            .collect();
+        assert_eq!(regex_hunks.len(), 3);
+        assert_eq!(regex_hunks[0].resolution, MergeResolution::TakeRight);
+        assert_eq!(regex_hunks[1].resolution, MergeResolution::TakeLeft);
+        assert_eq!(regex_hunks[2].resolution, MergeResolution::TakeBase);
+
+        let unresolved: Vec<&MergeHunk> = resolved
+            .hunks
+            .iter()
+            .filter(|h| h.kind == MergeHunkKind::Conflict && h.resolution == MergeResolution::Unresolved)
+            .collect();
+        assert_eq!(unresolved.len(), 1);
+        assert!(!unresolved[0].regex_auto_resolved);
+
+        // First matching rule wins when multiple rules match the same conflict
+        let priority_opts = MergeOptions {
+            regex_auto_resolve_rules: vec![
+                MergeRegexRule {
+                    pattern: "manual_conflict".into(),
+                    prefer: "right".into(),
+                    case_insensitive: false,
+                },
+                MergeRegexRule {
+                    pattern: "manual_conflict".into(),
+                    prefer: "left".into(),
+                    case_insensitive: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let prio = merge_three_way_with_options(
+            "manual_conflict = 1",
+            "manual_conflict = 0",
+            "manual_conflict = 2",
+            &priority_opts,
+        );
+        assert_eq!(prio.conflict_count, 0);
+        assert_eq!(prio.auto_merged_count, 1);
+        assert_eq!(prio.merged_text, "manual_conflict = 2");
+        assert!(prio.hunks[0].regex_auto_resolved);
+        assert_eq!(prio.hunks[0].resolution, MergeResolution::TakeRight);
+
+        // Case-sensitive rule does not match wrong case
+        let cs_opts = MergeOptions {
+            regex_auto_resolve_rules: vec![MergeRegexRule {
+                pattern: "lock_hash".into(),
+                prefer: "left".into(),
+                case_insensitive: false,
+            }],
+            ..Default::default()
+        };
+        let cs_res = merge_three_way_with_options(
+            "LOCK_HASH = 1",
+            "LOCK_HASH = 0",
+            "LOCK_HASH = 2",
+            &cs_opts,
+        );
+        assert_eq!(cs_res.conflict_count, 1);
+        assert!(!cs_res.hunks[0].regex_auto_resolved);
+
+        // Max 32 rules bound: rule at index 32 (33rd rule) is ignored safely
+        let mut many_rules: Vec<MergeRegexRule> = (0..32)
+            .map(|i| MergeRegexRule {
+                pattern: format!("NEVER_MATCHES_{i}"),
+                prefer: "left".into(),
+                case_insensitive: false,
+            })
+            .collect();
+        many_rules.push(MergeRegexRule {
+            pattern: "LOCK_HASH".into(),
+            prefer: "left".into(),
+            case_insensitive: false,
+        });
+        let capped = merge_three_way_with_options(
+            "LOCK_HASH = 1",
+            "LOCK_HASH = 0",
+            "LOCK_HASH = 2",
+            &MergeOptions {
+                regex_auto_resolve_rules: many_rules,
+                ..Default::default()
+            },
+        );
+        assert_eq!(capped.conflict_count, 1);
+
+        // Word-level merge resolves first; regex rule handles remaining conflicting hunk
+        let combined = merge_three_way_with_options(
+            "fn f(a: i32, b: i32)\nconst sep = 0;\nTAG = \"left\"",
+            "fn f(x: i32, b: i32)\nconst sep = 0;\nTAG = \"base\"",
+            "fn f(x: i32, y: i32)\nconst sep = 0;\nTAG = \"right\"",
+            &MergeOptions {
+                auto_resolve_word_level: true,
+                regex_auto_resolve_rules: vec![MergeRegexRule {
+                    pattern: "^TAG\\s*=".into(),
+                    prefer: "left".into(),
+                    case_insensitive: false,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.conflict_count, 0);
+        assert_eq!(combined.auto_merged_count, 2);
+        assert_eq!(
+            combined.merged_text,
+            "fn f(a: i32, y: i32)\nconst sep = 0;\nTAG = \"left\""
+        );
+        assert!(combined.hunks.iter().any(|h| h.word_auto_merged));
+        assert!(combined.hunks.iter().any(|h| h.regex_auto_resolved));
     }
 }

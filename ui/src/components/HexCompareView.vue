@@ -14,6 +14,8 @@ import {
   exportHexDiffHtml,
   findAndReplaceHex,
   findHexPattern,
+  findHexRegexAscii,
+  findHexWildcardPattern,
   findNextHexDiff,
   inspectBinaryStructure,
   mergeHexThreeWay,
@@ -44,6 +46,7 @@ import type {
   HexDualSlice,
   HexEditOp,
   HexPageResult,
+  HexPatternSearchResult,
   HexScanSummary,
   HexSearchMode,
   HexSegmentKind,
@@ -52,6 +55,8 @@ import type {
   HexThreeWayPage,
   SessionKind,
 } from '../api/types';
+
+type HexSearchModeEx = HexSearchMode | 'wildcard' | 'regexAscii';
 import { formatBytes } from '../utils/format';
 import { clampPopoverToViewport } from '../utils/popoverPosition';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
@@ -133,6 +138,61 @@ const resyncEnabled = ref(initResync);
 const resyncWindow = ref(initResyncWindow);
 const resyncMinMatch = ref(8);
 const littleEndian = ref(initLittleEndian);
+
+// v1.13.0 Manual Byte Offset Shift Anchors (Left +N / Right +M)
+const leftShiftInput = ref<string | number>('0');
+const rightShiftInput = ref<string | number>('0');
+let shiftReloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+function parseOffsetShift(raw: unknown): number {
+  const s = String(raw ?? '').trim();
+  if (!s) return 0;
+  const n = /^0x/i.test(s) ? parseInt(s.slice(2), 16) : parseInt(s, 10);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(Math.floor(n), Number.MAX_SAFE_INTEGER);
+}
+
+const leftOffsetShift = computed(() => parseOffsetShift(leftShiftInput.value));
+const rightOffsetShift = computed(() => parseOffsetShift(rightShiftInput.value));
+const hasManualShift = computed(() => leftOffsetShift.value > 0 || rightOffsetShift.value > 0);
+const showDualOffsets = computed(
+  () => !diffRowsOnly.value && (resyncEnabled.value || hasManualShift.value),
+);
+
+async function applyManualShiftNow() {
+  if (!loadedLeftPath.value || !loadedRightPath.value) return;
+  if (hasManualShift.value && resyncEnabled.value) {
+    resyncEnabled.value = false;
+    alignedScan.value = null;
+  }
+  if (hasManualShift.value && diffRowsOnly.value) {
+    diffRowsOnly.value = false;
+  }
+  const maxVis = Math.max(0, totalVisualSize.value - 1);
+  if (selAnchor.value > maxVis) selAnchor.value = maxVis;
+  if (selFocus.value > maxVis) selFocus.value = maxVis;
+  const targetStart = Math.min(currentVisualOffset.value, maxVis);
+  await loadPage(targetStart);
+}
+
+function resetManualShifts() {
+  if (shiftReloadTimer !== null) {
+    clearTimeout(shiftReloadTimer);
+    shiftReloadTimer = null;
+  }
+  leftShiftInput.value = '0';
+  rightShiftInput.value = '0';
+  void applyManualShiftNow();
+}
+
+watch([leftOffsetShift, rightOffsetShift], () => {
+  if (!loadedLeftPath.value || !loadedRightPath.value) return;
+  if (shiftReloadTimer !== null) clearTimeout(shiftReloadTimer);
+  shiftReloadTimer = setTimeout(() => {
+    shiftReloadTimer = null;
+    void applyManualShiftNow();
+  }, 120);
+});
 const fileInfoModal = shallowRef<FileInfoCompare | null>(null);
 const fileInfoLoading = ref(false);
 const pageSize = computed(() => ROWS_PER_PAGE * bytesPerRow.value);
@@ -284,9 +344,23 @@ function onHexContextMenu(ev: MouseEvent) {
   ev.preventDefault();
   sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
 }
-const findMode = ref<HexSearchMode>('hex');
+const findMode = ref<HexSearchModeEx>('hex');
 const findSide = ref<'left' | 'right'>('left');
+const findRegexCaseSensitive = ref(true);
+const patternSearchBusy = ref(false);
+const patternSearchSide = ref<'left' | 'right'>('left');
+const patternSearchResult = shallowRef<HexPatternSearchResult | null>(null);
+const activePatternMatchIdx = ref(-1);
+let lastPatternSearchKey = '';
 const copyFormat = ref<'hex' | 'c' | 'base64'>('hex');
+
+watch(findMode, (mode) => {
+  if (mode !== 'wildcard' && mode !== 'regexAscii') {
+    patternSearchResult.value = null;
+    activePatternMatchIdx.value = -1;
+    lastPatternSearchKey = '';
+  }
+});
 
 // v1.9 Hex/ASCII/UTF-8 Replace + Diff-Only Fold View (B13)
 const showReplaceBar = ref(false);
@@ -348,6 +422,18 @@ async function jumpOutOfDiffOnlyToOffset(offset: number) {
 async function doReplaceHex(replaceAll: boolean) {
   const targetPath = findSide.value === 'left' ? loadedLeftPath.value : loadedRightPath.value;
   if (!targetPath || hexReplaceBusy.value) return;
+  if (findMode.value === 'wildcard' || findMode.value === 'regexAscii') {
+    emit(
+      'notify',
+      tr(
+        '通配符与正则模式仅支持查找，请先切换为 Hex / ASCII / UTF-8 后再执行替换',
+        'Wildcard and Regex modes are search-only; switch to Hex / ASCII / UTF-8 to replace',
+      ),
+      'info',
+    );
+    return;
+  }
+  const replaceMode: HexSearchMode = findMode.value;
   const findPattern = findInput.value.trim();
   if (!findPattern) {
     emit('notify', tr('请输入要查找的字节或文本模式', 'Please enter a find pattern first'), 'info');
@@ -367,7 +453,7 @@ async function doReplaceHex(replaceAll: boolean) {
       targetPath,
       findPattern,
       replaceInput.value,
-      findMode.value,
+      replaceMode,
       replaceAll,
     );
     if (report.replacedCount === 0) {
@@ -911,6 +997,11 @@ const totalVisualSize = computed(() => {
     const last = visualSegments.value[visualSegments.value.length - 1];
     return last ? last.visStart + last.visLen : 0;
   }
+  if (hasManualShift.value) {
+    const ls = summary.value?.leftSize ?? dualSlice.value?.leftSize ?? page.value?.leftSize ?? 0;
+    const rs = summary.value?.rightSize ?? dualSlice.value?.rightSize ?? page.value?.rightSize ?? 0;
+    return Math.max(0, Math.max(ls - leftOffsetShift.value, rs - rightOffsetShift.value));
+  }
   return summary.value?.maxSize ?? 0;
 });
 
@@ -934,11 +1025,13 @@ function mapVisualSlot(visPos: number): {
   kind: HexSegmentKind;
 } {
   if (!resyncEnabled.value || !alignedScan.value) {
-    const ls = summary.value?.leftSize ?? page.value?.leftSize ?? 0;
-    const rs = summary.value?.rightSize ?? page.value?.rightSize ?? 0;
+    const ls = summary.value?.leftSize ?? dualSlice.value?.leftSize ?? page.value?.leftSize ?? 0;
+    const rs = summary.value?.rightSize ?? dualSlice.value?.rightSize ?? page.value?.rightSize ?? 0;
+    const lOff = visPos + leftOffsetShift.value;
+    const rOff = visPos + rightOffsetShift.value;
     return {
-      leftOff: visPos < ls ? visPos : null,
-      rightOff: visPos < rs ? visPos : null,
+      leftOff: lOff < ls ? lOff : null,
+      rightOff: rOff < rs ? rOff : null,
       kind: 'equal',
     };
   }
@@ -954,7 +1047,10 @@ function mapVisualSlot(visPos: number): {
 }
 
 function fileOffsetToVisual(side: 'left' | 'right', fileOff: number): number {
-  if (!resyncEnabled.value || !alignedScan.value) return fileOff;
+  if (!resyncEnabled.value || !alignedScan.value) {
+    const shift = side === 'left' ? leftOffsetShift.value : rightOffsetShift.value;
+    return Math.max(0, fileOff - shift);
+  }
   for (const vs of visualSegments.value) {
     const start = side === 'left' ? vs.seg.leftOffset : vs.seg.rightOffset;
     const len = side === 'left' ? vs.seg.leftLen : vs.seg.rightLen;
@@ -1067,6 +1163,11 @@ async function loadAll(
       activeRangeIdx.value = -1;
       structReport.value = null;
       collapsedStructKeys.value = new Set();
+      leftShiftInput.value = '0';
+      rightShiftInput.value = '0';
+      patternSearchResult.value = null;
+      activePatternMatchIdx.value = -1;
+      lastPatternSearchKey = '';
     }
     checksums.value = null;
     checksumSeq++;
@@ -1176,6 +1277,19 @@ async function loadPage(visOffset: number, scrollTargetVis?: number) {
       currentVisualOffset.value = aligned;
       dualSlice.value = slice;
       page.value = null;
+    } else if (hasManualShift.value) {
+      const slice = await readHexDualSlice(
+        l,
+        aligned + leftOffsetShift.value,
+        pageSize.value,
+        r,
+        aligned + rightOffsetShift.value,
+        pageSize.value,
+      );
+      if (seq !== pageSeq) return;
+      currentVisualOffset.value = aligned;
+      dualSlice.value = slice;
+      page.value = null;
     } else {
       const p = await readHexPage(l, r, aligned, pageSize.value);
       if (seq !== pageSeq) return;
@@ -1276,7 +1390,7 @@ function getEffectiveByteByFileOffset(side: 'left' | 'right', fileOffset: number
   if (fileOffset == null || fileOffset < 0) return null;
   const patchMap = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
   if (patchMap.has(fileOffset)) return patchMap.get(fileOffset)!;
-  if (resyncEnabled.value && dualSlice.value) {
+  if (dualSlice.value) {
     const base = side === 'left' ? dualSlice.value.leftOffset : dualSlice.value.rightOffset;
     const arr = side === 'left' ? dualSlice.value.leftBytes : dualSlice.value.rightBytes;
     const rel = fileOffset - base;
@@ -1514,9 +1628,11 @@ async function collectSelectedBytes(side: 'left' | 'right'): Promise<number[]> {
   const path = side === 'left' ? loadedLeftPath.value : loadedRightPath.value;
   const patches = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
   if (!resyncEnabled.value) {
-    const fetched = await readHexPage(path, path, start, Math.max(16, count));
+    const sideShift = side === 'left' ? leftOffsetShift.value : rightOffsetShift.value;
+    const fileStart = start + sideShift;
+    const fetched = await readHexPage(path, path, fileStart, Math.max(16, count));
     const slice = fetched.leftBytes.slice(0, count);
-    return slice.map((b, i) => (patches.has(start + i) ? patches.get(start + i)! : b));
+    return slice.map((b, i) => (patches.has(fileStart + i) ? patches.get(fileStart + i)! : b));
   }
   let minOff = Infinity;
   let maxOff = -1;
@@ -1766,6 +1882,33 @@ async function jumpDiffRange(step: 1 | -1) {
     return;
   }
 
+  if (!resyncEnabled.value && hasManualShift.value) {
+    const pageDiffVis: number[] = [];
+    for (const row of rows.value) {
+      for (const c of row.cells) {
+        if (c.diff && c.vis < totalVisualSize.value) pageDiffVis.push(c.vis);
+      }
+    }
+    if (pageDiffVis.length === 0) {
+      emit('notify', tr('当前偏移对齐页内无字节差异', 'No byte differences on the current shifted page'), 'info');
+      return;
+    }
+    let targetVis: number | undefined;
+    if (step === 1) {
+      targetVis = pageDiffVis.find((v) => v > cur) ?? pageDiffVis[0];
+    } else {
+      for (let i = pageDiffVis.length - 1; i >= 0; i--) {
+        if (pageDiffVis[i] < cur) {
+          targetVis = pageDiffVis[i];
+          break;
+        }
+      }
+      if (targetVis === undefined) targetVis = pageDiffVis[pageDiffVis.length - 1];
+    }
+    await navigateToVisualRange(targetVis, 1);
+    return;
+  }
+
   const s = summary.value;
   if (!s || s.diffBytes === 0) return;
 
@@ -1848,9 +1991,76 @@ function parseSearchPattern(): number[] | null {
   return bytes;
 }
 
+async function jumpToPatternMatch(idx: number) {
+  const res = patternSearchResult.value;
+  if (!res || idx < 0 || idx >= res.matches.length) return;
+  const match = res.matches[idx];
+  const byteLen = Math.max(1, match.matchedHex.trim().split(/\s+/).filter(Boolean).length);
+  if (threeWayMode.value) threeWayMode.value = false;
+  if (diffRowsOnly.value) diffRowsOnly.value = false;
+  activePatternMatchIdx.value = idx;
+  selSide.value = patternSearchSide.value;
+  const vis = fileOffsetToVisual(patternSearchSide.value, match.offset);
+  await navigateToVisualRange(vis, Math.min(byteLen, 64));
+}
+
+function stepPatternMatch(delta: 1 | -1) {
+  const res = patternSearchResult.value;
+  if (!res || res.matches.length === 0) return;
+  const len = res.matches.length;
+  const cur = activePatternMatchIdx.value < 0 ? 0 : activePatternMatchIdx.value;
+  const next = (cur + delta + len) % len;
+  void jumpToPatternMatch(next);
+}
+
 async function doFindHex() {
   const targetPath = findSide.value === 'left' ? loadedLeftPath.value : loadedRightPath.value;
   if (!targetPath) return;
+
+  if (findMode.value === 'wildcard' || findMode.value === 'regexAscii') {
+    const query = findInput.value.trim();
+    if (!query || patternSearchBusy.value) return;
+    const searchKey = `${findMode.value}|${findSide.value}|${findRegexCaseSensitive.value ? '1' : '0'}|${query}`;
+    if (
+      searchKey === lastPatternSearchKey &&
+      patternSearchResult.value &&
+      patternSearchResult.value.matches.length > 0
+    ) {
+      stepPatternMatch(1);
+      return;
+    }
+    patternSearchBusy.value = true;
+    try {
+      const res =
+        findMode.value === 'wildcard'
+          ? await findHexWildcardPattern(targetPath, query, 0, 200)
+          : await findHexRegexAscii(targetPath, query, findRegexCaseSensitive.value, 0, 200);
+      patternSearchResult.value = res;
+      patternSearchSide.value = findSide.value;
+      lastPatternSearchKey = searchKey;
+      if (res.matches.length > 0) {
+        await jumpToPatternMatch(0);
+        emit(
+          'notify',
+          `${tr('匹配成功，命中数量', 'Pattern search matched')}: ${res.totalMatches}${res.truncated ? '+' : ''}`,
+          'success',
+        );
+      } else {
+        activePatternMatchIdx.value = -1;
+        emit('notify', tr('未找到匹配的字节序列', 'No matching byte pattern found'), 'info');
+      }
+    } catch (err) {
+      emit('notify', String(err), 'error');
+    } finally {
+      patternSearchBusy.value = false;
+    }
+    return;
+  }
+
+  patternSearchResult.value = null;
+  activePatternMatchIdx.value = -1;
+  lastPatternSearchKey = '';
+
   const pattern = parseSearchPattern();
   if (!pattern || pattern.length === 0) return;
   try {
@@ -2196,13 +2406,13 @@ function copySelectedBytesAcross(direction: 'lr' | 'rl') {
     const m = mapVisualSlot(vis);
     if (direction === 'lr') {
       const val = getEffectiveByteByFileOffset('left', m.leftOff);
-      const dstOff = resyncEnabled.value ? m.rightOff : m.leftOff;
+      const dstOff = resyncEnabled.value || hasManualShift.value ? m.rightOff : m.leftOff;
       if (val != null && dstOff != null) {
         batch.push([dstOff, val]);
       }
     } else {
       const val = getEffectiveByteByFileOffset('right', m.rightOff);
-      const dstOff = resyncEnabled.value ? m.leftOff : m.rightOff;
+      const dstOff = resyncEnabled.value || hasManualShift.value ? m.leftOff : m.rightOff;
       if (val != null && dstOff != null) {
         batch.push([dstOff, val]);
       }
@@ -2572,9 +2782,39 @@ function goNextPage() {
   void loadPage(currentVisualOffset.value + pageSize.value);
 }
 
+// Active 16-byte window & current selection bytes for HexAnalysisDrawer Tab 6
+const activeInspectBytes = computed<number[]>(() => {
+  if (!hasLoadedData.value) return [];
+  const side = selSide.value;
+  const startOff = analysisSelectionOffsets.value.activeOffset;
+  if (startOff == null || startOff < 0) return [];
+  const out: number[] = [];
+  for (let i = 0; i < 16; i++) {
+    const b = getEffectiveByteByFileOffset(side, startOff + i);
+    if (b == null) break;
+    out.push(b);
+  }
+  return out;
+});
+
+const activeSelectionBytes = computed<number[]>(() => {
+  if (!hasLoadedData.value) return [];
+  const side = selSide.value;
+  const { start, end } = selRange.value;
+  const capEnd = Math.min(end, start + 4095);
+  const out: number[] = [];
+  for (let vis = start; vis <= capEnd; vis++) {
+    const m = mapVisualSlot(vis);
+    const off = side === 'left' ? m.leftOff : m.rightOff;
+    const b = getEffectiveByteByFileOffset(side, off);
+    if (b != null) out.push(b);
+  }
+  return out;
+});
+
 const gridStyle = computed(() => {
   const asciiW = `${bytesPerRow.value * 8 + 20}px`;
-  if (!diffRowsOnly.value && resyncEnabled.value) {
+  if (showDualOffsets.value) {
     return { gridTemplateColumns: `82px auto ${asciiW} 8px 82px auto ${asciiW}` };
   }
   return { gridTemplateColumns: `82px auto ${asciiW} 8px auto ${asciiW}` };
@@ -2648,6 +2888,10 @@ onUnmounted(() => {
   window.removeEventListener('mouseup', stopDrag);
   window.removeEventListener('keydown', onHexWindowKeydown);
   window.removeEventListener('mousedown', onHexDocumentPointerDown);
+  if (shiftReloadTimer !== null) {
+    clearTimeout(shiftReloadTimer);
+    shiftReloadTimer = null;
+  }
 });
 </script>
 
@@ -2719,6 +2963,47 @@ onUnmounted(() => {
         <option :value="4096">±4 KB</option>
         <option :value="16384">±16 KB</option>
       </select>
+      <div
+        class="hx-shift-group"
+        :title="tr('独立设置左右文件起始字节偏移以对齐固件或协议头', 'Shift Left / Right byte read offsets independently to align firmware or packet headers')"
+      >
+        <label class="hx-shift-lbl">
+          <span>{{ tr('左偏移', 'Left') }} +</span>
+          <input
+            v-model="leftShiftInput"
+            type="number"
+            min="0"
+            step="1"
+            class="input mono hx-shift-input"
+            data-testid="input-hex-left-shift"
+            :aria-label="tr('左侧字节偏移锚点 (+N)', 'Left byte offset shift (+N)')"
+            @keydown.enter="applyManualShiftNow"
+          />
+        </label>
+        <label class="hx-shift-lbl">
+          <span>{{ tr('右偏移', 'Right') }} +</span>
+          <input
+            v-model="rightShiftInput"
+            type="number"
+            min="0"
+            step="1"
+            class="input mono hx-shift-input"
+            data-testid="input-hex-right-shift"
+            :aria-label="tr('右侧字节偏移锚点 (+M)', 'Right byte offset shift (+M)')"
+            @keydown.enter="applyManualShiftNow"
+          />
+        </label>
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-hex-reset-shift"
+          :disabled="!hasManualShift"
+          :title="tr('重置左右手动偏移为 0', 'Reset manual byte shifts to 0')"
+          @click="resetManualShifts"
+        >
+          0
+        </button>
+      </div>
       <button
         type="button"
         class="btn sm"
@@ -2758,6 +3043,8 @@ onUnmounted(() => {
         <option value="hex">Hex</option>
         <option value="ascii">ASCII</option>
         <option value="utf8">UTF-8</option>
+        <option value="wildcard">{{ tr('通配符 Hex', 'Wildcard Hex') }}</option>
+        <option value="regexAscii">{{ tr('正则 ASCII', 'Regex ASCII') }}</option>
       </select>
       <select v-model="findSide" class="select sm-select" :title="tr('查找与替换目标侧', 'Search & replace target side')">
         <option value="left">{{ tr('左', 'L') }}</option>
@@ -2767,13 +3054,36 @@ onUnmounted(() => {
         ref="hexFindInputEl"
         v-model="findInput"
         class="input mono"
-        style="width: 124px"
-        :placeholder="findMode === 'hex' ? 'DE AD BE EF' : findMode === 'utf8' ? 'UTF-8...' : 'ASCII...'"
+        style="width: 132px"
+        :placeholder="
+          findMode === 'hex'
+            ? 'DE AD BE EF'
+            : findMode === 'wildcard'
+              ? '48 8B ?? 4?'
+              : findMode === 'regexAscii'
+                ? 'HTTP/[0-9]\\.[0-9]'
+                : findMode === 'utf8'
+                  ? 'UTF-8...'
+                  : 'ASCII...'
+        "
         :aria-label="tr('查找字节序列 (Ctrl+F，F3 查找下一个)', 'Find byte sequence (Ctrl+F, F3 for next)')"
         :title="tr('查找字节序列 (Ctrl+F，F3 查找下一个)', 'Find byte sequence (Ctrl+F, F3 for next)')"
         @keydown.enter="doFindHex"
       />
-      <button class="btn sm" :disabled="!hasLoadedData" @click="doFindHex">{{ t('find') }}</button>
+      <button
+        v-if="findMode === 'regexAscii'"
+        type="button"
+        class="btn xs"
+        :class="{ active: findRegexCaseSensitive }"
+        data-testid="btn-hex-regex-case"
+        :title="tr('切换正则匹配区分大小写', 'Toggle regex case sensitivity')"
+        @click="findRegexCaseSensitive = !findRegexCaseSensitive"
+      >
+        Aa
+      </button>
+      <button class="btn sm" data-testid="btn-hex-find" :disabled="!hasLoadedData || patternSearchBusy" @click="doFindHex">
+        {{ patternSearchBusy ? '…' : t('find') }}
+      </button>
       <button
         type="button"
         class="btn sm"
@@ -2843,7 +3153,7 @@ onUnmounted(() => {
         :class="{ active: showAnalysisDrawer }"
         :disabled="!hasLoadedData"
         data-testid="btn-hex-analysis-drawer"
-        :title="tr('打开或收起二进制分析面板（多算法哈希校验、信息熵分布、可读字符串、结构模板、反汇编）', 'Toggle Binary Analysis drawer (Checksums, Entropy, Strings, Custom Template, Disassembly)')"
+        :title="tr('打开或收起二进制分析面板（哈希校验、信息熵、字符串、结构模板、反汇编、高级检视与代码导出）', 'Toggle Binary Analysis drawer (Checksums, Entropy, Strings, Custom Template, Disassembly, Extended Inspector & Code Export)')"
         @click="showAnalysisDrawer = !showAnalysisDrawer"
       >
         <Icon name="sliders" :size="12" /> {{ tr('二进制分析', 'Binary Analysis') }}
@@ -2934,6 +3244,70 @@ onUnmounted(() => {
         style="margin-left: auto"
         :aria-label="t('close')"
         @click="showReplaceBar = false"
+      >
+        ×
+      </button>
+    </div>
+
+    <!-- Wildcard Hex / Regex ASCII Pattern Search Match Jump Bar -->
+    <div
+      v-if="hasLoadedData && patternSearchResult"
+      class="hex-pattern-bar"
+      data-testid="hex-pattern-matches-bar"
+    >
+      <span class="stat-pill blue mono">
+        {{ patternSearchSide === 'left' ? 'L' : 'R' }} ·
+        {{ patternSearchResult.totalMatches }}{{ patternSearchResult.truncated ? '+' : '' }}
+        {{ tr('处匹配', 'matches') }}
+      </span>
+      <template v-if="patternSearchResult.matches.length > 0">
+        <button
+          type="button"
+          class="btn xs"
+          :title="tr('上一处匹配', 'Previous match')"
+          @click="stepPatternMatch(-1)"
+        >
+          ‹
+        </button>
+        <button
+          type="button"
+          class="btn xs"
+          :title="tr('下一处匹配', 'Next match')"
+          @click="stepPatternMatch(1)"
+        >
+          ›
+        </button>
+        <div class="hx-match-chips">
+          <button
+            v-for="(m, idx) in patternSearchResult.matches.slice(0, 60)"
+            :key="`${m.offset}-${idx}`"
+            type="button"
+            class="hx-match-chip mono"
+            :class="{ active: activePatternMatchIdx === idx }"
+            data-testid="hex-pattern-match-chip"
+            :title="m.previewAscii ? `${m.matchedHex}  |  ${m.previewAscii}` : m.matchedHex"
+            @click="jumpToPatternMatch(idx)"
+          >
+            <span>0x{{ toOffsetHex(m.offset) }}</span>
+            <span v-if="m.previewAscii" class="hx-match-preview">{{ m.previewAscii.slice(0, 12) }}</span>
+          </button>
+          <span
+            v-if="patternSearchResult.matches.length > 60"
+            class="stat-pill mono"
+          >
+            +{{ patternSearchResult.matches.length - 60 }}
+          </span>
+        </div>
+      </template>
+      <span v-else class="hx-match-empty">
+        {{ tr('未找到匹配项', 'No matches found') }}
+      </span>
+      <button
+        type="button"
+        class="btn xs ghost"
+        style="margin-inline-start: auto"
+        :aria-label="t('close')"
+        @click="patternSearchResult = null; activePatternMatchIdx = -1; lastPatternSearchKey = ''"
       >
         ×
       </button>
@@ -3307,13 +3681,13 @@ onUnmounted(() => {
     <div v-else-if="hasLoadedData" class="hex-main-body">
       <div ref="scrollEl" class="hex-scroll" :class="{ 'no-select': isDragging }">
       <div class="hex-row header" :style="gridStyle">
-        <div class="hx-off">{{ !diffRowsOnly && resyncEnabled ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
+        <div class="hx-off">{{ showDualOffsets ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
         <div class="hx-ascii">{{ textEncodingLabel }} ({{ tr('左', 'L') }})</div>
         <div class="hx-div" />
-        <div v-if="!diffRowsOnly && resyncEnabled" class="hx-off">{{ tr('右偏移', 'R Offset') }}</div>
+        <div v-if="showDualOffsets" class="hx-off">{{ tr('右偏移', 'R Offset') }}</div>
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
@@ -3470,7 +3844,7 @@ onUnmounted(() => {
 
         <div class="hx-div" />
 
-        <div v-if="resyncEnabled" class="hx-off">{{ toOffsetHex(row.rightOff) }}</div>
+        <div v-if="showDualOffsets" class="hx-off">{{ toOffsetHex(row.rightOff) }}</div>
 
         <!-- Right Hex Bytes -->
         <div class="hx-bytes">
@@ -3604,7 +3978,7 @@ onUnmounted(() => {
       <div>{{ tr('选择任意二进制文件进行分页字节对比：支持拖选/Shift选区复制、书签、8/16/32列宽、插入/删除重同步及原地编辑', 'Compare binary files page by page: range select & copy (Hex/C/Base64), bookmarks, 8/16/32 bytes/row, ins/del resync, and inline byte editing') }}</div>
     </div>
 
-    <!-- Collapsible Binary Analysis Drawer (Checksums / Entropy / Strings) -->
+    <!-- Collapsible Binary Analysis Drawer (Checksums / Entropy / Strings / Template / Disasm / Inspector & Export) -->
     <HexAnalysisDrawer
       v-if="hasLoadedData && showAnalysisDrawer"
       :left-path="loadedLeftPath"
@@ -3614,15 +3988,20 @@ onUnmounted(() => {
       :selection-side="selSide"
       :selection-left-offset="analysisSelectionOffsets.leftOffset"
       :selection-right-offset="analysisSelectionOffsets.rightOffset"
+      :active-bytes="activeInspectBytes"
+      :selection-bytes="activeSelectionBytes"
+      :little-endian="littleEndian"
       @close="showAnalysisDrawer = false"
       @jump-offset="jumpFromAnalysisDrawer"
+      @patch-byte="(side, off, val) => applyPatch(side, off, val)"
+      @update:little-endian="(val) => (littleEndian = val)"
       @notify="(msg, lv) => emit('notify', msg, lv)"
     />
 
     <!-- Bottom Multi-Type Data Inspector -->
     <div v-if="hasLoadedData" class="hex-inspector">
       <span class="stat-pill blue">
-        {{ t('dataInspector') }} @ L:{{ inspector.leftOffsetHex }}<template v-if="resyncEnabled"> / R:{{ inspector.rightOffsetHex }}</template>
+        {{ t('dataInspector') }} @ L:{{ inspector.leftOffsetHex }}<template v-if="resyncEnabled || hasManualShift"> / R:{{ inspector.rightOffsetHex }}</template>
       </span>
       <button class="btn xs" :title="tr('切换大小端字节序', 'Toggle endianness')" @click="littleEndian = !littleEndian">
         {{ littleEndian ? 'LE' : 'BE' }}
@@ -4555,5 +4934,85 @@ onUnmounted(() => {
 }
 .hx-patch-meta {
   color: var(--text-secondary);
+}
+
+/* v1.13.0 Manual Offset Shift Anchor & Pattern Match Jump Chips */
+.hx-shift-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+.hx-shift-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.hx-shift-input {
+  width: 56px;
+  height: 20px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+.hex-pattern-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.2px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+.hx-match-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  min-width: 0;
+  flex: 1;
+  scrollbar-width: thin;
+}
+.hx-match-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 10.8px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.hx-match-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.hx-match-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.hx-match-preview {
+  color: var(--text-muted);
+  font-size: 10.2px;
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hx-match-empty {
+  color: var(--text-muted);
+  font-size: 11.2px;
 }
 </style>
